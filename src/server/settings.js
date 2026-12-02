@@ -1,0 +1,273 @@
+/**
+ * Persistent plugin settings stored in $DSH_HOME/storages/immersive-companion/settings.json.
+ * Settings apply to subsequent operations and newly created conversations without mutating
+ * existing conversation bindings silently.
+ */
+import { randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+
+export const ALLOWED_SCOPES = ['session', 'project', 'global']
+export const ALLOWED_MEMORY_SOURCES = ['auto', 'external', 'builtin']
+export const ALLOWED_MEMORY_MODEL_MODES = ['dsh', 'custom']
+
+const INVALID_CUSTOM_URL_META = Symbol('invalidCustomBaseUrl')
+
+export const DEFAULT_SETTINGS = {
+  defaultScope: 'session',
+  globalPresetWhitelistEnabled: false,
+  globalPresetWhitelist: [],
+  lockGlobalUnderscoreKeys: true,
+  proactiveAssist: true,
+  memoryBoardEnabled: true,
+  memoryBoardSource: 'auto',
+  memoryToolsEnabled: true,
+  memoryBudgetTokens: 2500,
+  memoryModelMode: 'dsh',
+  memoryExtractProvider: '',
+  memoryExtractModel: '',
+  memoryConsolidateProvider: '',
+  memoryConsolidateModel: '',
+  memoryCustomBaseUrl: '',
+  memoryCustomExtractModel: '',
+  memoryCustomConsolidateModel: '',
+}
+
+function cleanStr(v) {
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+function parseStrictPort(portStr) {
+  if (!/^[0-9]+$/.test(portStr)) return null
+  const p = Number(portStr)
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null
+}
+
+export function validateCustomEndpointUrl(rawUrl, { allowEmpty = true } = {}) {
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  if (/[\u0000-\u001f\u007f]/.test(rawUrl)) {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  const s = rawUrl.replace(/^ +| +$/g, '')
+  if (!s) {
+    return allowEmpty ? { ok: true, url: '' } : { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  const match = /^(https?):\/\/([^/?#\s\\@]+)(\/[^?#\s\\]*)?$/i.exec(s)
+  if (!match) {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+
+  const authority = match[2]
+  let portStr = null
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']')
+    if (closeIdx <= 1) {
+      return { ok: false, reason: 'invalid_custom_endpoint' }
+    }
+    const ipv6Body = authority.slice(1, closeIdx)
+    if (ipv6Body.includes('[') || ipv6Body.includes(']')) {
+      return { ok: false, reason: 'invalid_custom_endpoint' }
+    }
+    const rest = authority.slice(closeIdx + 1)
+    if (rest !== '') {
+      if (!rest.startsWith(':')) {
+        return { ok: false, reason: 'invalid_custom_endpoint' }
+      }
+      portStr = rest.slice(1)
+    }
+  } else {
+    if (authority.includes('[') || authority.includes(']')) {
+      return { ok: false, reason: 'invalid_custom_endpoint' }
+    }
+    const colonIdx = authority.indexOf(':')
+    if (colonIdx !== -1) {
+      if (colonIdx === 0 || authority.indexOf(':', colonIdx + 1) !== -1) {
+        return { ok: false, reason: 'invalid_custom_endpoint' }
+      }
+      portStr = authority.slice(colonIdx + 1)
+    }
+  }
+
+  let expectedPort = null
+  if (portStr !== null) {
+    expectedPort = parseStrictPort(portStr)
+    if (expectedPort === null) {
+      return { ok: false, reason: 'invalid_custom_endpoint' }
+    }
+  }
+
+  let parsed
+  try {
+    parsed = new URL(s)
+  } catch {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  if (
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    !parsed.hostname
+  ) {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  if (parsed.port !== '' && (expectedPort === null || Number(parsed.port) !== expectedPort)) {
+    return { ok: false, reason: 'invalid_custom_endpoint' }
+  }
+  return { ok: true, url: s }
+}
+
+export function normalizeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const defaultScope = ALLOWED_SCOPES.includes(src.defaultScope) ? src.defaultScope : 'session'
+  const globalPresetWhitelistEnabled = Boolean(src.globalPresetWhitelistEnabled)
+  const rawList = Array.isArray(src.globalPresetWhitelist) ? src.globalPresetWhitelist : []
+  const globalPresetWhitelist = Array.from(
+    new Set(
+      rawList
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter((item) => item.length > 0),
+    ),
+  )
+  const lockGlobalUnderscoreKeys =
+    src.lockGlobalUnderscoreKeys === undefined ? true : Boolean(src.lockGlobalUnderscoreKeys)
+  const proactiveAssist =
+    src.proactiveAssist === undefined ? true : Boolean(src.proactiveAssist)
+  const memoryBoardEnabled =
+    src.memoryBoardEnabled === undefined ? true : Boolean(src.memoryBoardEnabled)
+  const memoryBoardSource = ALLOWED_MEMORY_SOURCES.includes(src.memoryBoardSource)
+    ? src.memoryBoardSource
+    : 'auto'
+  const memoryToolsEnabled =
+    src.memoryToolsEnabled === undefined ? true : Boolean(src.memoryToolsEnabled)
+  const rawBudget = Number(src.memoryBudgetTokens)
+  const memoryBudgetTokens = Number.isFinite(rawBudget)
+    ? Math.max(500, Math.min(8000, Math.round(rawBudget)))
+    : 2500
+  const memoryModelMode = ALLOWED_MEMORY_MODEL_MODES.includes(src.memoryModelMode)
+    ? src.memoryModelMode
+    : 'dsh'
+
+  const hasExplicitUrlProp = Object.prototype.hasOwnProperty.call(src, 'memoryCustomBaseUrl')
+  const rawUrlInput = hasExplicitUrlProp && src.memoryCustomBaseUrl !== undefined ? src.memoryCustomBaseUrl : ''
+  const urlCheck = validateCustomEndpointUrl(rawUrlInput, { allowEmpty: true })
+  const urlWasProvidedAndNonEmpty = typeof rawUrlInput === 'string' && rawUrlInput.trim().length > 0
+  const hadInvalidCustomUrl =
+    !urlCheck.ok ||
+    (!urlWasProvidedAndNonEmpty &&
+      (!hasExplicitUrlProp || rawUrlInput === '') &&
+      Boolean(src[INVALID_CUSTOM_URL_META] || src.invalidCustomBaseUrl))
+
+  const out = {
+    defaultScope,
+    globalPresetWhitelistEnabled,
+    globalPresetWhitelist,
+    lockGlobalUnderscoreKeys,
+    proactiveAssist,
+    memoryBoardEnabled,
+    memoryBoardSource,
+    memoryToolsEnabled,
+    memoryBudgetTokens,
+    memoryModelMode,
+    memoryExtractProvider: cleanStr(src.memoryExtractProvider),
+    memoryExtractModel: cleanStr(src.memoryExtractModel),
+    memoryConsolidateProvider: cleanStr(src.memoryConsolidateProvider),
+    memoryConsolidateModel: cleanStr(src.memoryConsolidateModel),
+    memoryCustomBaseUrl: urlCheck.ok ? urlCheck.url : '',
+    memoryCustomExtractModel: cleanStr(src.memoryCustomExtractModel),
+    memoryCustomConsolidateModel: cleanStr(src.memoryCustomConsolidateModel),
+  }
+
+  if (hadInvalidCustomUrl) {
+    out.invalidCustomBaseUrl = true
+    Object.defineProperty(out, INVALID_CUSTOM_URL_META, {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return out
+}
+
+export function sanitizeSettingsForPublic(settings) {
+  const clean = normalizeSettings(settings)
+  const pub = Object.assign({}, clean)
+  if (clean[INVALID_CUSTOM_URL_META] || clean.invalidCustomBaseUrl) {
+    pub.memoryCustomBaseUrl = ''
+    pub.invalidCustomBaseUrl = true
+  }
+  return pub
+}
+
+export function loadSettings(filePath) {
+  try {
+    if (!existsSync(filePath)) return normalizeSettings(DEFAULT_SETTINGS)
+    const raw = JSON.parse(readFileSync(filePath, 'utf8'))
+    return normalizeSettings(raw)
+  } catch {
+    return normalizeSettings(DEFAULT_SETTINGS)
+  }
+}
+
+export function saveSettings(filePath, patch) {
+  const current = loadSettings(filePath)
+  const merged = Object.assign({}, current, patch && typeof patch === 'object' ? patch : {})
+  if (patch && typeof patch === 'object' && Object.prototype.hasOwnProperty.call(patch, 'memoryCustomBaseUrl')) {
+    delete merged.invalidCustomBaseUrl
+  }
+  const next = normalizeSettings(merged)
+  const toPersist = Object.assign({}, next)
+  delete toPersist.invalidCustomBaseUrl
+  const dir = dirname(filePath)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    chmodSync(dir, 0o700)
+  } catch {
+    /* keep existing permissions if filesystem disallows chmod */
+  }
+  const tmp = join(dir, basename(filePath) + '.tmp-' + process.pid + '-' + randomBytes(8).toString('hex'))
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
+  let fd = -1
+  try {
+    fd = openSync(tmp, flags, 0o600)
+    writeFileSync(fd, JSON.stringify(toPersist, null, 2) + '\n', 'utf8')
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = -1
+    chmodSync(tmp, 0o600)
+    renameSync(tmp, filePath)
+    chmodSync(filePath, 0o600)
+  } catch (err) {
+    if (fd >= 0) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      unlinkSync(tmp)
+    } catch {
+      /* ignore */
+    }
+    throw err
+  }
+  return next
+}

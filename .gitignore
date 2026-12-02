@@ -1,0 +1,39 @@
+# Dependencies (omit trailing slash as well so symlinks are never tracked)
+node_modules
+node_modules/
+
+# Build intermediate
+lib/.bundle.cjs
+
+# Package archives & logs
+*.tgz
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# REVERIE / mempipe scratch homes, temp dirs & embedded git metadata
+src/server/mempipe/home*/
+src/server/mempipe/tmp*/
+src/server/mempipe/.git/
+lib/mempipe/.git/
+
+# Local databases & secrets
+*.sqlite
+*.sqlite*
+*.db
+*.db-*
+.memory-key
+.env
+.env.*
