@@ -1,0 +1,18 @@
+root = Col([header, kpis, progressCard, controlsCard, actions])
+$scope = "project"
+$focusHours = 4
+$ready = true
+header = Row([Title("Daybreak for DSH", "lg"), Spacer(), Badge("REVERIE Active", "success", "sparkles")], 2, "center", "between")
+tasks = [{name: "Package bundle", hours: 2, done: true}, {name: "Harden installer", hours: 3, done: true}, {name: "Verify offline pack", hours: 2, done: false}]
+totalHours = @Sum(tasks.hours)
+doneCount = @Count(@Filter(tasks, "done", "==", true))
+totalCount = @Count(tasks)
+pct = @Round(@Percent(doneCount, totalCount))
+kpiProgress = Card([Caption("Completion"), Title(pct + "%", "2xl", "success"), Text(doneCount + " of " + totalCount + " milestones", "sm", "muted")], "soft", 3, 1)
+kpiEffort = Card([Caption("Estimated Effort"), Title(totalHours + " h", "2xl", "info"), Text("Target: " + @Default($focusHours, 4) + " h", "sm", "muted")], "soft", 3, 1)
+kpis = Grid([kpiProgress, kpiEffort], 2, 160, 3)
+progressBar = Svg([Rect(0, 0, 100, 6, "#232833", null, null, null, 3), Rect(0, 0, pct, 6, "#5BCF9C", null, null, null, 3)], "0 0 100 6", "100%")
+taskList = List(@Each(tasks, "t", ListItem(t.name, t.hours + " h", t.done ? "✓" : "○")), "none")
+progressCard = Card([Row([Title("Release Checklist", "md"), Spacer(), Badge("Scope: " + @Default($scope, "project"), "info")], 2, "center", "between"), progressBar, taskList], "outline", 4, 3)
+controlsCard = Card([Title("Companion Controls", "md"), SegmentedControl($scope, ["session", "project", "reverie"], true), Slider($focusHours, 1, 12, 1, "Focus Budget", "h"), Checkbox($ready, "Include REVERIE context summary", true)], "outline", 4, 3)
+actions = Row([Button("Run Verification", @ToAssistant("Verify the release checklist"), "solid", "primary", "md", "check"), Button("Reset", @Reset($scope, $focusHours, $ready), "outline", null, "md", "rotate-ccw")], 2, "center", "end")

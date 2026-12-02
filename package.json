@@ -1,0 +1,71 @@
+{
+  "name": "dsh-immersive-companion",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Daybreak for DSH — 把长段回复变成可点选的交互卡片，在屏幕边缘实时伴生对话与项目状态，并由 REVERIE 跨会话记住你的习惯与约定。",
+  "author": "Built by Cerberus0x",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "daybreak",
+    "reverie",
+    "openui",
+    "companion-panel",
+    "memory"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "lib/mempipe-worker.py",
+    "lib/mempipe/**/*",
+    "locale/*.json",
+    "cordis.patch.yml",
+    "install.sh",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0 <5"
+  },
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/",
+    "render": "node scripts/render-program.mjs"
+  },
+  "devDependencies": {
+    "@openuidev/lang-core": "^1.2.0",
+    "@openuidev/react-lang": "^1.2.0",
+    "esbuild": "^0.25.0",
+    "katex": "^0.19.0",
+    "lucide-react": "^1.84.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0",
+    "zod": "^4.6.0"
+  }
+}

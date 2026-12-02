@@ -1,0 +1,2057 @@
+/**
+ * Service side of dsh-immersive-companion.
+ *
+ * The panel is a ledger of the user's long-lived state with the agent: bond
+ * values, unlocked achievements, match records, exam progress. It is not a
+ * second transcript — one-off visuals belong to `render_ui`.
+ *
+ * Scopes:
+ *   - session:<id>      isolated per conversation (safe default for new installs)
+ *   - project:<wsId>    shared across conversations inside one DSH workspace
+ *   - global:default    single global ledger across DSH_HOME (read-only by default;
+ *                       requires explicit user write grant + main-session verification)
+ */
+
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { openLedger, isSharedLedger, LedgerError } from '../ledger/store.js'
+import {
+  loadSettings,
+  saveSettings,
+  sanitizeSettingsForPublic,
+  validateCustomEndpointUrl,
+  ALLOWED_SCOPES,
+} from './settings.js'
+import { createMemoryBoardBridge } from './memory-provider.js'
+import { createMempipeRuntime } from './mempipe-runtime.js'
+
+export const LEDGER_NAME = 'immersive-companion'
+
+const STATE_ROUTE = '/plugins/immersive-companion/state'
+const BUILD_ROUTE = '/plugins/immersive-companion/build'
+const INTENT_ROUTE = '/plugins/immersive-companion/intent'
+const BINDING_ROUTE = '/plugins/immersive-companion/binding'
+const SETTINGS_ROUTE = '/plugins/immersive-companion/settings'
+const LEDGER_ROUTE = '/plugins/immersive-companion/ledger'
+const GLOBAL_META_ROUTE = '/plugins/immersive-companion/global-meta'
+const IMPORT_ROUTE = '/plugins/immersive-companion/import'
+const CLEAR_ROUTE = '/plugins/immersive-companion/clear'
+const SETTLE_ROUTE = '/plugins/immersive-companion/settle'
+const MEMORY_CONSOLIDATE_ROUTE = '/plugins/immersive-companion/memory/consolidate'
+
+const TOOL_STATE = 'immersive_state'
+const TOOL_READ = 'immersive_read'
+const TOOL_INBOX = 'immersive_inbox'
+const TOOL_ACK = 'immersive_ack'
+const TOOL_MEMORY_LIST = 'memory_list'
+const TOOL_MEMORY_READ = 'memory_read'
+const TOOL_MEMORY_SEARCH = 'memory_search'
+
+// Sit just after DSH's DEPLOYMENT_PERSONA_SUFFIX (10200) so behavioral rules are not buried in the middle.
+const PROMPT_ORDER = 10250
+// Independent memory summary section right after panel instructions.
+const MEMORY_PROMPT_ORDER = 10280
+// Sit right after WEB_SURFACE (210) inside <system-reminder> dynamic runtime context.
+const CONTEXT_ORDER = 250
+const MAX_PINS_PER_SESSION = 32
+
+function storageDir() {
+  const home =
+    process.env.DSH_HOME && process.env.DSH_HOME.length > 0 ? process.env.DSH_HOME : join(homedir(), '.dsh')
+  return join(home, 'storages', 'immersive-companion')
+}
+
+const ledgerPath = () => join(storageDir(), 'ledger.db')
+const settingsPath = () => join(storageDir(), 'settings.json')
+const memoryHomePath = () => join(storageDir(), 'memory')
+const memoryKeyPath = () => join(storageDir(), '.memory-key')
+
+function safeErrorCode(error, fallback = 'internal') {
+  const raw = error && typeof error === 'object' ? error.code : null
+  if (typeof raw === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(raw)) return raw
+  return fallback
+}
+
+function noteLine(text) {
+  try {
+    const dir = storageDir()
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      chmodSync(dir, 0o700)
+    } catch {
+      /* ignore chmod error */
+    }
+    const logPath = join(dir, 'plugin.log')
+    appendFileSync(
+      logPath,
+      new Date().toISOString() + ' ' + String(text) + ' pid=' + process.pid + '\n',
+      { encoding: 'utf8', mode: 0o600 },
+    )
+    try {
+      chmodSync(logPath, 0o600)
+    } catch {
+      /* ignore chmod error */
+    }
+  } catch {
+    /* Diagnostics must never break activation. */
+  }
+}
+
+/** Map a LedgerError (or runtime error) to a sanitized tool/HTTP result without leaking raw bodies/secrets. */
+function failure(error) {
+  if (error instanceof LedgerError) {
+    return Object.assign({ ok: false, error: error.code }, error.detail)
+  }
+  const code = safeErrorCode(error, 'internal')
+  const reqId = error && typeof error === 'object' && typeof error.reqId === 'string' ? error.reqId : undefined
+  return reqId ? { ok: false, error: code, requestId: reqId } : { ok: false, error: code }
+}
+
+function buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey }) {
+  const changedFields = Object.keys(cleanPatch).filter(
+    (k) => k !== 'memoryCustomApiKey' && k !== 'clearCustomApiKey',
+  )
+  if (hasKeyInput && !changedFields.includes('memoryCustomApiKey')) changedFields.push('memoryCustomApiKey')
+  if (wantsClearKey && !changedFields.includes('clearCustomApiKey')) changedFields.push('clearCustomApiKey')
+  changedFields.sort()
+  return {
+    changedFields,
+    defaultScope: next.defaultScope,
+    memoryBoardEnabled: Boolean(next.memoryBoardEnabled),
+    memoryToolsEnabled: Boolean(next.memoryToolsEnabled),
+    memoryModelMode: next.memoryModelMode,
+    memoryBoardSource: next.memoryBoardSource,
+    proactiveAssist: Boolean(next.proactiveAssist),
+    lockGlobalUnderscoreKeys: Boolean(next.lockGlobalUnderscoreKeys),
+    globalPresetWhitelistEnabled: Boolean(next.globalPresetWhitelistEnabled),
+    memoryBudgetTokens: next.memoryBudgetTokens,
+    customEndpointConfigured: Boolean(next.memoryCustomBaseUrl),
+    customApiKeyUpdated: Boolean(hasKeyInput && !wantsClearKey),
+    customApiKeyCleared: Boolean(wantsClearKey),
+  }
+}
+
+function errorStatus(error) {
+  if (!(error instanceof LedgerError)) {
+    if (error && error.code === 'invalid_key_target') return 400
+    return 500
+  }
+  switch (error.code) {
+    case 'binding-changed':
+    case 'revision-conflict':
+    case 'already-settled':
+    case 'key-exists':
+    case 'opId-conflict':
+      return 409
+    case 'scope-read-only':
+    case 'subagent-forbidden':
+    case 'preset-not-allowed':
+    case 'underscore-locked':
+      return 403
+    case 'not-found':
+      return 404
+    case 'no-session':
+    case 'no-workspace':
+    case 'invalid-value':
+    case 'unknown-key':
+    case 'type-mismatch':
+    case 'revision-required':
+      return 400
+    default:
+      return 500
+  }
+}
+
+export function scopeOf(ledgerId) {
+  if (ledgerId === 'global:default') return 'global'
+  if (typeof ledgerId === 'string' && ledgerId.startsWith('project:')) return 'project'
+  if (typeof ledgerId === 'string' && ledgerId.startsWith('session:')) return 'session'
+  return 'custom'
+}
+
+function summarizeLedgerForPrompt(assets, revision) {
+  const all = assets && typeof assets === 'object' ? assets : {}
+  const keys = Object.keys(all).filter((k) => k.charAt(0) !== '_')
+  if (keys.length === 0) {
+    return 'Current panel (rev ' + revision + '): empty.'
+  }
+  const shown = keys.slice(0, 10)
+  const parts = shown.map((key) => {
+    const a = all[key]
+    if (!a) return key
+    switch (a.type) {
+      case 'progress': {
+        const cur = a.value && Number.isFinite(a.value.current) ? a.value.current : 0
+        const tot = a.value && Number.isFinite(a.value.total) ? a.value.total : 0
+        return key + ' (progress ' + cur + '/' + tot + ')'
+      }
+      case 'number':
+        return key + ' (number ' + a.value + (a.max !== undefined ? '/' + a.max : '') + ')'
+      case 'set':
+        return key + ' (set: ' + (Array.isArray(a.value) ? a.value.length : 0) + ' items)'
+      case 'text': {
+        const s = String(a.value || '').replace(/\s+/g, ' ').trim()
+        const clipped = s.length > 28 ? s.slice(0, 28) + '...' : s
+        return key + ' (text: "' + clipped + '")'
+      }
+      case 'record': {
+        const summary = a.value && typeof a.value === 'object'
+          ? Object.entries(a.value).slice(0, 4).map(([k, v]) => k + '=' + v).join(', ')
+          : ''
+        return key + ' (record: ' + summary + ')'
+      }
+      case 'series':
+        return key + ' (series: ' + (Array.isArray(a.value) ? a.value.length : 0) + ' pts)'
+      case 'deadline':
+        return key + ' (deadline: ' + a.value + ')'
+      default:
+        return key + ' (' + a.type + ')'
+    }
+  })
+  const extra = keys.length > shown.length ? ' (+' + (keys.length - shown.length) + ' more)' : ''
+  return 'Current panel (rev ' + revision + ', ' + keys.length + ' items): ' + parts.join('; ') + extra + '.'
+}
+
+/* ------------------------------------------------------------------ output */
+
+const stateOutput = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      error: { type: 'string' },
+      ledgerId: { type: 'string' },
+      scope: { type: 'string' },
+      bindingVersion: { type: 'integer' },
+      revision: { type: 'integer' },
+      changed: { type: 'array', items: { type: 'string' } },
+      replayed: { type: 'boolean' },
+      assets: { type: 'object' },
+      delta: { type: 'object' },
+    },
+    required: ['ok'],
+  },
+  render(args, value) {
+    if (value.ok === false) {
+      return [
+        {
+          type: 'text',
+          text:
+            'ledger refused the write: ' +
+            value.error +
+            (value.hint ? ' (' + value.hint + ')' : value.reason ? ' (' + value.reason + ')' : ''),
+        },
+      ]
+    }
+    const lines = Object.entries(value.assets || {}).map(([key, asset]) => {
+      return '- ' + key + ' (' + asset.type + ') ' + asset.label + ' = ' + JSON.stringify(asset.value)
+    })
+    return [
+      {
+        type: 'text',
+        text:
+          (value.ledgerId ? '[' + value.ledgerId + '] ' : '') +
+          'revision ' +
+          value.revision +
+          (value.replayed ? ' (replayed, nothing written)' : '') +
+          '\n' +
+          lines.join('\n'),
+      },
+    ]
+  },
+}
+
+const readOutput = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      error: { type: 'string' },
+      ledgerId: { type: 'string' },
+      scope: { type: 'string' },
+      bindingVersion: { type: 'integer' },
+      canWrite: { type: 'boolean' },
+      readOnlyReason: { type: 'string' },
+      revision: { type: 'integer' },
+      assets: { type: 'object' },
+      events: { type: 'array', items: { type: 'object' } },
+    },
+    required: ['ok'],
+  },
+  render(args, value) {
+    if (value.ok === false) return [{ type: 'text', text: 'read failed: ' + value.error }]
+    const assets = Object.entries(value.assets || {}).map(
+      ([key, asset]) => '- ' + key + ' ' + asset.label + ' = ' + JSON.stringify(asset.value),
+    )
+    const events = (value.events || []).map(
+      (event) =>
+        '- [' +
+        event.at +
+        '] ' +
+        event.op +
+        ' ' +
+        event.key +
+        ': ' +
+        JSON.stringify(event.before) +
+        ' -> ' +
+        JSON.stringify(event.after) +
+        (event.note ? ' // ' + event.note : ''),
+    )
+    const header =
+      (value.ledgerId ? '[' + value.ledgerId + (value.canWrite === false ? ' · read-only' : '') + '] ' : '') +
+      'revision ' +
+      value.revision
+    return [
+      {
+        type: 'text',
+        text: header + '\n' + assets.join('\n') + (events.length > 0 ? '\n\nhistory:\n' + events.join('\n') : ''),
+      },
+    ]
+  },
+}
+
+const inboxOutput = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      error: { type: 'string' },
+      count: { type: 'integer' },
+      items: { type: 'array', items: { type: 'object' } },
+    },
+    required: ['ok'],
+  },
+  render(args, value) {
+    if (value.ok === false) return [{ type: 'text', text: 'inbox failed: ' + value.error }]
+    if (value.count === 0) return [{ type: 'text', text: 'No pending panel actions for this session.' }]
+    const lines = value.items.map(
+      (item) =>
+        '- seq ' +
+        item.seq +
+        ' @ ' +
+        item.at +
+        (item.ledgerId ? ' [' + item.ledgerId + ']' : '') +
+        ' · ' +
+        JSON.stringify(item.payload && item.payload.type) +
+        ' ' +
+        JSON.stringify(item.payload && item.payload.params),
+    )
+    return [{ type: 'text', text: value.count + ' pending action(s):\n' + lines.join('\n') }]
+  },
+}
+
+/* ------------------------------------------------------------------- route */
+
+function send(res, status, payload) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(payload))
+}
+
+async function readBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 256 * 1024) throw new LedgerError('invalid-value', { reason: 'payload-too-large' })
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function readJson(req) {
+  const raw = await readBody(req)
+  if (!raw || raw.trim().length === 0) return {}
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new LedgerError('invalid-value', { reason: 'invalid-json' })
+  }
+}
+
+function sameOrigin(req) {
+  const origin = req.headers.origin
+  if (typeof origin !== 'string' || origin.length === 0) return true
+  const host = req.headers.host
+  if (typeof host !== 'string') return false
+  try {
+    return new URL(origin).host === host
+  } catch {
+    return false
+  }
+}
+
+/* ------------------------------------------------------------------- apply */
+
+export function registerLedger(ctx) {
+  noteLine('activated')
+
+  let ledger = null
+  try {
+    mkdirSync(storageDir(), { recursive: true, mode: 0o700 })
+    try {
+      chmodSync(storageDir(), 0o700)
+    } catch {
+      /* ignore */
+    }
+    ledger = openLedger(ledgerPath())
+    noteLine('ledger open')
+  } catch (error) {
+    noteLine('FAILED ledger: ' + safeErrorCode(error, 'ledger_open_error'))
+  }
+
+  const memoryBridge = createMemoryBoardBridge({
+    ledger,
+    loadSettings: () => loadSettings(settingsPath()),
+    noteLine,
+  })
+
+  let workspaceRegistry = null
+  let sessionStore = null
+  let agentPresets = null
+  let llmService = null
+  let toolsSub = null
+  let memoryToolDisposers = []
+
+  const mempipe = createMempipeRuntime({
+    homeDir: memoryHomePath(),
+    keyFilePath: memoryKeyPath(),
+    loadSettings: () => loadSettings(settingsPath()),
+    getLlm: () => llmService,
+    noteLine,
+  })
+  if (mempipe.available) {
+    memoryBridge.attachProvider(mempipe.asProvider(), 'mempipe')
+  }
+  if (typeof ctx.effect === 'function') {
+    try {
+      ctx.effect(
+        () => async () => {
+          try {
+            const closeRes = await mempipe.close()
+            if (closeRes && closeRes.timedOut) {
+              noteLine(
+                'mempipe close cleanup_timeout lingeringCount=' +
+                  closeRes.lingeringCount +
+                  ' pids=' +
+                  (Array.isArray(closeRes.lingeringPids) ? closeRes.lingeringPids.join(',') : ''),
+              )
+            }
+          } finally {
+            if (ledger !== null) {
+              try {
+                ledger.close()
+              } catch {
+                /* ignore */
+              }
+              ledger = null
+            }
+          }
+        },
+        'immersive-companion: runtime cleanup',
+      )
+    } catch {
+      /* cleanup optional */
+    }
+  }
+
+  // Per-turn binding snapshots keyed by `${sessionId}:${turnStartSeq}`.
+  const turnPins = new Map()
+  const sessionTurnOrder = new Map()
+  const activeTurnSeq = new Map()
+
+  function readSessionHeader(sessionId, exec) {
+    if (exec && exec.agent && exec.agent.session && exec.agent.session.header) {
+      return exec.agent.session.header
+    }
+    if (sessionStore && typeof sessionStore.get === 'function') {
+      try {
+        const s = sessionStore.get(sessionId)
+        if (s && s.header) return s.header
+      } catch {
+        /* ignore */
+      }
+    }
+    return null
+  }
+
+  function inspectActor(sessionId, exec) {
+    const header = readSessionHeader(sessionId, exec)
+    if (!header || typeof header !== 'object') {
+      return { role: 'unknown', agentPreset: null, identityVerified: false, header: null }
+    }
+    // Check origin/delegationDepth only; NEVER treat parentSession alone as subagent (normal forks set parentSession).
+    const isSubagent =
+      header.origin === 'subagent' ||
+      (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)
+    return {
+      role: isSubagent ? 'subagent' : 'main',
+      agentPreset: typeof header.agentPreset === 'string' && header.agentPreset.length > 0 ? header.agentPreset : null,
+      identityVerified: true,
+      header,
+    }
+  }
+
+  function resolveWorkspaceSync(sessionId, header) {
+    if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') {
+      return { available: false, id: null, title: null, reason: 'workspace-registry-unavailable' }
+    }
+    try {
+      const list = workspaceRegistry.list() || []
+      for (const ws of list) {
+        if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId)) {
+          return { available: true, id: ws.id, title: ws.title || ws.name || ws.id, reason: null }
+        }
+      }
+      const cwd = header && typeof header.cwd === 'string' ? header.cwd : null
+      if (cwd) {
+        for (const ws of list) {
+          if (ws && ws.path === cwd) {
+            return { available: true, id: ws.id, title: ws.title || ws.name || ws.id, reason: null }
+          }
+        }
+      }
+    } catch {
+      /* ignore registry errors */
+    }
+    return { available: false, id: null, title: null, reason: 'no-workspace' }
+  }
+
+  async function resolveWorkspaceForSession(sessionId, header) {
+    const sync = resolveWorkspaceSync(sessionId, header)
+    if (sync.available) return sync
+    const cwd = header && typeof header.cwd === 'string' ? header.cwd : null
+    if (workspaceRegistry && cwd && typeof workspaceRegistry.resolveByPath === 'function') {
+      try {
+        const ws = await workspaceRegistry.resolveByPath(cwd)
+        if (ws && ws.id) {
+          return { available: true, id: ws.id, title: ws.title || ws.name || ws.id, reason: null }
+        }
+      } catch {
+        /* non-existent dir or unowned */
+      }
+    }
+    return sync
+  }
+
+  function workspaceMetaForLedger(ledgerId) {
+    if (typeof ledgerId !== 'string' || !ledgerId.startsWith('project:')) return null
+    const wsId = ledgerId.slice('project:'.length)
+    if (workspaceRegistry && typeof workspaceRegistry.get === 'function') {
+      const ws = workspaceRegistry.get(wsId)
+      if (ws) return { id: wsId, exists: true, title: ws.title || ws.name || wsId }
+      return { id: wsId, exists: false, title: wsId.slice(0, 8) }
+    }
+    return { id: wsId, exists: null, title: wsId.slice(0, 8) }
+  }
+
+  function computeDefaultLedgerSync(sessionId, header, settings) {
+    const memoryStatus = memoryBridge.getStatus(settings)
+    if (settings.defaultScope === 'global' && memoryStatus.enabled) return 'global:default'
+    if (settings.defaultScope === 'project') {
+      const ws = resolveWorkspaceSync(sessionId, header)
+      if (ws.available && ws.id) return 'project:' + ws.id
+    }
+    return 'session:' + sessionId
+  }
+
+  async function computeDefaultLedgerId(sessionId, header, settings) {
+    const memoryStatus = await memoryBridge.getStatusAsync(settings)
+    if (settings.defaultScope === 'global' && memoryStatus.enabled) return 'global:default'
+    if (settings.defaultScope === 'project') {
+      const ws = await resolveWorkspaceForSession(sessionId, header)
+      if (ws.available && ws.id) return 'project:' + ws.id
+    }
+    return 'session:' + sessionId
+  }
+
+  async function resolveEffectiveBindingReadOnly(sessionId, header, settings) {
+    const existing = ledger.getBinding(sessionId)
+    if (existing.persisted) return existing
+    const defaultLedgerId = await computeDefaultLedgerId(sessionId, header, settings)
+    return {
+      sessionId,
+      ledgerId: defaultLedgerId,
+      bindingVersion: 0,
+      bindingSource: 'default-preview',
+      globalWriteGranted: false,
+      persisted: false,
+      updatedAt: null,
+    }
+  }
+
+  function formatLedgerLabel(ledgerId, binding, memoryStatus) {
+    const scope = scopeOf(ledgerId)
+    if (scope === 'session') return '仅本对话'
+    if (scope === 'project') {
+      const meta = workspaceMetaForLedger(ledgerId)
+      const name = (meta && meta.title) || ledgerId.slice('project:'.length, 'project:'.length + 8)
+      return meta && meta.exists === false ? '项目 · ' + name + '（文件夹已移除）' : '项目 · ' + name
+    }
+    if (scope === 'global') {
+      const st = memoryStatus || memoryBridge.getStatus(loadSettings(settingsPath()))
+      if (!st.enabled) return 'REVERIE 记忆板 · 已关闭'
+      if (st.source === 'external') return 'REVERIE 记忆板'
+      return binding && binding.globalWriteGranted ? '全部共用 · 可修改' : '全部共用 · 只读'
+    }
+    return ledgerId
+  }
+
+  function computePermissions(binding, actor, settings, options = {}) {
+    const strictIdentity = Boolean(options.strictIdentity)
+    const ledgerId = binding.ledgerId
+    const scope = scopeOf(ledgerId)
+
+    if (scope === 'global') {
+      const st = options.memoryStatus || memoryBridge.getStatus(settings)
+      const lockUnderscoreKeys = settings.lockGlobalUnderscoreKeys !== false || st.source === 'external'
+      if (!st.enabled) {
+        return { canWrite: false, readOnlyReason: 'memory-board-disabled', lockUnderscoreKeys: true }
+      }
+      if (st.source === 'external') {
+        return { canWrite: false, readOnlyReason: 'external-memory-owned', lockUnderscoreKeys: true }
+      }
+      if (actor.role === 'subagent') {
+        return { canWrite: false, readOnlyReason: 'subagent-forbidden', lockUnderscoreKeys }
+      }
+      if (strictIdentity && !actor.identityVerified) {
+        return { canWrite: false, readOnlyReason: 'identity-unverified', lockUnderscoreKeys }
+      }
+      if (!binding.globalWriteGranted) {
+        return { canWrite: false, readOnlyReason: 'global-read-only', lockUnderscoreKeys }
+      }
+      if (settings.globalPresetWhitelistEnabled) {
+        const list = Array.isArray(settings.globalPresetWhitelist) ? settings.globalPresetWhitelist : []
+        if (actor.agentPreset && !list.includes(actor.agentPreset)) {
+          return { canWrite: false, readOnlyReason: 'preset-not-allowed', lockUnderscoreKeys }
+        }
+        if (strictIdentity && (!actor.agentPreset || !list.includes(actor.agentPreset))) {
+          return { canWrite: false, readOnlyReason: 'preset-not-allowed', lockUnderscoreKeys }
+        }
+      }
+      return { canWrite: true, readOnlyReason: null, lockUnderscoreKeys }
+    }
+
+    if (scope === 'project') {
+      if (actor.role === 'subagent') {
+        return { canWrite: false, readOnlyReason: 'subagent-forbidden', lockUnderscoreKeys: false }
+      }
+      const wsMeta = workspaceMetaForLedger(ledgerId)
+      if (workspaceRegistry && wsMeta && wsMeta.exists === false) {
+        return { canWrite: false, readOnlyReason: 'workspace-deleted', lockUnderscoreKeys: false }
+      }
+      return { canWrite: true, readOnlyReason: null, lockUnderscoreKeys: false }
+    }
+
+    return { canWrite: true, readOnlyReason: null, lockUnderscoreKeys: false }
+  }
+
+  function recordTurnPin(sessionId, seq, pin) {
+    const k = sessionId + ':' + seq
+    turnPins.set(k, pin)
+    activeTurnSeq.set(sessionId, seq)
+    let order = sessionTurnOrder.get(sessionId)
+    if (!order) {
+      order = []
+      sessionTurnOrder.set(sessionId, order)
+    }
+    order.push(k)
+    while (order.length > MAX_PINS_PER_SESSION) {
+      const oldest = order.shift()
+      if (oldest) turnPins.delete(oldest)
+    }
+  }
+
+  function clearSessionPins(sessionId) {
+    activeTurnSeq.delete(sessionId)
+    const order = sessionTurnOrder.get(sessionId)
+    if (order) {
+      for (const k of order) turnPins.delete(k)
+      sessionTurnOrder.delete(sessionId)
+    }
+  }
+
+  function resolveTurnPin(sessionId, exec) {
+    const hasLiveSession = Boolean(exec && exec.agent && exec.agent.session)
+    if (!hasLiveSession) return { hasLiveSession: false, pin: null }
+    const turnSeq = activeTurnSeq.get(sessionId)
+    if (turnSeq === undefined) return { hasLiveSession: true, pin: null }
+    const pin = turnPins.get(sessionId + ':' + turnSeq) || null
+    return { hasLiveSession: true, pin }
+  }
+
+  async function buildStatePayload(sessionId, exec) {
+    const settings = loadSettings(settingsPath())
+    const actor = inspectActor(sessionId, exec)
+    const binding = await resolveEffectiveBindingReadOnly(sessionId, actor.header, settings)
+    const ws = await resolveWorkspaceForSession(sessionId, actor.header)
+    const scope = scopeOf(binding.ledgerId)
+    const memSnap =
+      scope === 'global'
+        ? await memoryBridge.readSnapshot(settings, { sessionId, cwd: actor.header && actor.header.cwd })
+        : null
+    const memoryStatus = memSnap ? memSnap.status : await memoryBridge.getStatusAsync(settings)
+    const snap = memSnap ? { revision: memSnap.revision, assets: memSnap.assets } : ledger.snapshotOf(binding.ledgerId)
+    const perms = computePermissions(binding, actor, settings, { strictIdentity: false, memoryStatus })
+    return {
+      sourceSessionId: sessionId,
+      scope,
+      ledgerId: binding.ledgerId,
+      ledgerLabel: formatLedgerLabel(binding.ledgerId, binding, memoryStatus),
+      bindingVersion: binding.bindingVersion,
+      bindingSource: binding.bindingSource,
+      globalWriteGranted: binding.globalWriteGranted,
+      persisted: binding.persisted,
+      workspace: ws,
+      permissions: perms,
+      memoryBoard: memoryStatus,
+      revision: snap.revision,
+      assets: snap.assets,
+      warnings: [],
+    }
+  }
+
+  /* ---------------------------------------------- optional host integrations */
+
+  ctx.inject(['workspaceRegistry'], (sub) => {
+    workspaceRegistry = sub.workspaceRegistry || null
+    noteLine('attached workspaceRegistry')
+  })
+
+  ctx.inject(['agentPresets'], (sub) => {
+    agentPresets = sub.agentPresets || null
+    noteLine('attached agentPresets')
+  })
+
+  try {
+    ctx.inject(['codexMemory'], (sub) => {
+      if (sub && sub.codexMemory) memoryBridge.attachProvider(sub.codexMemory, 'codexMemory')
+    })
+  } catch {
+    /* optional external memory system */
+  }
+
+  try {
+    ctx.inject(['memory'], (sub) => {
+      if (sub && sub.memory && !memoryBridge.hasExternal()) memoryBridge.attachProvider(sub.memory, 'memory')
+    })
+  } catch {
+    /* optional external memory system */
+  }
+
+  try {
+    ctx.inject(['llm'], (sub) => {
+      llmService = (sub && sub.llm) || null
+      noteLine('attached llm service')
+    })
+  } catch {
+    /* optional llm service */
+  }
+
+  ctx.inject(['sessions'], (sub) => {
+    sessionStore = sub.sessions || null
+    if (ledger === null || typeof sub.on !== 'function') return
+    try {
+      sub.on('session/event', (session, event) => {
+        if (!session || typeof session.id !== 'string' || !event) return
+        if (event.type === 'turn/start') {
+          try {
+            const settings = loadSettings(settingsPath())
+            let binding = ledger.getBinding(session.id)
+            if (!binding.persisted) {
+              const defLedger = computeDefaultLedgerSync(session.id, session.header, settings)
+              binding = ledger.ensureBinding(session.id, defLedger, 'default')
+            }
+            recordTurnPin(session.id, event.seq, {
+              ledgerId: binding.ledgerId,
+              bindingVersion: binding.bindingVersion,
+            })
+          } catch {
+            /* Do not break session log append. */
+          }
+        } else if (event.type === 'turn/end') {
+          activeTurnSeq.delete(session.id)
+          mempipe.scheduleSessionCapture(session)
+        }
+      })
+      sub.on('session/disposed', (session) => {
+        if (session && typeof session.id === 'string') {
+          clearSessionPins(session.id)
+          void mempipe.recordDshSession(session)
+        }
+      })
+      noteLine('attached sessions turn pinning')
+    } catch (error) {
+      noteLine('FAILED sessions hook: ' + safeErrorCode(error, 'sessions_hook_error'))
+    }
+  })
+
+  /* ------------------------------------------------------------------- tools */
+
+  function buildTools() {
+    return [
+      {
+        name: TOOL_STATE,
+        description: [
+          'Proactively maintain live durable state in the user\'s floating companion panel (project progress,',
+          'todos/done, current focus/blockers, study milestones, scores, achievements, and deadlines).',
+          'Call this in the SAME turn whenever the user starts, plans, or advances a project, multi-step task,',
+          'bug list, or todo list — do NOT wait to be asked. The panel is a structured ledger, NOT a second',
+          'chat transcript (tables/pickers/cards/charts inside a reply belong to render_ui).',
+          '',
+          'Types (declare on first write):',
+          '  progress { value: {current,total,correct} }  ops: set, advance ({currentDelta, correctDelta}; for project milestones set correct=current or 0)',
+          '  set      { value: ["Fix login","Tests"] }   ops: set, add, removeItem (use for todos, completed items, achievements)',
+          '  text     { value: "Implementing OAuth" }     ops: set (use for current focus, blocker, or milestone summary)',
+          '  number   { value: 45 }                       ops: set, inc (optional max clamps upper bound)',
+          '  record   { value: { wins: 3, losses: 2 } }   ops: set, incField (needs field)',
+          '  series   { value: [0, 1, 2] }                ops: set, append',
+          '  deadline { value: "2026-12-01T15:00:00Z" }   ops: set (ISO timestamp)',
+          '',
+          'Prefer `inc` / `add` / `removeItem` / `incField` / `advance` / `append` over read-modify-write: they are atomic.',
+          'On shared ledgers (project/global), overwriting/deleting existing keys or changing label/max/tone',
+          'with set/remove requires `expectedRevision`. Creating a brand-new key is atomic (`key-exists` if taken).',
+          'Global ledger writes also require explicit user permission in the panel header.',
+        ].join('\n'),
+        parameters: {
+          type: 'object',
+          properties: {
+            op: {
+              type: 'string',
+              enum: ['set', 'inc', 'add', 'removeItem', 'incField', 'advance', 'append', 'remove'],
+            },
+            key: { type: 'string' },
+            field: { type: 'string', description: 'incField only: which record field moves.' },
+            type: { type: 'string', enum: ['number', 'text', 'set', 'record', 'progress', 'series', 'deadline'] },
+            label: { type: 'string' },
+            value: {
+              description:
+                'Depends on op and type: a number for number/inc/append, a string for text/removeItem, an array of strings for set, an object for record, {currentDelta?, correctDelta?} for advance, an array of numbers for series, or an ISO timestamp string for deadline.',
+            },
+            max: { type: 'number' },
+            tone: { type: 'string' },
+            expectedRevision: { type: 'integer' },
+            opId: { type: 'string', description: 'Idempotency key. Defaults to the tool call id.' },
+            note: { type: 'string', description: 'Why it changed; stored in the audit trail.' },
+          },
+          required: ['op', 'key'],
+        },
+        output: stateOutput,
+        async execute(args, exec) {
+          const sessionId = exec && exec.agent && exec.agent.id
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            return failure(new LedgerError('no-session'))
+          }
+          try {
+            const settings = loadSettings(settingsPath())
+            const actor = inspectActor(sessionId, exec)
+            const defaultLedgerId = await computeDefaultLedgerId(sessionId, actor.header, settings)
+            const binding = ledger.ensureBinding(sessionId, defaultLedgerId, 'default')
+            const scope = scopeOf(binding.ledgerId)
+
+            const turnPin = resolveTurnPin(sessionId, exec)
+            let expectedLedgerId
+            let expectedBindingVersion
+            if (turnPin.pin) {
+              expectedLedgerId = turnPin.pin.ledgerId
+              expectedBindingVersion = turnPin.pin.bindingVersion
+            } else if (sessionStore !== null && turnPin.hasLiveSession && isSharedLedger(binding.ledgerId)) {
+              return failure(new LedgerError('binding-changed', { reason: 'turn-unverified' }))
+            }
+
+            // On Global scope, require verified main-session identity whenever a live session/store exists
+            // or whenever global scope is active, except mock calls without a session header still must fail
+            // if global requires strictIdentity.
+            const perms = computePermissions(binding, actor, settings, {
+              strictIdentity: scope === 'global',
+            })
+
+            const result = ledger.apply({
+              sessionId,
+              defaultLedgerId,
+              expectedLedgerId,
+              expectedBindingVersion,
+              readOnly: !perms.canWrite,
+              readOnlyReason: perms.readOnlyReason,
+              lockUnderscoreKeys: perms.lockUnderscoreKeys,
+              actorRole: actor.role,
+              actorPreset: actor.agentPreset,
+              opId:
+                typeof args.opId === 'string' && args.opId.length > 0
+                  ? args.opId
+                  : (exec && exec.callId) || 'auto-' + Date.now(),
+              op: args.op,
+              key: args.key,
+              field: args.field,
+              type: args.type,
+              label: args.label,
+              value: args.value,
+              max: args.max,
+              tone: args.tone,
+              expectedRevision: args.expectedRevision,
+              note: args.note,
+            })
+
+            return Object.assign({}, result, { scope: scopeOf(result.ledgerId) })
+          } catch (error) {
+            return failure(error)
+          }
+        },
+      },
+      {
+        name: TOOL_READ,
+        description: [
+          'Read the currently bound Immersive panel ledger: scope, permissions, current assets, and',
+          'optionally change history. Reading is side-effect free and never alters bindings.',
+        ].join('\n'),
+        parameters: {
+          type: 'object',
+          properties: {
+            keys: { type: 'array', items: { type: 'string' }, description: 'Only these keys.' },
+            history: { type: 'integer', description: 'How many past events to include (max 200).' },
+          },
+        },
+        output: readOutput,
+        async execute(args, exec) {
+          try {
+            const sessionId = exec && exec.agent && exec.agent.id
+            if (typeof sessionId !== 'string' || sessionId.length === 0) {
+              return failure(new LedgerError('no-session'))
+            }
+            const settings = loadSettings(settingsPath())
+            const actor = inspectActor(sessionId, exec)
+            const binding = await resolveEffectiveBindingReadOnly(sessionId, actor.header, settings)
+            const scope = scopeOf(binding.ledgerId)
+            const memSnap =
+              scope === 'global'
+                ? await memoryBridge.readSnapshot(settings, { sessionId, cwd: actor.header && actor.header.cwd })
+                : null
+            const memoryStatus = memSnap ? memSnap.status : await memoryBridge.getStatusAsync(settings)
+            const snapshot = memSnap
+              ? { revision: memSnap.revision, assets: memSnap.assets }
+              : ledger.snapshotOf(binding.ledgerId)
+            const perms = computePermissions(binding, actor, settings, {
+              strictIdentity: scope === 'global',
+              memoryStatus,
+            })
+            const wanted = Array.isArray(args.keys) && args.keys.length > 0 ? args.keys : null
+            const assets = {}
+            for (const [key, asset] of Object.entries(snapshot.assets)) {
+              if (wanted === null || wanted.indexOf(key) >= 0) assets[key] = asset
+            }
+            return {
+              ok: true,
+              ledgerId: binding.ledgerId,
+              scope,
+              bindingVersion: binding.bindingVersion,
+              canWrite: perms.canWrite,
+              readOnlyReason: perms.readOnlyReason || undefined,
+              revision: snapshot.revision,
+              assets,
+              events:
+                args.history && !(scope === 'global' && memoryStatus.source === 'external')
+                  ? ledger.historyOf(binding.ledgerId, wanted, args.history)
+                  : undefined,
+            }
+          } catch (error) {
+            return failure(error)
+          }
+        },
+      },
+      {
+        name: TOOL_INBOX,
+        description: [
+          'Read what the user clicked in the Immersive panel for THIS session.',
+          'Reading marks the items delivered but does NOT settle them: call ' + TOOL_ACK + ' once you',
+          'have actually applied the consequence, otherwise the action stays pending.',
+        ].join('\n'),
+        parameters: {
+          type: 'object',
+          properties: {
+            limit: { type: 'integer' },
+            markDelivered: { type: 'boolean' },
+          },
+        },
+        output: inboxOutput,
+        async execute(args, exec) {
+          try {
+            const sessionId = exec && exec.agent && exec.agent.id
+            const items = ledger.pendingIntents(sessionId, args.limit, args.markDelivered)
+            return { ok: true, count: items.length, items }
+          } catch (error) {
+            return failure(error)
+          }
+        },
+      },
+      {
+        name: TOOL_ACK,
+        description: [
+          'Settle a panel action after its consequence has been applied to the ledger.',
+          'Acking is scoped to your own session: another session\'s action cannot be acked here.',
+        ].join('\n'),
+        parameters: {
+          type: 'object',
+          properties: {
+            seq: { type: 'integer' },
+            revision: { type: 'integer', description: 'Ledger revision you applied it at.' },
+            note: { type: 'string' },
+          },
+          required: ['seq'],
+        },
+        output: {
+          schema: {
+            type: 'object',
+            properties: { ok: { type: 'boolean' }, error: { type: 'string' }, seq: { type: 'integer' } },
+            required: ['ok'],
+          },
+          render(args, value) {
+            return [{ type: 'text', text: value.ok ? 'action ' + value.seq + ' settled' : 'ack failed: ' + value.error }]
+          },
+        },
+        async execute(args, exec) {
+          try {
+            const sessionId = exec && exec.agent && exec.agent.id
+            const result = ledger.ackIntent(args.seq, sessionId, args.note, args.revision)
+            return { ok: true, seq: result.seq }
+          } catch (error) {
+            return failure(error)
+          }
+        },
+      },
+    ]
+  }
+
+  function safeToolErrorMessage(error) {
+    const code = safeErrorCode(error, 'retrieval_error')
+    switch (code) {
+      case 'python-missing':
+        return 'python3 is not available on this machine'
+      case 'mempipe-unavailable':
+      case 'mempipe-incomplete':
+      case 'worker-script-missing':
+        return 'REVERIE memory runtime is unavailable'
+      case 'worker_timeout':
+        return 'memory retrieval timed out'
+      case 'worker_closed':
+        return 'memory worker is closed'
+      case 'retrieval_error':
+        return 'invalid or unreadable memory path'
+      default:
+        return 'memory operation failed (' + code + ')'
+    }
+  }
+
+  function buildMemoryTools() {
+    const jsonRender = (args, value) => [{ type: 'text', text: JSON.stringify(value) }]
+    return [
+      {
+        name: TOOL_MEMORY_LIST,
+        description:
+          'List entries inside the long-term agent memory directory (memory_summary.md and rollout_summaries/). Paths are relative to memory root.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative subdirectory path inside memory root (optional).' },
+            cursor: { type: 'string', description: 'Pagination cursor returned by a previous list call.' },
+            max_results: { type: 'integer', description: 'Maximum entries to return (cap 2000).' },
+          },
+        },
+        output: { schema: { type: 'object' }, render: jsonRender },
+        async execute(args) {
+          try {
+            const res = await mempipe.list(args || {})
+            return { ok: true, ...res }
+          } catch (error) {
+            return { ok: false, error: safeErrorCode(error, 'retrieval_error'), message: safeToolErrorMessage(error) }
+          }
+        },
+      },
+      {
+        name: TOOL_MEMORY_READ,
+        description:
+          'Read a long-term memory file or rollout summary sidecar by relative path (e.g. "memory_summary.md" or "rollout_summaries/<file>.md").',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative path inside memory root.' },
+            line_offset: { type: 'integer', description: '1-based starting line number.' },
+            max_lines: { type: 'integer', description: 'Maximum lines to read.' },
+          },
+          required: ['path'],
+        },
+        output: { schema: { type: 'object' }, render: jsonRender },
+        async execute(args) {
+          try {
+            const res = await mempipe.read(args || {})
+            return { ok: true, ...res }
+          } catch (error) {
+            return { ok: false, error: safeErrorCode(error, 'retrieval_error'), message: safeToolErrorMessage(error) }
+          }
+        },
+      },
+      {
+        name: TOOL_MEMORY_SEARCH,
+        description:
+          'Search long-term memory files and rollout sidecars by keyword queries to recall user preferences, project conventions, or past decisions.',
+        parameters: {
+          type: 'object',
+          properties: {
+            queries: { type: 'array', items: { type: 'string' }, description: 'Non-empty list of search terms.' },
+            match_mode: { type: 'string', description: 'any | all_on_same_line | all_within_lines:<n>' },
+            path: { type: 'string', description: 'Optional relative directory/file scope.' },
+            cursor: { type: 'string' },
+            context_lines: { type: 'integer', description: 'Lines of surrounding context per match.' },
+            case_sensitive: { type: 'boolean' },
+            normalized: { type: 'boolean' },
+            max_results: { type: 'integer', description: 'Max matches (cap 200).' },
+          },
+          required: ['queries'],
+        },
+        output: { schema: { type: 'object' }, render: jsonRender },
+        async execute(args) {
+          try {
+            const res = await mempipe.search(args || {})
+            return { ok: true, ...res }
+          } catch (error) {
+            return { ok: false, error: safeErrorCode(error, 'retrieval_error'), message: safeToolErrorMessage(error) }
+          }
+        },
+      },
+    ]
+  }
+
+  function syncMemoryTools(settingsOverride) {
+    if (!toolsSub || !mempipe.available) return
+    while (memoryToolDisposers.length > 0) {
+      const dispose = memoryToolDisposers.pop()
+      try {
+        if (typeof dispose === 'function') dispose()
+      } catch {
+        /* ignore */
+      }
+    }
+    const settings = settingsOverride || loadSettings(settingsPath())
+    if (settings.memoryBoardEnabled === false || settings.memoryToolsEnabled === false) return
+    for (const tool of buildMemoryTools()) {
+      try {
+        const reg = toolsSub.tools.register(tool)
+        if (typeof reg === 'function') {
+          memoryToolDisposers.push(reg)
+          if (typeof toolsSub.effect === 'function') toolsSub.effect(() => reg, 'immersive-companion: ' + tool.name)
+        }
+        noteLine('registered memory tool ' + tool.name)
+      } catch (error) {
+        noteLine('FAILED memory tool ' + tool.name + ': ' + safeErrorCode(error, 'tool_register_error'))
+      }
+    }
+  }
+
+  ctx.inject(['tools'], (sub) => {
+    toolsSub = sub
+    if (ledger === null) {
+      noteLine('tools skipped: no ledger')
+      return
+    }
+    for (const tool of buildTools()) {
+      try {
+        sub.effect(() => sub.tools.register(tool), 'immersive-companion: ' + tool.name)
+        noteLine('registered tool ' + tool.name)
+      } catch (error) {
+        noteLine('FAILED tool ' + tool.name + ': ' + safeErrorCode(error, 'tool_register_error'))
+      }
+    }
+    syncMemoryTools()
+  })
+
+  function resolvePromptSnapshot(context) {
+    if (ledger === null) return null
+    let pending = 0
+    const expired = []
+    let scopeLine = ''
+    let digestLine = ''
+    let activeScope = 'session'
+    let canWrite = true
+    let readOnlyReason = ''
+    let lockUnderscore = false
+    const settings = loadSettings(settingsPath())
+
+    try {
+      const scopeObj = context && context.scope
+      const scoped =
+        scopeObj && typeof scopeObj === 'object' && typeof scopeObj.id === 'string' && scopeObj.id.length > 0
+          ? scopeObj.id
+          : typeof scopeObj === 'string' && scopeObj.length > 0
+            ? scopeObj
+            : context && context.agent && typeof context.agent.id === 'string' && context.agent.id.length > 0
+              ? context.agent.id
+              : undefined
+
+      if (scoped) {
+        pending = ledger.pendingIntents(scoped, 100, false).length
+        const binding = ledger.getBinding(scoped)
+        const header =
+          (context && context.agent && context.agent.session && context.agent.session.header) ||
+          (sessionStore && typeof sessionStore.get === 'function'
+            ? (sessionStore.get(scoped) || {}).header || null
+            : null)
+        const effectiveLedgerId = binding.persisted
+          ? binding.ledgerId
+          : computeDefaultLedgerSync(scoped, header, settings)
+        const effectiveBinding = binding.persisted
+          ? binding
+          : {
+              ledgerId: effectiveLedgerId,
+              bindingVersion: 0,
+              globalWriteGranted: false,
+            }
+        activeScope = scopeOf(effectiveLedgerId)
+        const actor = inspectActor(scoped, { agent: context && context.agent, session: header ? { header } : null })
+        const memStatus = activeScope === 'global' ? memoryBridge.getStatus(settings) : null
+        const perms = computePermissions(effectiveBinding, actor, settings, {
+          strictIdentity: activeScope === 'global' && Boolean(header),
+          memoryStatus: memStatus || undefined,
+        })
+        canWrite = perms.canWrite
+        readOnlyReason = perms.readOnlyReason || ''
+        lockUnderscore = perms.lockUnderscoreKeys
+        scopeLine =
+          'Active ledger: ' +
+          effectiveLedgerId +
+          ' (' +
+          activeScope +
+          (canWrite ? ', writable' : ', READ-ONLY: ' + (readOnlyReason || 'read-only')) +
+          ').'
+
+        const nowMs = Date.now()
+        if (memStatus && memStatus.source === 'external') {
+          digestLine = 'Current panel (Memory Board): managed externally by the memory system.'
+        } else {
+          const snap = ledger.snapshotOf(effectiveLedgerId)
+          const assets = snap.assets || {}
+          digestLine = summarizeLedgerForPrompt(assets, snap.revision)
+          for (const asset of Object.values(assets)) {
+            if (asset && asset.type === 'deadline') {
+              const at = Date.parse(asset.value)
+              if (Number.isFinite(at) && at <= nowMs) expired.push(asset)
+            }
+          }
+        }
+      }
+    } catch {
+      return null
+    }
+
+    return {
+      pending,
+      expired,
+      scopeLine,
+      digestLine,
+      activeScope,
+      canWrite,
+      readOnlyReason,
+      lockUnderscore,
+      settings,
+    }
+  }
+
+  ctx.inject(['systemPrompt'], (sub) => {
+    try {
+      sub.effect(
+        () =>
+          sub.systemPrompt.section({
+            name: 'immersive-companion.panel',
+            order: PROMPT_ORDER,
+            interpolate: false,
+            text: (context) => {
+              const info = resolvePromptSnapshot(context)
+              if (!info) return ''
+              const { pending, expired, scopeLine, digestLine, activeScope, canWrite, lockUnderscore, settings } = info
+
+              const lines = [
+                '## Immersive Companion Panel & Smart UI',
+                'The floating panel is a durable state ledger between you and the user',
+                '(project progress, todo lists, current focus/blockers, study milestones, achievements, scores), not a second chat transcript.',
+                'Answer from it when the reply depends on that history: call ' + TOOL_READ + '.',
+                'When that state changes, call ' + TOOL_STATE + ' — prefer inc/add/removeItem/incField/advance/append;',
+                'the write returns the whole ledger, so no read is needed first.',
+                'One-off visuals (cards, pickers, tables, charts) belong to render_ui, never the ledger.',
+              ]
+              if (scopeLine) lines.push(scopeLine)
+              if (digestLine) lines.push(digestLine)
+
+              if (settings.proactiveAssist) {
+                lines.push(
+                  'Proactive UI rule: 默认优先调用 render_ui。只要回答包含 3 条以上结构化清单/能力介绍/功能汇总/步骤拆解、2 个以上方案对比或选项、表格/看板/流程图/表单，必须直接调用 render_ui 渲染卡片或网格并附带可点击的 @ToAssistant 快捷按钮，正文只留 1–2 句精炼总结，不要把卡片内容重复写成一大段 Markdown；仅在 1–3 句简单闲聊或纯代码修改时跳过。',
+                )
+              }
+
+              if (!canWrite) {
+                lines.push('This ledger is READ-ONLY for this conversation: do NOT call ' + TOOL_STATE + '.')
+              } else {
+                if (activeScope === 'global') {
+                  lines.push(
+                    'Global admission contract: only record durable cross-project facts, long-term personal goals,',
+                    'or explicit user-requested milestones. Never store single-repo CI/bugs, temporary tasks, or chat logs here.',
+                  )
+                }
+                if (settings.proactiveAssist) {
+                  if (activeScope === 'project') {
+                    lines.push(
+                      'Proactive project tracking: 当前面板为「项目共享」，同工作区所有对话共用。只要用户开始或推进任何项目开发、排错清单、需求拆解、里程碑或待办事项，无需等待用户提醒，同轮主动调用 ' +
+                        TOOL_STATE +
+                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），并在步骤完成时随手用 advance/add/removeItem 同步。',
+                    )
+                  } else if (activeScope === 'global') {
+                    lines.push(
+                      'Proactive global tracking: 当前面板为「全局共享（已授权可写）」。只要用户提及或推进跨项目长期目标、个人待办或重要里程碑，主动调用 ' +
+                        TOOL_STATE +
+                        ' 同步记录（单仓库临时排错或闲聊不写入全局）。',
+                    )
+                  } else {
+                    lines.push(
+                      'Proactive tracking: 只要用户开始或推进多步骤任务、项目/功能计划、待办清单、排错、学习或游戏进度，无需等待用户开口要求，同轮主动调用 ' +
+                        TOOL_STATE +
+                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），完成一步顺手增量更新。',
+                    )
+                  }
+                }
+              }
+
+              if (!lockUnderscore) {
+                lines.push(
+                  'Optional hidden "_" text keys customize presentation without rendering as rows:',
+                  '_title, _subtitle, _badge, _action (button prompt),',
+                  '_tone (neutral|emerald|amber|pink|purple),',
+                  '_setStyle (checklist|gallery),',
+                  '_cover (built-in SVG presets: preset:night|preset:grid|preset:dusk|preset:aurora, or an image URL already present in the conversation).',
+                )
+              } else {
+                lines.push('Presentation keys ("_title", "_tone", "_cover", "_action", etc.) are locked by user settings on Global.')
+              }
+
+              if (pending > 0) {
+                lines.push(pending + ' panel action(s) waiting. Call ' + TOOL_INBOX + ', apply the consequence, then ' + TOOL_ACK + '.')
+              }
+
+              if (expired.length > 0) {
+                if (activeScope === 'session') {
+                  lines.push(
+                    'Expired deadline(s): ' +
+                      expired.map((a) => a.key + ' (' + a.label + ', expired at ' + a.value + ')').join('; ') +
+                      '. Settle the consequence in this turn, then remove or update the deadline via ' +
+                      TOOL_STATE +
+                      '.',
+                  )
+                } else {
+                  lines.push(
+                    'Expired deadline(s) on shared ledger: ' +
+                      expired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
+                      '. Shared deadlines are settled explicitly from the floating panel button to avoid duplicate settlement across conversations.',
+                  )
+                }
+              }
+
+              return lines.join('\n')
+            },
+          }),
+        'immersive-companion: panel prompt section',
+      )
+      noteLine('registered prompt section')
+
+      sub.effect(
+        () =>
+          sub.systemPrompt.section({
+            name: 'immersive-companion.memory',
+            order: MEMORY_PROMPT_ORDER,
+            interpolate: false,
+            text: () => {
+              const settings = loadSettings(settingsPath())
+              if (settings.memoryBoardEnabled === false || !mempipe.available) return ''
+              return mempipe.injectBlockSync(settings.memoryBudgetTokens)
+            },
+          }),
+        'immersive-companion: memory prompt section',
+      )
+      noteLine('registered memory prompt section')
+
+      if (typeof sub.systemPrompt.context === 'function') {
+        sub.effect(
+          () =>
+            sub.systemPrompt.context({
+              name: 'immersive-companion:live',
+              order: CONTEXT_ORDER,
+              interpolate: false,
+              text: (context) => {
+                const info = resolvePromptSnapshot(context)
+                if (!info) return ''
+                const { pending, expired, scopeLine, digestLine, activeScope, canWrite, settings } = info
+                const out = ['[伴生面板 / Companion Panel] ' + (scopeLine || 'Ledger active.')]
+                if (digestLine) out.push(digestLine)
+                if (pending > 0) {
+                  out.push(pending + ' panel action(s) waiting: call ' + TOOL_INBOX + ' -> apply -> ' + TOOL_ACK + '.')
+                }
+                if (expired.length > 0) {
+                  out.push(
+                    (activeScope === 'session' ? 'Expired deadline(s): ' : 'Expired shared deadline(s): ') +
+                      expired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
+                      '.',
+                  )
+                }
+                if (settings.proactiveAssist) {
+                  out.push(
+                    '默认 UI 优先（render_ui）：回答若含 3+ 条清单/自我介绍/能力汇总/步骤/对比/选项/表格/看板，直接调用 render_ui 渲染交互卡片（带 @ToAssistant 快捷按钮），正文仅留 1–2 句总结；仅简单闲聊或纯改代码时跳过。',
+                  )
+                  if (canWrite) {
+                    out.push(
+                      activeScope === 'global'
+                        ? '默认主动记账（' +
+                          TOOL_STATE +
+                          '）：当前为可写全局账本，涉及跨项目长期目标或重要待办里程碑时主动同步更新，无需等用户提醒（临时琐事勿入全局）。'
+                        : '默认主动记账（' +
+                          TOOL_STATE +
+                          '）：涉及项目推进、多步任务、排错清单、待办或目标时，同轮主动初始化/更新 progress、todos（set）与 focus（text），无需等用户要求。',
+                    )
+                  }
+                }
+                if (!canWrite) {
+                  out.push('READ-ONLY: 禁止调用 ' + TOOL_STATE + '。')
+                }
+                return out.join('\n')
+              },
+            }),
+          'immersive-companion: live context',
+        )
+        noteLine('registered runtime context')
+      }
+    } catch (error) {
+      noteLine('FAILED prompt: ' + safeErrorCode(error, 'prompt_register_error'))
+    }
+  })
+
+  /* ------------------------------------------------------------------ routes */
+
+  ctx.inject(['webServer'], (sub) => {
+    const route = (path, handler, label) => {
+      try {
+        sub.effect(() => sub.webServer.register({ kind: 'exact', path, handler }), label)
+        noteLine('registered route ' + path)
+      } catch (error) {
+        noteLine('FAILED route ' + path + ': ' + safeErrorCode(error, 'route_register_error'))
+      }
+    }
+
+    route(
+      STATE_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'GET') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const url = new URL(req.url || '/', 'http://127.0.0.1')
+          const sessionId = url.searchParams.get('sessionId')
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            send(res, 400, { error: 'sessionId-required' })
+            return
+          }
+          const payload = await buildStatePayload(sessionId, null)
+          send(res, 200, payload)
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: state route',
+    )
+
+    route(
+      BINDING_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'PUT' && req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const body = await readJson(req)
+          const sessionId = body.sessionId
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            send(res, 400, { error: 'sessionId-required' })
+            return
+          }
+          const mode = body.mode
+          if (!ALLOWED_SCOPES.includes(mode)) {
+            send(res, 400, { error: 'invalid-mode', allowed: ALLOWED_SCOPES })
+            return
+          }
+
+          const settings = loadSettings(settingsPath())
+          const actor = inspectActor(sessionId, null)
+
+          let targetLedgerId = 'session:' + sessionId
+          if (mode === 'project') {
+            const ws = await resolveWorkspaceForSession(sessionId, actor.header)
+            if (!ws.available || !ws.id) {
+              send(res, 400, { error: 'no-workspace', reason: ws.reason || 'no-workspace' })
+              return
+            }
+            targetLedgerId = 'project:' + ws.id
+          } else if (mode === 'global') {
+            const memStatus = await memoryBridge.getStatusAsync(settings)
+            if (!memStatus.enabled) {
+              send(res, 409, {
+                ok: false,
+                error: 'memory-board-disabled',
+                hint: 'REVERIE 记忆板开关已关闭，请先在设置中开启后再切换',
+              })
+              return
+            }
+            targetLedgerId = 'global:default'
+          }
+
+          const memStatusForGrant = mode === 'global' ? await memoryBridge.getStatusAsync(settings) : null
+          const requestGrant =
+            mode === 'global' &&
+            body.globalWriteGranted === true &&
+            !(memStatusForGrant && memStatusForGrant.source === 'external')
+          if (requestGrant) {
+            if (actor.role === 'subagent') {
+              send(res, 403, { error: 'subagent-forbidden' })
+              return
+            }
+            if (settings.globalPresetWhitelistEnabled) {
+              const list = Array.isArray(settings.globalPresetWhitelist) ? settings.globalPresetWhitelist : []
+              if (!actor.agentPreset || !list.includes(actor.agentPreset)) {
+                send(res, 403, {
+                  error: 'preset-not-allowed',
+                  agentPreset: actor.agentPreset,
+                  whitelist: list,
+                })
+                return
+              }
+            }
+          }
+
+          const currentBinding = ledger.getBinding(sessionId)
+          if (
+            Number.isInteger(body.expectedBindingVersion) &&
+            !currentBinding.persisted &&
+            body.expectedBindingVersion !== 0
+          ) {
+            send(res, 409, {
+              ok: false,
+              error: 'binding-changed',
+              expected: body.expectedBindingVersion,
+              actual: currentBinding.bindingVersion,
+            })
+            return
+          }
+
+          ledger.bindSession(sessionId, targetLedgerId, {
+            source: 'manual',
+            expectedBindingVersion: Number.isInteger(body.expectedBindingVersion)
+              ? body.expectedBindingVersion
+              : undefined,
+            globalWriteGranted: requestGrant,
+            actorSessionId: sessionId,
+          })
+
+          const payload = await buildStatePayload(sessionId, null)
+          send(res, 200, Object.assign({ ok: true }, payload))
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: binding route',
+    )
+
+    route(
+      SETTINGS_ROUTE,
+      async (req, res) => {
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        if (req.method === 'GET') {
+          try {
+            const loadedSettings = loadSettings(settingsPath())
+            const settings = sanitizeSettingsForPublic(loadedSettings)
+            const memoryBoard = await memoryBridge.getStatusAsync(loadedSettings)
+            let presets = []
+            if (agentPresets && typeof agentPresets.list === 'function') {
+              try {
+                const listed = await agentPresets.list()
+                if (Array.isArray(listed)) {
+                  presets = listed.map((p) => ({
+                    id: p.id || p.name,
+                    title: p.title || p.name || p.id,
+                  }))
+                }
+              } catch {
+                /* preset list optional */
+              }
+            }
+            const rawLedgers = ledger.listLedgers()
+            // Ensure global:default is always inspectable even before its first write.
+            if (!rawLedgers.some((l) => l.ledgerId === 'global:default')) {
+              rawLedgers.unshift({
+                ledgerId: 'global:default',
+                revision: 0,
+                createdAt: null,
+                assetCount: 0,
+                sessionCount: 0,
+              })
+            }
+            const ledgers = rawLedgers.map((item) => {
+              const scope = scopeOf(item.ledgerId)
+              const wsMeta = scope === 'project' ? workspaceMetaForLedger(item.ledgerId) : null
+              return Object.assign({}, item, {
+                scope,
+                label: formatLedgerLabel(item.ledgerId, { globalWriteGranted: false }, memoryBoard),
+                workspace: wsMeta,
+              })
+            })
+            const bindings = ledger.listBindings().map((b) =>
+              Object.assign({}, b, {
+                scope: scopeOf(b.ledgerId),
+                ledgerLabel: formatLedgerLabel(b.ledgerId, b, memoryBoard),
+              }),
+            )
+            const llmModels = await mempipe.listAvailableDshModels()
+            const memoryStats = mempipe.getStatsSync()
+            const hasCustomApiKey = mempipe.hasCustomApiKey()
+            send(res, 200, {
+              ok: true,
+              settings,
+              memoryBoard,
+              memoryStats,
+              llmModels,
+              hasCustomApiKey,
+              presets,
+              ledgers,
+              bindings,
+            })
+          } catch (error) {
+            send(res, errorStatus(error), failure(error))
+          }
+          return
+        }
+
+        if (req.method === 'PUT' || req.method === 'POST') {
+          if (!sameOrigin(req)) {
+            send(res, 403, { error: 'origin-rejected' })
+            return
+          }
+          try {
+            const body = await readJson(req)
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              send(res, 400, { ok: false, error: 'invalid-value', field: 'body' })
+              return
+            }
+            if (body.memoryCustomApiKey !== undefined && typeof body.memoryCustomApiKey !== 'string') {
+              send(res, 400, { ok: false, error: 'invalid-value', field: 'memoryCustomApiKey' })
+              return
+            }
+            if (Object.prototype.hasOwnProperty.call(body, 'memoryCustomBaseUrl')) {
+              const endpointCheck = validateCustomEndpointUrl(body.memoryCustomBaseUrl)
+              if (!endpointCheck.ok) {
+                send(res, 400, { ok: false, error: 'invalid_custom_endpoint' })
+                return
+              }
+            }
+
+            const hasKeyInput = typeof body.memoryCustomApiKey === 'string'
+            const wantsClearKey = body.clearCustomApiKey === true
+            const keyMutating = hasKeyInput || wantsClearKey
+
+            const sPath = settingsPath()
+            const prevSettingsRaw = existsSync(sPath) ? readFileSync(sPath, 'utf8') : null
+            const restoreKey = keyMutating ? mempipe.captureKeySnapshot() : null
+
+            const cleanPatch = Object.assign({}, body)
+            delete cleanPatch.memoryCustomApiKey
+            delete cleanPatch.clearCustomApiKey
+
+            let next
+            try {
+              next = saveSettings(sPath, cleanPatch)
+              if (wantsClearKey) {
+                mempipe.clearCustomApiKey()
+              } else if (hasKeyInput) {
+                mempipe.saveCustomApiKey(body.memoryCustomApiKey)
+              }
+              ledger.recordAudit(
+                'settings',
+                'settings',
+                null,
+                buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey }),
+              )
+            } catch (writeErr) {
+              if (restoreKey) {
+                try {
+                  restoreKey()
+                } catch {
+                  /* ignore rollback error */
+                }
+              }
+              try {
+                if (prevSettingsRaw === null) {
+                  try {
+                    unlinkSync(sPath)
+                  } catch {
+                    /* ignore */
+                  }
+                } else {
+                  saveSettings(sPath, JSON.parse(prevSettingsRaw))
+                }
+              } catch {
+                /* ignore settings rollback error */
+              }
+              throw writeErr
+            }
+
+            mempipe.bumpConfigGeneration()
+            syncMemoryTools(next)
+            void mempipe.reconfigure()
+            send(res, 200, {
+              ok: true,
+              settings: sanitizeSettingsForPublic(next),
+              hasCustomApiKey: mempipe.hasCustomApiKey(),
+            })
+          } catch (error) {
+            send(res, errorStatus(error), failure(error))
+          }
+          return
+        }
+
+        send(res, 405, { error: 'method-not-allowed' })
+      },
+      'immersive-companion: settings route',
+    )
+
+    route(
+      MEMORY_CONSOLIDATE_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        try {
+          const active = []
+          if (sessionStore && typeof sessionStore.values === 'function') {
+            for (const s of sessionStore.values()) active.push(s)
+          }
+          const result = await mempipe.consolidateNow(active)
+          const statusCode = result.ok
+            ? 200
+            : result.status === 'disabled' || result.error === 'memory-board-disabled'
+              ? 409
+              : 502
+          send(res, statusCode, Object.assign({}, result, { memoryStats: mempipe.getStatsSync() }))
+        } catch (error) {
+          send(res, 500, failure(error))
+        }
+      },
+      'immersive-companion: memory consolidate route',
+    )
+
+    route(
+      LEDGER_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'GET') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const url = new URL(req.url || '/', 'http://127.0.0.1')
+          const ledgerId = url.searchParams.get('ledgerId')
+          if (typeof ledgerId !== 'string' || ledgerId.length === 0) {
+            send(res, 400, { error: 'ledgerId-required' })
+            return
+          }
+          const historyLimit = Number(url.searchParams.get('history') || 30)
+          const settings = loadSettings(settingsPath())
+          const memStatus = ledgerId === 'global:default' ? await memoryBridge.getStatusAsync(settings) : null
+          if (memStatus && memStatus.source === 'external') {
+            const memSnap = await memoryBridge.readSnapshot(settings, { source: 'settings' })
+            send(res, 200, {
+              ok: true,
+              ledgerId,
+              scope: scopeOf(ledgerId),
+              label: formatLedgerLabel(ledgerId, { globalWriteGranted: false }, memSnap.status),
+              memoryBoard: memSnap.status,
+              revision: memSnap.revision,
+              assets: memSnap.assets,
+              events: [],
+              audit: ledger.auditEntries(ledgerId, 30),
+            })
+            return
+          }
+          const snap = ledger.snapshotOf(ledgerId)
+          const events = ledger.historyOf(ledgerId, null, Number.isFinite(historyLimit) ? historyLimit : 30)
+          const audit = ledger.auditEntries(ledgerId, 30)
+          send(res, 200, {
+            ok: true,
+            ledgerId,
+            scope: scopeOf(ledgerId),
+            label: formatLedgerLabel(ledgerId, { globalWriteGranted: false }, memStatus || undefined),
+            revision: snap.revision,
+            assets: snap.assets,
+            events,
+            audit,
+          })
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: ledger detail route',
+    )
+
+    route(
+      GLOBAL_META_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const body = await readJson(req)
+          const result = ledger.writeGlobalMeta({
+            updates: body.updates,
+            actorSessionId: body.actorSessionId || 'settings',
+          })
+          send(res, 200, result)
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: global meta route',
+    )
+
+    route(
+      IMPORT_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const body = await readJson(req)
+          const result = ledger.importAssets({
+            fromLedgerId: body.fromLedgerId,
+            toLedgerId: body.toLedgerId,
+            keys: body.keys,
+            conflictMode: body.conflictMode === 'overwrite' ? 'overwrite' : 'skip',
+            includeUnderscore: Boolean(body.includeUnderscore),
+            actorSessionId: body.actorSessionId || 'settings',
+            expectedToRevision: Number.isInteger(body.expectedToRevision) ? body.expectedToRevision : undefined,
+          })
+          send(res, 200, result)
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: import route',
+    )
+
+    route(
+      CLEAR_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const body = await readJson(req)
+          if (body.action === 'unbind') {
+            if (typeof body.sessionId !== 'string' || body.sessionId.length === 0) {
+              send(res, 400, { error: 'sessionId-required' })
+              return
+            }
+            send(res, 200, ledger.unbindSession(body.sessionId, body.actorSessionId || 'settings'))
+            return
+          }
+          if (body.action === 'clear') {
+            if (typeof body.ledgerId !== 'string' || body.ledgerId.length === 0) {
+              send(res, 400, { error: 'ledgerId-required' })
+              return
+            }
+            send(res, 200, ledger.clearLedger(body.ledgerId, body.actorSessionId || 'settings'))
+            return
+          }
+          send(res, 400, { error: 'invalid-action', allowed: ['unbind', 'clear'] })
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: clear route',
+    )
+
+    route(
+      SETTLE_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const body = await readJson(req)
+          const sessionId = body.sessionId
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            send(res, 400, { error: 'sessionId-required' })
+            return
+          }
+          const settings = loadSettings(settingsPath())
+          const actor = inspectActor(sessionId, null)
+          const binding = ledger.getBinding(sessionId)
+          const defaultLedgerId = await computeDefaultLedgerId(sessionId, actor.header, settings)
+          const effective = binding.persisted
+            ? binding
+            : ledger.ensureBinding(sessionId, defaultLedgerId, 'default')
+          const perms = computePermissions(effective, actor, settings, { strictIdentity: false })
+
+          const result = ledger.settleDeadline({
+            sessionId,
+            defaultLedgerId,
+            expectedLedgerId: body.ledgerId || effective.ledgerId,
+            expectedBindingVersion: Number.isInteger(body.bindingVersion)
+              ? body.bindingVersion
+              : effective.bindingVersion,
+            readOnly: !perms.canWrite,
+            readOnlyReason: perms.readOnlyReason,
+            key: body.key,
+            instanceId: body.instanceId,
+            opId: body.opId,
+            note: body.note,
+            actorRole: actor.role === 'unknown' ? 'user' : actor.role,
+            actorPreset: actor.agentPreset,
+          })
+
+          if (!result.ok) {
+            send(res, 409, Object.assign({ sourceSessionId: sessionId, bindingVersion: effective.bindingVersion }, result))
+            return
+          }
+          send(res, 200, Object.assign({ sourceSessionId: sessionId }, result))
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: settle route',
+    )
+
+    route(
+      BUILD_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'GET') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        try {
+          // The browser polled this and reloads itself when the bundle changes,
+          // so editing the panel no longer needs a manual refresh.
+          const path = fileURLToPath(new URL('./client.js', import.meta.url))
+          const stat = statSync(path)
+          send(res, 200, { hash: String(stat.mtimeMs) + ':' + String(stat.size) })
+        } catch {
+          send(res, 200, { hash: 'unknown' })
+        }
+      },
+      'immersive-companion: build route',
+    )
+
+    route(
+      INTENT_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'POST') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        if (!sameOrigin(req)) {
+          send(res, 403, { error: 'origin-rejected' })
+          return
+        }
+        if (ledger === null) {
+          send(res, 503, { error: 'ledger-unavailable' })
+          return
+        }
+        try {
+          const envelope = await readJson(req)
+          if (envelope === null || typeof envelope !== 'object' || typeof envelope.type !== 'string') {
+            send(res, 400, { error: 'type-required' })
+            return
+          }
+          const result = ledger.pushIntent({
+            opId: envelope.opId || 'intent-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+            type: envelope.type,
+            params: envelope.params,
+            formState: envelope.formState,
+            sourceSessionId: envelope.sourceSessionId,
+            targetSessionId: envelope.targetSessionId,
+            ledgerId: envelope.ledgerId,
+            bindingVersion: envelope.bindingVersion,
+            assetKey: envelope.assetKey,
+            assetInstance: envelope.assetInstance,
+            at: envelope.at || new Date().toISOString(),
+          })
+          send(res, 200, result)
+        } catch (error) {
+          send(res, errorStatus(error), failure(error))
+        }
+      },
+      'immersive-companion: intent route',
+    )
+  })
+}

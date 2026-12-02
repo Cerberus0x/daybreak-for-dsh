@@ -1,0 +1,6 @@
+# Service-side entry for the immersive companion plugin.
+# The browser half is declared by package.json -> dsh.client and loads
+# ./client, where it registers into the `shell.overlay` list slot.
+- insert:
+    - id: immersive-companion
+      name: dsh-immersive-companion
