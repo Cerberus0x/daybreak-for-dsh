@@ -1682,8 +1682,9 @@ body[data-ds-dark-theme] .ic-root .ic-scope-pill.is-writable-global{border-color
 .ic-x:hover{background:var(--ic-surface-hover);color:var(--ic-fg)}
 .ic-x:active{transform:scale(0.92)}
 
-.ic-body{padding:15px 17px 17px;overflow:auto;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;background:radial-gradient(300px 58px at 50% 0%,color-mix(in oklab,var(--ic-accent,#3E63DD) 6.5%,transparent),transparent 76%)}
+.ic-body{padding:15px 17px 17px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;background:radial-gradient(300px 58px at 50% 0%,color-mix(in oklab,var(--ic-accent,#3E63DD) 6.5%,transparent),transparent 76%)}
 body[data-ds-dark-theme] .ic-root .ic-body{background:radial-gradient(300px 58px at 50% 0%,color-mix(in oklab,var(--ic-accent,#7C9DFF) 8.5%,transparent),transparent 76%)}
+.ic-body-grow,.ic-program{min-width:0;width:100%}
 .ic-body::-webkit-scrollbar{width:6px}
 .ic-body::-webkit-scrollbar-thumb{background:var(--ic-border);border-radius:3px}
 .ic-program.is-switching{opacity:.6;pointer-events:none}
@@ -1745,7 +1746,8 @@ body[data-ds-dark-theme] .ic-root .ic-program.dsh-openui,
 .ic-program .iui-title{font-family:var(--ic-serif);font-weight:600;letter-spacing:-0.015em;}
 .ic-program .iui-title-md{font-size:19px;line-height:1.32;}
 .ic-program .iui-text-lg.iui-weight-semibold,
-.ic-program .iui-grid:not(:has(.iui-svg)) .iui-text-md.iui-weight-semibold{font-family:var(--ic-serif);letter-spacing:-0.01em;}
+.ic-program .iui-text-md.iui-weight-semibold{font-family:var(--ic-serif);font-size:17px;line-height:1.25;letter-spacing:-0.01em;}
+.ic-program .iui-text-lg.iui-weight-semibold{font-size:18px;}
 .ic-program .iui-segmented{background:transparent;padding:0;gap:4px;border-radius:0;}
 .ic-program .iui-segmented.iui-block{display:inline-flex;align-self:flex-start;}
 .ic-program .iui-segmented > button{flex:0 0 auto;padding:4px 11px;border-radius:999px;font-size:12.5px;color:var(--iui-muted);}
