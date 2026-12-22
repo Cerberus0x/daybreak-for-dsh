@@ -3,6 +3,7 @@
 import { defineComponent } from "@openuidev/react-lang";
 import { useId, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { z } from "zod/v4";
+import { cx } from "./style";
 
 type Row = Record<string, unknown>;
 type Format = (value: number, compact?: boolean) => string;
@@ -11,6 +12,7 @@ type Spec = {
   rows: Row[];
   x: string;
   series: string[];
+  colorIndices: number[];
   stacked: boolean;
   height: number;
   format: Format;
@@ -54,16 +56,33 @@ function useWidth() {
   return [ref, width] as const;
 }
 
-function Legend({ series }: { series: string[] }) {
+function Legend({
+  series,
+  hidden,
+  onToggle,
+}: {
+  series: string[];
+  hidden: ReadonlySet<string>;
+  onToggle: (name: string) => void;
+}) {
   if (series.length < 2) return null;
   return (
-    <div className="iui-chart-legend">
-      {series.map((s, i) => (
-        <span key={s}>
-          <i style={{ background: seriesColor(i) }} />
-          {s}
-        </span>
-      ))}
+    <div className="iui-chart-legend" role="group" aria-label="Chart series">
+      {series.map((s, i) => {
+        const visible = !hidden.has(s);
+        return (
+          <button
+            key={s}
+            type="button"
+            className={cx("iui-chart-legend-item", !visible && "is-hidden")}
+            aria-pressed={visible}
+            onClick={() => onToggle(s)}
+          >
+            <i style={{ background: seriesColor(i) }} />
+            <span>{s}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -71,7 +90,8 @@ function Legend({ series }: { series: string[] }) {
 function Cartesian({ spec, width }: { spec: Spec; width: number }) {
   const gradient = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);
-  const { rows, series, type, height, format, x } = spec;
+  const { rows, series, colorIndices, type, height, format, x } = spec;
+  const colorOf = (si: number) => seriesColor(colorIndices[si] ?? si);
   const stacked = spec.stacked && type !== "line";
   const tops = rows.map((row) => {
     let total = 0;
@@ -104,9 +124,9 @@ function Cartesian({ spec, width }: { spec: Spec; width: number }) {
       <svg width={width} height={height} role="img" aria-label={`${type} chart of ${series.join(", ")} by ${x}`} onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
         <defs>
           {series.map((s, si) => (
-            <linearGradient key={s} id={`${gradient}-${si}`} x1="0" x2="0" y1="0" y2="1">
-              <stop offset="0%" stopColor={seriesColor(si)} stopOpacity={stacked ? 0.5 : 0.24} />
-              <stop offset="100%" stopColor={seriesColor(si)} stopOpacity={stacked ? 0.3 : 0.02} />
+            <linearGradient key={s} id={`${gradient}-${colorIndices[si] ?? si}`} x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stopColor={colorOf(si)} stopOpacity={stacked ? 0.5 : 0.24} />
+              <stop offset="100%" stopColor={colorOf(si)} stopOpacity={stacked ? 0.3 : 0.02} />
             </linearGradient>
           ))}
         </defs>
@@ -133,12 +153,12 @@ function Cartesian({ spec, width }: { spec: Spec; width: number }) {
               return series.map((s, si) => {
                 const top = y(tops[i][si]);
                 const base = y(tops[i][si - 1] ?? 0);
-                return <rect key={`${i}-${s}`} x={xAt(i) - inner / 2} y={top} width={inner} height={Math.max(0, base - top)} fill={seriesColor(si)} rx={si === series.length - 1 ? 4 : 0} />;
+                return <rect key={`${i}-${s}`} x={xAt(i) - inner / 2} y={top} width={inner} height={Math.max(0, base - top)} fill={colorOf(si)} rx={si === series.length - 1 ? 4 : 0} />;
               });
-            const each = inner / series.length;
+            const each = inner / Math.max(1, series.length);
             return series.map((s, si) => {
               const v = num(row[s]);
-              return <rect key={`${i}-${s}`} x={xAt(i) - inner / 2 + each * si + 1} y={Math.min(y(v), y(0))} width={Math.max(1, each - 2)} height={Math.abs(y(0) - y(v))} rx={4} fill={seriesColor(si)} />;
+              return <rect key={`${i}-${s}`} x={xAt(i) - inner / 2 + each * si + 1} y={Math.min(y(v), y(0))} width={Math.max(1, each - 2)} height={Math.abs(y(0) - y(v))} rx={4} fill={colorOf(si)} />;
             });
           })}
         {(type === "line" || type === "area") &&
@@ -149,10 +169,10 @@ function Cartesian({ spec, width }: { spec: Spec; width: number }) {
             const under = rows.map((_, i) => `${xAt(i).toFixed(1)},${y(base(i)).toFixed(1)}`).reverse();
             return (
               <g key={s}>
-                {type === "area" && rows.length > 1 && <path d={`M${points.join("L")}L${under.join("L")}Z`} fill={`url(#${gradient}-${si})`} />}
-                <path d={`M${points.join("L")}`} fill="none" stroke={seriesColor(si)} strokeWidth={2.2} strokeLinejoin="round" strokeLinecap="round" />
+                {type === "area" && rows.length > 1 && <path d={`M${points.join("L")}L${under.join("L")}Z`} fill={`url(#${gradient}-${colorIndices[si] ?? si})`} />}
+                <path d={`M${points.join("L")}`} fill="none" stroke={colorOf(si)} strokeWidth={2.2} strokeLinejoin="round" strokeLinecap="round" />
                 {(rows.length <= 16 || hover !== null) &&
-                  rows.map((_, i) => (rows.length <= 16 || i === hover ? <circle key={i} cx={xAt(i)} cy={y(top(i))} r={i === hover ? 4.5 : 3} fill={seriesColor(si)} stroke="var(--iui-canvas)" strokeWidth={1.5} /> : null))}
+                  rows.map((_, i) => (rows.length <= 16 || i === hover ? <circle key={i} cx={xAt(i)} cy={y(top(i))} r={i === hover ? 4.5 : 3} fill={colorOf(si)} stroke="var(--iui-canvas)" strokeWidth={1.5} /> : null))}
               </g>
             );
           })}
@@ -163,7 +183,7 @@ function Cartesian({ spec, width }: { spec: Spec; width: number }) {
           <strong>{label(tip, x)}</strong>
           {series.map((s, si) => (
             <span key={s}>
-              <i style={{ background: seriesColor(si) }} />
+              <i style={{ background: colorOf(si) }} />
               {series.length > 1 ? `${s} ` : ""}
               <b>{format(num(tip[s]))}</b>
             </span>
@@ -186,7 +206,8 @@ function axis(values: number[], zero: boolean) {
 /** Points with a numeric x; each series is a color. The first text key names a point in its tooltip. */
 function Scatter({ spec, width }: { spec: Spec; width: number }) {
   const [hover, setHover] = useState<{ i: number; si: number } | null>(null);
-  const { rows, series, height, format, x } = spec;
+  const { rows, series, colorIndices, height, format, x } = spec;
+  const colorOf = (si: number) => seriesColor(colorIndices[si] ?? si);
   const name = rows[0] ? Object.keys(rows[0]).find((k) => k !== x && typeof rows[0][k] === "string") : undefined;
   const ya = axis(rows.flatMap((r) => series.map((s) => num(r[s]))), false);
   const xa = axis(rows.map((r) => num(r[x])), false);
@@ -197,7 +218,7 @@ function Scatter({ spec, width }: { spec: Spec; width: number }) {
   const px = (v: number) => pad.left + ((v - xa.lo) / (xa.hi - xa.lo)) * w;
   const py = (v: number) => pad.top + h - ((v - ya.lo) / (ya.hi - ya.lo)) * h;
   const every = Math.max(1, Math.ceil((xa.ticks.length * 44) / w));
-  const tip = hover && rows[hover.i];
+  const tip = hover && hover.si < series.length ? rows[hover.i] : null;
   return (
     <div className="iui-chart-plot" style={{ height }}>
       <svg width={width} height={height} role="img" aria-label={`scatter chart of ${series.join(", ")} by ${x}`} onPointerLeave={() => setHover(null)}>
@@ -210,7 +231,7 @@ function Scatter({ spec, width }: { spec: Spec; width: number }) {
         {xa.ticks.map((t, k) => (k % every === 0 ? <text key={`x${t}`} x={px(t)} y={height - 6} textAnchor="middle" className="iui-chart-tick">{Number(t.toFixed(6)).toLocaleString("en-US", { notation: Math.abs(t) >= 1e4 ? "compact" : "standard" })}</text> : null))}
         {series.map((s, si) =>
           rows.map((r, i) => (
-            <circle key={`${si}-${i}`} cx={px(num(r[x]))} cy={py(num(r[s]))} r={hover?.i === i && hover.si === si ? 6.5 : 5} fill={seriesColor(si)} fillOpacity={0.78} stroke="var(--iui-canvas)" strokeWidth={1.5} onPointerEnter={() => setHover({ i, si })} />
+            <circle key={`${s}-${i}`} cx={px(num(r[x]))} cy={py(num(r[s]))} r={hover?.i === i && hover.si === si ? 6.5 : 5} fill={colorOf(si)} fillOpacity={0.78} stroke="var(--iui-canvas)" strokeWidth={1.5} onPointerEnter={() => setHover({ i, si })} />
           )),
         )}
       </svg>
@@ -218,7 +239,7 @@ function Scatter({ spec, width }: { spec: Spec; width: number }) {
         <div className="iui-chart-tooltip" style={{ left: Math.min(Math.max(px(num(tip[x])), 70), width - 70), top: Math.max(0, py(num(tip[series[hover.si]])) - 70) }}>
           <strong>{name ? String(tip[name]) : series[hover.si]}</strong>
           <span>{x} <b>{num(tip[x]).toLocaleString("en-US", { maximumFractionDigits: 2 })}</b></span>
-          <span><i style={{ background: seriesColor(hover.si) }} />{series[hover.si]} <b>{format(num(tip[series[hover.si]]))}</b></span>
+          <span><i style={{ background: colorOf(hover.si) }} />{series[hover.si]} <b>{format(num(tip[series[hover.si]]))}</b></span>
         </div>
       )}
     </div>
@@ -294,6 +315,7 @@ function toSpec(props: z.infer<typeof chartProps>): Spec | null {
     rows,
     x,
     series,
+    colorIndices: series.map((_, i) => i),
     stacked: !!props.stacked,
     height: Math.min(480, Math.max(140, props.height ?? 240)),
     format: makeFormat(props.format, props.currency),
@@ -303,15 +325,44 @@ function toSpec(props: z.infer<typeof chartProps>): Spec | null {
 export const Chart = defineComponent({
   name: "Chart",
   props: chartProps,
-  description: 'Rows of data; x is the category key (a number key for scatter), series the value keys (default: every number key). percent values are like 45; currency is a code like "EUR".',
+  description: 'Rows of data; x is the category key (a number key for scatter), series the value keys (default: every number key). percent values are like 45; currency is a code like "EUR". Legend items toggle series client-side.',
   component: function ChartView({ props }) {
     const [ref, width] = useWidth();
+    const [hidden, setHidden] = useState<string[]>([]);
     const spec = toSpec(props);
     const pie = spec?.type === "pie" || spec?.type === "donut";
+    const allSeries = spec?.series ?? [];
+    const activeHidden = new Set(hidden.filter((s) => allSeries.includes(s)));
+    const visibleEntries = allSeries
+      .map((name, index) => ({ name, index }))
+      .filter((entry) => !activeHidden.has(entry.name));
+    const effectiveEntries =
+      visibleEntries.length > 0 ? visibleEntries : allSeries.map((name, index) => ({ name, index }));
+    const effectiveHidden = visibleEntries.length > 0 ? activeHidden : new Set<string>();
+    const activeSpec: Spec | null =
+      spec && !pie
+        ? {
+            ...spec,
+            series: effectiveEntries.map((e) => e.name),
+            colorIndices: effectiveEntries.map((e) => e.index),
+          }
+        : spec;
+
+    const toggleSeries = (name: string) => {
+      setHidden((prev) => {
+        const next = new Set(prev.filter((s) => allSeries.includes(s)));
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        // Auto-restore all series if the last visible series is toggled off.
+        if (next.size >= allSeries.length) return [];
+        return [...next];
+      });
+    };
+
     return (
       <figure className="iui-chart" ref={ref}>
-        {spec && width > 0 ? pie ? <Pie spec={spec} width={width} /> : spec.type === "scatter" ? <Scatter spec={spec} width={width} /> : <Cartesian spec={spec} width={width} /> : <div style={{ height: spec?.height ?? 240 }} />}
-        {spec && !pie && <Legend series={spec.series} />}
+        {activeSpec && width > 0 ? pie ? <Pie spec={activeSpec} width={width} /> : activeSpec.type === "scatter" ? <Scatter spec={activeSpec} width={width} /> : <Cartesian spec={activeSpec} width={width} /> : <div style={{ height: spec?.height ?? 240 }} />}
+        {spec && !pie && <Legend series={spec.series} hidden={effectiveHidden} onToggle={toggleSeries} />}
       </figure>
     );
   },

@@ -22,6 +22,7 @@ import { basename, dirname, join } from 'node:path'
 export const ALLOWED_SCOPES = ['session', 'project', 'global']
 export const ALLOWED_MEMORY_SOURCES = ['auto', 'external', 'builtin']
 export const ALLOWED_MEMORY_MODEL_MODES = ['dsh', 'custom']
+export const ALLOWED_UI_DENSITIES = ['rich', 'balanced', 'minimal']
 
 const INVALID_CUSTOM_URL_META = Symbol('invalidCustomBaseUrl')
 
@@ -31,6 +32,8 @@ export const DEFAULT_SETTINGS = {
   globalPresetWhitelist: [],
   lockGlobalUnderscoreKeys: true,
   proactiveAssist: true,
+  uiDensity: 'balanced',
+  devDiagnostics: false,
   memoryBoardEnabled: true,
   memoryBoardSource: 'auto',
   memoryToolsEnabled: true,
@@ -150,6 +153,8 @@ export function normalizeSettings(raw) {
     src.lockGlobalUnderscoreKeys === undefined ? true : Boolean(src.lockGlobalUnderscoreKeys)
   const proactiveAssist =
     src.proactiveAssist === undefined ? true : Boolean(src.proactiveAssist)
+  const uiDensity = ALLOWED_UI_DENSITIES.includes(src.uiDensity) ? src.uiDensity : 'balanced'
+  const devDiagnostics = Boolean(src.devDiagnostics)
   const memoryBoardEnabled =
     src.memoryBoardEnabled === undefined ? true : Boolean(src.memoryBoardEnabled)
   const memoryBoardSource = ALLOWED_MEMORY_SOURCES.includes(src.memoryBoardSource)
@@ -181,6 +186,8 @@ export function normalizeSettings(raw) {
     globalPresetWhitelist,
     lockGlobalUnderscoreKeys,
     proactiveAssist,
+    uiDensity,
+    devDiagnostics,
     memoryBoardEnabled,
     memoryBoardSource,
     memoryToolsEnabled,

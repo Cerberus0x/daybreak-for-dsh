@@ -33,6 +33,12 @@ const COVER_PRESETS = [
   ['preset:aurora', 'settings.cover.aurora'],
 ]
 
+const DENSITY_OPTIONS = [
+  ['rich', 'settings.density.richTitle', 'settings.density.richDesc'],
+  ['balanced', 'settings.density.balancedTitle', 'settings.density.balancedDesc'],
+  ['minimal', 'settings.density.minimalTitle', 'settings.density.minimalDesc'],
+]
+
 function scopeBadge(scope, locale = getLocale()) {
   if (scope === 'global') return t('settings.scopeBadge.global', undefined, locale)
   if (scope === 'project') return t('settings.scopeBadge.project', undefined, locale)
@@ -149,7 +155,12 @@ function friendlyErrorText(err, locale = getLocale()) {
   if (msg.includes('cooldown_deferred')) return t('settings.memory.consolidateCooldown', undefined, locale)
   if (msg.includes('memory-board-disabled')) return t('panel.err.memoryDisabled', undefined, locale)
   if (msg.includes('partial-capture-failure')) return t('settings.memory.consolidatePartial', undefined, locale)
-  if (msg.includes('provider_unavailable')) return t('settings.err.providerUnavailable', undefined, locale)
+  if (/\bquota\b|rate.?limit|429/i.test(msg)) return t('settings.err.quotaExceeded', undefined, locale)
+  if (msg.includes('AUTH')) return t('settings.err.authFailed', undefined, locale)
+  if (msg.includes('INVALID_REQUEST')) return t('settings.err.modelRejected', undefined, locale)
+  if (msg.includes('provider_unavailable') || msg.includes('no_registered_model')) {
+    return t('settings.err.providerUnavailable', undefined, locale)
+  }
   if (msg.includes('invalid_custom_endpoint') || msg.includes('custom_endpoint_missing')) {
     return t('settings.err.invalidCustomEndpoint', undefined, locale)
   }
@@ -190,6 +201,8 @@ export function SettingsPage(props) {
     globalPresetWhitelist: [],
     lockGlobalUnderscoreKeys: true,
     proactiveAssist: true,
+    uiDensity: 'balanced',
+    devDiagnostics: false,
     memoryBoardEnabled: true,
     memoryBoardSource: 'auto',
     memoryToolsEnabled: true,
@@ -213,7 +226,12 @@ export function SettingsPage(props) {
     available: false,
     rolloutCount: 0,
     summaryChars: 0,
+    itemCount: 0,
+    hasRealContent: false,
     lastUpdatedAt: null,
+    lastErrorCode: null,
+    lastErrorAt: null,
+    failedJobCount: 0,
     consolidating: false,
   })
   const [llmModels, setLlmModels] = useState([])
@@ -518,7 +536,13 @@ export function SettingsPage(props) {
       const body = await res.json()
       if (!res.ok || !body.ok) throw new Error(body.error || t('settings.err.saveFailed', undefined, localeRef.current))
       setSettings(body.settings)
+      try {
+        window.dispatchEvent(new CustomEvent('daybreak:settings-changed', { detail: body.settings }))
+      } catch {
+        /* ignore event dispatch failure in minimal hosts */
+      }
       if (body.hasCustomApiKey !== undefined) setHasCustomApiKey(Boolean(body.hasCustomApiKey))
+      if (body.memoryStats) setMemoryStats(body.memoryStats)
       showNotice('ok', successText || t('settings.savedDefault', undefined, localeRef.current))
     } catch (err) {
       showNotice('error', friendlyErrorText(err, localeRef.current))
@@ -755,6 +779,29 @@ export function SettingsPage(props) {
 
   const updatedLabel = formatMemoryTime(memoryStats.lastUpdatedAt, locale)
   const updatedSuffix = updatedLabel ? t('settings.memory.updatedSuffix', { time: updatedLabel }, locale) : ''
+  const isMemoryEmpty =
+    memoryStats.available &&
+    !memoryStats.hasRealContent &&
+    !(memoryStats.rolloutCount > 0) &&
+    !(memoryStats.summaryChars > 0)
+  const memErrCode = String(memoryStats.lastErrorCode || '')
+  const memFailedCount = Number(memoryStats.failedJobCount) || 0
+  const showMemoryHealthWarn =
+    settings.memoryBoardEnabled !== false &&
+    (memErrCode.length > 0 || (!memoryStats.hasRealContent && memFailedCount > 0))
+  const memoryHealthWarnText = !showMemoryHealthWarn
+    ? ''
+    : /quota|rate.?limit|429/i.test(memErrCode)
+      ? t('settings.memory.warnQuota', undefined, locale)
+      : memErrCode === 'AUTH'
+        ? t('settings.memory.warnAuth', undefined, locale)
+        : memErrCode === 'INVALID_REQUEST'
+          ? t('settings.memory.warnInvalidRequest', undefined, locale)
+          : memErrCode === 'provider_unavailable' || memErrCode === 'no_registered_model'
+            ? t('settings.memory.warnProvider', undefined, locale)
+            : memFailedCount > 0
+              ? t('settings.memory.warnFailedCount', { count: memFailedCount }, locale)
+              : t('settings.memory.warnFailedGeneric', undefined, locale)
 
   return h('div', { className: 'ic-cfg' },
     notice.text
@@ -859,7 +906,40 @@ export function SettingsPage(props) {
         }),
         h('div', null,
           h('div', { className: 'ic-cfg-toggle-title' }, t('settings.proactive.title', undefined, locale)),
-          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.proactive.desc', undefined, locale))))),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.proactive.desc', undefined, locale)))),
+
+      h('div', {
+        className: 'ic-cfg-density-group' + (settings.proactiveAssist === false ? ' is-disabled' : ''),
+        role: 'radiogroup',
+        'aria-label': t('settings.density.title', undefined, locale),
+        'aria-disabled': settings.proactiveAssist === false ? 'true' : undefined,
+      },
+        h('div', { className: 'ic-cfg-density-head' },
+          h('div', { className: 'ic-cfg-toggle-title' }, t('settings.density.title', undefined, locale)),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.density.desc', undefined, locale))),
+        h('div', { className: 'ic-cfg-density-grid' },
+          DENSITY_OPTIONS.map(([value, titleKey, descKey]) => {
+            const activeDensity = settings.uiDensity === 'rich' || settings.uiDensity === 'minimal' ? settings.uiDensity : 'balanced'
+            const isSelected = activeDensity === value
+            const isDisabled = saving || settings.proactiveAssist === false
+            return h('button', {
+              key: value,
+              type: 'button',
+              role: 'radio',
+              'aria-checked': isSelected,
+              disabled: isDisabled,
+              className: 'ic-cfg-radio' + (isSelected ? ' is-selected' : ''),
+              onClick: () =>
+                patchSettings(
+                  { uiDensity: value },
+                  t('settings.density.savedNotice', { label: t(titleKey, undefined, localeRef.current) }, localeRef.current),
+                ),
+            },
+              h('div', { className: 'ic-cfg-radio-head' },
+                h('span', { className: 'ic-cfg-dot' + (isSelected ? ' is-on' : '') }),
+                h('strong', null, t(titleKey, undefined, locale))),
+              h('div', { className: 'ic-cfg-radio-sub' }, t(descKey, undefined, locale)))
+          })))),
 
     h('section', { className: 'ic-cfg-card' },
       h('div', { className: 'ic-cfg-title-row' },
@@ -867,11 +947,13 @@ export function SettingsPage(props) {
           h('h3', { className: 'ic-cfg-h3' }, t('settings.memory.title', undefined, locale)),
           h('p', { className: 'ic-cfg-desc' },
             memoryStats.available
-              ? t(
-                  'settings.memory.readyStats',
-                  { rollouts: memoryStats.rolloutCount || 0, chars: memoryStats.summaryChars || 0, updated: updatedSuffix },
-                  locale,
-                )
+              ? isMemoryEmpty
+                ? t('settings.memory.emptyStats', undefined, locale)
+                : t(
+                    'settings.memory.readyStats',
+                    { rollouts: memoryStats.rolloutCount || 0, chars: memoryStats.summaryChars || 0, updated: updatedSuffix },
+                    locale,
+                  )
               : t('settings.memory.readyDesc', undefined, locale))),
         memoryStats.available
           ? h('button', {
@@ -881,6 +963,11 @@ export function SettingsPage(props) {
               onClick: triggerConsolidateNow,
             }, t(consolidating ? 'settings.memory.consolidating' : 'settings.memory.consolidateBtn', undefined, locale))
           : null),
+
+      showMemoryHealthWarn
+        ? h('div', { className: 'ic-cfg-health-warn', role: 'status' },
+            h('span', null, memoryHealthWarnText))
+        : null,
 
       h('label', { className: 'ic-cfg-toggle' },
         h('input', {
@@ -1268,6 +1355,22 @@ export function SettingsPage(props) {
                 }, t('settings.bindings.unbindBtn', undefined, locale))))))
       : null,
 
+    h('section', { className: 'ic-cfg-card ic-cfg-diag-card' },
+      h('label', { className: 'ic-cfg-toggle' },
+        h('input', {
+          type: 'checkbox',
+          checked: Boolean(settings.devDiagnostics),
+          disabled: saving,
+          onChange: (e) =>
+            patchSettings(
+              { devDiagnostics: e.target.checked },
+              t(e.target.checked ? 'settings.diagnostics.onNotice' : 'settings.diagnostics.offNotice', undefined, localeRef.current),
+            ),
+        }),
+        h('div', null,
+          h('div', { className: 'ic-cfg-toggle-title' }, t('settings.diagnostics.title', undefined, locale)),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.diagnostics.desc', undefined, locale))))),
+
     h('footer', { className: 'ic-cfg-footer' },
       h('span', null, t('brand.name', undefined, locale)),
       h('span', { className: 'ic-cfg-footer-dot', 'aria-hidden': 'true' }, '·'),
@@ -1328,6 +1431,9 @@ const SETTINGS_STYLE = `
   --ic-cfg-ok-border:rgba(15,138,95,.36);
   --ic-cfg-global-fg:#A86200;
   --ic-cfg-global-border:rgba(194,120,3,.42);
+  --ic-cfg-warn-fg:#8A5300;
+  --ic-cfg-warn-bg:rgba(194,120,3,.09);
+  --ic-cfg-warn-border:rgba(194,120,3,.34);
   --ic-cfg-danger-fg:#C62E28;
   --ic-cfg-danger-bg:rgba(217,56,50,.10);
   --ic-cfg-danger-border:rgba(217,56,50,.38);
@@ -1358,6 +1464,9 @@ body[data-ds-dark-theme] .ic-cfg{
   --ic-cfg-ok-border:rgba(91,207,156,.34);
   --ic-cfg-global-fg:#F0B84F;
   --ic-cfg-global-border:rgba(240,184,79,.4);
+  --ic-cfg-warn-fg:#F5CC7A;
+  --ic-cfg-warn-bg:rgba(240,184,79,.12);
+  --ic-cfg-warn-border:rgba(240,184,79,.36);
   --ic-cfg-danger-fg:#FF9A93;
   --ic-cfg-danger-bg:rgba(255,125,116,.16);
   --ic-cfg-danger-border:rgba(255,125,116,.40);
@@ -1365,6 +1474,7 @@ body[data-ds-dark-theme] .ic-cfg{
 .ic-cfg-notice{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:10px;font-size:12.5px}
 .ic-cfg-notice.is-ok{background:var(--ic-cfg-ok-bg);border:1px solid var(--ic-cfg-ok-border);color:var(--ic-cfg-ok-fg)}
 .ic-cfg-notice.is-error{background:var(--ic-cfg-danger-bg);border:1px solid var(--ic-cfg-danger-border);color:var(--ic-cfg-danger-fg)}
+.ic-cfg-health-warn{display:flex;align-items:flex-start;gap:8px;padding:9px 12px;border-radius:9px;font-size:12px;line-height:1.48;background:var(--ic-cfg-warn-bg);border:1px solid var(--ic-cfg-warn-border);color:var(--ic-cfg-warn-fg)}
 .ic-cfg-close{border:0;background:transparent;color:inherit;font-size:16px;cursor:pointer;padding:0 4px}
 
 .ic-cfg-hero{padding:16px 18px;border-radius:14px;border:1px solid var(--ic-cfg-border);background:linear-gradient(135deg,var(--ic-cfg-accent-soft) 0%,var(--ic-cfg-card-bg) 55%);display:flex;flex-direction:column;gap:10px}
@@ -1407,6 +1517,14 @@ body[data-ds-dark-theme] .ic-cfg{
 .ic-cfg-toggle input{margin-top:3px;accent-color:var(--ic-cfg-accent)}
 .ic-cfg-toggle-title{font-size:12.5px;font-weight:500;color:var(--ic-cfg-fg)}
 .ic-cfg-toggle-sub{font-size:11.5px;color:var(--ic-cfg-muted)}
+.ic-cfg-density-group{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid var(--ic-cfg-divider);background:var(--ic-cfg-row-bg)}
+.ic-cfg-density-group.is-disabled{opacity:.52}
+.ic-cfg-density-head{display:flex;flex-direction:column;gap:2px}
+.ic-cfg-density-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}
+.ic-cfg-radio:disabled{cursor:not-allowed}
+.ic-cfg-radio:disabled:hover{border-color:var(--ic-cfg-border);background:var(--ic-cfg-surface)}
+.ic-cfg-radio.is-selected:disabled:hover{border-color:var(--ic-cfg-accent-border);background:var(--ic-cfg-accent-soft)}
+.ic-cfg-diag-card{padding:6px;background:transparent;border-color:var(--ic-cfg-divider);gap:0}
 
 .ic-cfg-presets{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;border:1px dashed var(--ic-cfg-border-strong)}
 .ic-cfg-chip-row{display:flex;flex-wrap:wrap;gap:6px}

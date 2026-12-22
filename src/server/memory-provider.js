@@ -20,6 +20,15 @@ function safeString(v, fallback = '') {
   return typeof v === 'string' ? v.trim() : fallback
 }
 
+function cleanMemoryBoardItem(raw) {
+  let s = safeString(raw).replace(/\s*(?:[;；]\s*|\(\s*)thread_id\s*=\s*[^\s)）]+[)）]?/gi, '').trim()
+  const dated = /^rollout_summaries\/(\d{4})-(\d{2})-(\d{2})[^\s]*\.md\s*(?:—|–|-)\s*(.+)$/i.exec(s)
+  if (dated) return Number(dated[2]) + '/' + Number(dated[3]) + ' · ' + dated[4].trim()
+  const undated = /^rollout_summaries\/[^\s]+\.md\s*(?:—|–|-)\s*(.+)$/i.exec(s)
+  if (undated) return undated[1].trim()
+  return s
+}
+
 function clipText(v, maxLen = 280) {
   const s = safeString(v).replace(/\s+/g, ' ')
   if (!s) return ''
@@ -42,8 +51,25 @@ export function projectMemorySnapshotToAssets(snapshot) {
     value: !rawTitle || rawTitle === '记忆板' ? 'REVERIE 记忆板' : rawTitle,
   }
 
-  let subtitle = enabled ? 'REVERIE 跨会话长期记忆' : 'REVERIE 记忆板已关闭'
-  if (src.stats && typeof src.stats.lastConsolidatedAt === 'string' && src.stats.lastConsolidatedAt.trim()) {
+  const unhealthy = Boolean(
+    enabled && src.health && (src.health.status === 'error' || src.health.status === 'warning'),
+  )
+  let subtitle = enabled ? '跨对话长期记忆' : 'REVERIE 记忆板已关闭'
+  if (unhealthy) {
+    const errCode = String(src.health.errorCode || '')
+    subtitle = /quota|rate.?limit|429/i.test(errCode)
+      ? '模型额度不足，暂未更新'
+      : errCode === 'AUTH'
+        ? '模型授权异常，暂未更新'
+        : errCode === 'INVALID_REQUEST'
+          ? '当前模型暂不兼容，请更换'
+          : '最近整理未完成，请检查模型'
+  } else if (
+    enabled &&
+    src.stats &&
+    typeof src.stats.lastConsolidatedAt === 'string' &&
+    src.stats.lastConsolidatedAt.trim()
+  ) {
     const ts = Date.parse(src.stats.lastConsolidatedAt)
     if (Number.isFinite(ts)) {
       subtitle =
@@ -59,12 +85,17 @@ export function projectMemorySnapshotToAssets(snapshot) {
   assets._badge = {
     type: 'text',
     label: '徽标',
-    value: !enabled ? '已暂停' : updating ? '自动整理' : '仅查看',
+    value: !enabled ? '已暂停' : unhealthy ? '需要检查模型' : updating ? '自动整理' : '仅查看',
   }
   assets._tone = {
     type: 'text',
     label: '色调',
-    value: enabled ? 'purple' : 'neutral',
+    value: !enabled ? 'neutral' : unhealthy ? 'amber' : 'purple',
+  }
+  assets._setStyle = {
+    type: 'text',
+    label: '样式',
+    value: 'checklist',
   }
 
   const summary = clipText(src.summaryText, 360)
@@ -82,9 +113,9 @@ export function projectMemorySnapshotToAssets(snapshot) {
     const items = Array.isArray(sec.items)
       ? sec.items
           .map((item) => {
-            if (typeof item === 'string') return clipText(item, 80)
+            if (typeof item === 'string') return clipText(cleanMemoryBoardItem(item), 140)
             if (!item || typeof item !== 'object') return ''
-            const txt = clipText(item.text, 72)
+            const txt = clipText(cleanMemoryBoardItem(item.text), 120)
             if (!txt) return ''
             return item.tag ? '[' + clipText(item.tag, 16) + '] ' + txt : txt
           })

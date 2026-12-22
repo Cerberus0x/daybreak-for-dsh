@@ -70,7 +70,8 @@ const rules = [
   "Every component takes exactly the arguments its signature lists. One extra argument is dropped silently and shifts nothing after it, so a single miscount leaves that element looking empty rather than broken.",
   // dsh: the chat prose outside the card has no math renderer at all.
   "Formulas belong in the card: use Math(\"I_x = \\frac{bh^3}{12}\") for a standalone equation, or write $I_x = bh^3/12$ inside Markdown/Text for inline math. This holds inside table cells and label/value rows too: `W = I / y_max` written as plain text is a bug, it must be $W = I / y_{max}$. Never leave a formula only in your chat prose — that text is rendered by the host, which draws no math.",
-  "Answer a plain knowledge or safety question with Markdown text, adding a Quote or a Table only where it helps.",
+  "Built-in capabilities: Table supports client-side column sorting, Chart legend items toggle series visibility, and HtmlView exposes optional click-gated window.daybreak.sendMessage(text) and window.daybreak.copy(text).",
+  "When to stay in plain Markdown: skip render_ui for short replies or single-fact Q&A, simple flat bullet lists without interactivity, pure code diffs or terminal logs, and conversational prose without controls (add a Quote or Table only where it helps).",
 ];
 
 /** The chat prompt: no tools, $variables and functions. */

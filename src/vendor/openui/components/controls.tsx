@@ -16,6 +16,54 @@ import { bg, children, color, onColor, cx, option, radius, radiusSchema, space, 
 
 type Plan = Parameters<ReturnType<typeof useTriggerAction>>[2];
 
+const LOCAL_ACTION_TYPES = new Set([
+  "set",
+  "reset",
+  "open_url",
+  "CopyToClipboard",
+  "@Set",
+  "@Reset",
+  "@OpenUrl",
+  "@CopyToClipboard",
+]);
+
+function isSubmitStep(step: unknown): boolean {
+  if (!step || typeof step !== "object") return true;
+  const s = step as { type?: unknown; name?: unknown; refType?: unknown };
+  if (typeof s.type !== "string") return true;
+  if (s.type === "continue_conversation" || s.type === "@ToAssistant") return true;
+  if (s.type === "set" || s.type === "reset" || s.type === "open_url") return false;
+  if (s.type === "run") return s.refType === "mutation";
+  if (s.type === "custom_action") return typeof s.name !== "string" || !LOCAL_ACTION_TYPES.has(s.name);
+  return !LOCAL_ACTION_TYPES.has(s.type);
+}
+
+/**
+ * Returns true when an action submits a conversation turn or invokes a non-local op.
+ * Pure local actions (@Set, @Reset, @CopyToClipboard, @OpenUrl, query @Run) stay interactive mid-stream.
+ */
+export function isSubmitAction(plan: unknown, defaultSubmits = true): boolean {
+  if (plan == null) return defaultSubmits;
+  if (typeof plan === "string") {
+    const trimmed = plan.trim();
+    return trimmed.length > 0 && !LOCAL_ACTION_TYPES.has(trimmed);
+  }
+  if (typeof plan !== "object") return defaultSubmits;
+  if ("steps" in plan && Array.isArray((plan as { steps?: unknown }).steps)) {
+    return (plan as { steps: unknown[] }).steps.some(isSubmitStep);
+  }
+  if ("type" in plan && typeof (plan as { type?: unknown }).type === "string") {
+    const type = (plan as { type: string }).type;
+    if (type === "custom_action") {
+      const name = (plan as { name?: unknown }).name;
+      return typeof name !== "string" || !LOCAL_ACTION_TYPES.has(name);
+    }
+    if (type === "run") return (plan as { refType?: unknown }).refType === "mutation";
+    return !LOCAL_ACTION_TYPES.has(type);
+  }
+  return true;
+}
+
 /** Runs an action prop. With no action, a button sends its label to the assistant. */
 function useRunAction() {
   const trigger = useTriggerAction();
@@ -64,6 +112,7 @@ export const Button = defineComponent({
   component: ({ props }) => {
     const run = useRunAction();
     const streaming = useIsStreaming();
+    const blocked = streaming && isSubmitAction(props.action, true);
     const label = String(props.label ?? "");
     return (
       <button
@@ -75,7 +124,7 @@ export const Button = defineComponent({
           `iui-button-${props.size ?? "md"}`,
           props.block && "iui-block",
         )}
-        disabled={!!props.disabled || streaming}
+        disabled={!!props.disabled || blocked}
         onClick={() => run(label, props.action, true)}
       >
         {props.icon ? <Glyph name={props.icon} size={props.size === "sm" ? 14 : 16} /> : null}
@@ -97,6 +146,7 @@ export const IconButton = defineComponent({
   component: ({ props }) => {
     const run = useRunAction();
     const streaming = useIsStreaming();
+    const blocked = streaming && isSubmitAction(props.action, false);
     const label = props.label || String(props.icon ?? "");
     return (
       <button
@@ -104,7 +154,7 @@ export const IconButton = defineComponent({
         className={cx("iui-icon-button", `iui-icon-button-${props.variant ?? "outline"}`)}
         aria-label={label}
         title={props.label || undefined}
-        disabled={streaming}
+        disabled={blocked}
         onClick={() => run(label, props.action, false)}
       >
         <Glyph name={props.icon} size={16} />
@@ -127,9 +177,10 @@ export const Pressable = defineComponent({
   component: function PressableView({ props, renderNode }) {
     const run = useRunAction();
     const streaming = useIsStreaming();
+    const blocked = streaming && isSubmitAction(props.action, false);
     const ref = useRef<HTMLDivElement>(null);
     const press = () => {
-      if (!streaming) run(textOf(ref.current), props.action, false);
+      if (!blocked) run(textOf(ref.current), props.action, false);
     };
     // Clicks meant for a control inside the tile stay with that control.
     const onClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -147,7 +198,7 @@ export const Pressable = defineComponent({
         role="button"
         tabIndex={0}
         aria-pressed={props.selected === undefined ? undefined : !!props.selected}
-        aria-disabled={streaming || undefined}
+        aria-disabled={blocked || undefined}
         className={cx("iui-pressable", props.selected && "is-selected")}
         style={{ padding: space(props.padding), background: bg(props.background), ...onColor(props.background), borderRadius: radius(props.radius) }}
         onClick={onClick}
@@ -448,7 +499,6 @@ export const Timer = defineComponent({
   description: "Countdown with start, pause and reset. It counts the bound seconds down to 0, so other statements can react, e.g. $left == 0.",
   component: function TimerView({ props, statementId }) {
     const field = useStateField(useFieldName(props.label, statementId), props.seconds);
-    const streaming = useIsStreaming();
     const raw = typeof field.value === "number" ? field.value : Number(field.value);
     const left = Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
     const [running, setRunning] = useState(false);
@@ -486,11 +536,11 @@ export const Timer = defineComponent({
           <span className="iui-timer-time">{clock(left)}</span>
         </div>
         <div className="iui-timer-actions">
-          <button type="button" className="iui-button iui-button-solid iui-button-sm" disabled={streaming || left === 0} onClick={toggle}>
+          <button type="button" className="iui-button iui-button-solid iui-button-sm" disabled={left === 0} onClick={toggle}>
             <Glyph name={running ? "pause" : "play"} size={14} />
             {running ? "Pause" : startedAt === null || left === 0 ? "Start" : "Resume"}
           </button>
-          <button type="button" className="iui-button iui-button-ghost iui-button-sm" disabled={streaming || startedAt === null} onClick={reset}>
+          <button type="button" className="iui-button iui-button-ghost iui-button-sm" disabled={startedAt === null} onClick={reset}>
             <Glyph name="rotate-ccw" size={14} />
             Reset
           </button>

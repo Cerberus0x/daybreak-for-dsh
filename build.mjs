@@ -21,6 +21,9 @@ const require = createRequire(import.meta.url)
 
 const MEMPIPE_SRC = 'src/server/mempipe'
 const MEMPIPE_DEST = 'lib/mempipe'
+const ASSETS_SRC = 'src/assets'
+const ASSETS_DEST = 'lib/assets'
+const ASSET_FILES = ['daybreak-serif.woff2', 'LICENSE-OFL-1.1.txt']
 const MEMPIPE_RUNTIME_FILES = [
   'adapter.py',
   'agent.py',
@@ -81,6 +84,22 @@ async function syncMempipeKernel() {
     await copyFile(join(templatesSrc, name), join(MEMPIPE_DEST, 'templates', name))
   }
   return MEMPIPE_RUNTIME_FILES.length + templateFiles.length
+}
+
+async function syncAssets() {
+  if (!existsSync(ASSETS_SRC) || !statSync(ASSETS_SRC).isDirectory()) {
+    throw new Error(`Assets source directory missing: ${ASSETS_SRC}`)
+  }
+  await rm(ASSETS_DEST, { recursive: true, force: true })
+  await mkdir(ASSETS_DEST, { recursive: true })
+  for (const name of ASSET_FILES) {
+    const srcPath = join(ASSETS_SRC, name)
+    if (!existsSync(srcPath) || !statSync(srcPath).isFile() || statSync(srcPath).size <= 0) {
+      throw new Error(`Missing or empty required asset file: ${srcPath}`)
+    }
+    await copyFile(srcPath, join(ASSETS_DEST, name))
+  }
+  return ASSET_FILES.length
 }
 
 // Export OpenUI component JSON schema for synchronous 1-turn server-side validation
@@ -160,4 +179,7 @@ try {
 
 await copyFile('src/server/mempipe-worker.py', 'lib/mempipe-worker.py')
 const kernelFilesCount = await syncMempipeKernel()
-console.log(`built lib/client.js (${outLength} bytes), synced ${kernelFilesCount} mempipe kernel files`)
+const assetsCount = await syncAssets()
+console.log(
+  `built lib/client.js (${outLength} bytes), synced ${kernelFilesCount} mempipe kernel files and ${assetsCount} font assets`,
+)

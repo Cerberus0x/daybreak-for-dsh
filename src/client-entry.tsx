@@ -6,19 +6,24 @@
  * initialized in useEffect, so nothing meaningful is produced during SSR.
  */
 import { Renderer } from '@openuidev/react-lang'
-import { useCallback, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
+import { useDevDiagnostics } from './client-settings'
 import { TOOL_NAME, copyText, isStreamingPhase, readBlockArgs, registerToolView, submitTurn } from './dsh-adapter'
-import { hasRenderableProgram, MotionGrow, UISkeleton } from './motion'
+import { CardErrorBoundary, CardErrorFallback } from './error-boundary'
 import { attachLocaleContext, t, useLocale } from './i18n'
 import { MAX_PROGRAM_CHARS, normalizeOpenuiProgram } from './lint'
+import { hasRenderableProgram, MotionGrow, UISkeleton } from './motion'
 import { registerTail } from './openui-tail'
 import { applyPanel } from './panel'
 import { applySettings } from './settings-page'
+import { loadState, saveState } from './state-store'
 import { injectStyles } from './styles'
 import { library } from './vendor/openui/library'
 
 export const name = 'immersive-client'
 export const inject = ['slots', 'sessions', 'uiConversation', 'remote', 'remote.session']
+
+const VIEW_ERROR_REPAIR_PROMPT = '上一张交互卡片在渲染时出现异常，请修复程序结构后重新调用 render_ui。'
 
 // Runs once, when the shell materializes this bundle.
 injectStyles()
@@ -38,15 +43,36 @@ function composeTurn(text: string, formState: unknown): string {
 
 function OpenUIView(props: any) {
   const locale = useLocale()
+  const devDiagnostics = useDevDiagnostics()
   const args = readBlockArgs(props.block)
   const program = typeof args.program === 'string' ? args.program : ''
   const streaming = isStreamingPhase(props.phase)
-  const displayProgram = program.length > MAX_PROGRAM_CHARS ? program : streaming ? program : normalizeOpenuiProgram(program)
+  const displayProgram = useMemo(
+    () => (program.length > MAX_PROGRAM_CHARS ? program : streaming ? program : normalizeOpenuiProgram(program)),
+    [program, streaming],
+  )
 
   const [errors, setErrors] = useState<string[]>([])
+  const [retrySeed, setRetrySeed] = useState(0)
 
-  const sessionId = props.sessionId
+  const sessionId = String(props.sessionId ?? '')
+  const callId = String(props.block?.id ?? 'view')
   const ctx = props.ctx
+
+  const initialState = useMemo(() => loadState(sessionId, callId), [sessionId, callId])
+  const onStateUpdate = useCallback(
+    (state: Record<string, unknown>) => saveState(sessionId, callId, state),
+    [sessionId, callId],
+  )
+
+  const handleRetry = useCallback(() => {
+    setErrors([])
+    setRetrySeed((n) => n + 1)
+  }, [])
+
+  const handleAskFix = useCallback(() => {
+    void submitTurn(ctx, sessionId, VIEW_ERROR_REPAIR_PROMPT)
+  }, [ctx, sessionId])
 
   const onAction = useCallback((event: any) => {
     switch (event?.type) {
@@ -71,7 +97,7 @@ function OpenUIView(props: any) {
 
   if (program.length > MAX_PROGRAM_CHARS || displayProgram.length > MAX_PROGRAM_CHARS) {
     return (
-      <MotionGrow className="dsh-openui-frame">
+      <MotionGrow className="dsh-openui-frame" streaming={streaming}>
         <div
           className="dsh-openui dsh-openui-oversized"
           data-openui-oversized="true"
@@ -93,28 +119,47 @@ function OpenUIView(props: any) {
     )
   }
 
-  // OpenUI has no Markdown fallback: an empty or non-program answer renders
-  // nothing at all. Keep the raw text visible instead of a blank card.
+  // OpenUI has no Markdown fallback: an empty or broken answer renders a calm
+  // consumer-grade fallback card instead of a blank card or raw source dump.
   const renderable = hasRenderableProgram(displayProgram)
   const showFallback = !streaming && (errors.length > 0 || displayProgram.trim() === '')
 
   return (
-    <MotionGrow className="dsh-openui-frame">
+    <MotionGrow className="dsh-openui-frame" streaming={streaming}>
       {streaming && !renderable ? (
         <UISkeleton label={t('tail.skeletonView', undefined, locale)} />
       ) : (
         <div className="dsh-openui" data-streaming={streaming ? 'true' : 'false'}>
-          <Renderer
-            response={displayProgram}
-            library={library}
-            isStreaming={streaming}
-            onAction={onAction}
-            onError={(list: any[]) => setErrors(list.map((e) => String(e.message ?? e)))}
-          />
+          <CardErrorBoundary
+            resetKey={`${callId}:${displayProgram}:${retrySeed}`}
+            locale={locale}
+            onAskFix={handleAskFix}
+            rawFallback={displayProgram}
+            devDiagnostics={devDiagnostics}
+            dataOpenuiFallback
+          >
+            <Renderer
+              key={retrySeed}
+              response={displayProgram}
+              library={library}
+              isStreaming={streaming}
+              initialState={initialState}
+              onStateUpdate={onStateUpdate}
+              onAction={onAction}
+              onError={(list: any[]) => setErrors(list.map((e) => String(e.message ?? e)))}
+            />
+          </CardErrorBoundary>
           {showFallback ? (
-            <pre data-openui-fallback="true" style={{ whiteSpace: 'pre-wrap', fontSize: 12, opacity: 0.7 }}>
-              {displayProgram}
-            </pre>
+            <div data-openui-fallback="true">
+              <CardErrorFallback
+                locale={locale}
+                onRetry={handleRetry}
+                onAskFix={handleAskFix}
+                rawFallback={displayProgram}
+                errorMessage={errors[0]}
+                devDiagnostics={devDiagnostics}
+              />
+            </div>
           ) : null}
         </div>
       )}

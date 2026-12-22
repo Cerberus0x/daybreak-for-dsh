@@ -33,6 +33,9 @@
   --iui-glass-ring-hover: rgb(255 255 255 / 85%);
   --iui-shadow: 0 4px 20px rgb(0 0 0 / 6%);
   --iui-shadow-sm: 0 1px 3px rgb(0 0 0 / 5%);
+  --iui-segmented-active: #ffffff;
+  --iui-segmented-shadow: 0 1px 2px rgb(15 23 42 / 8%), 0 0 0 0.5px rgb(15 23 42 / 6%);
+  --iui-card-shadow: 0 1px 2px rgb(15 23 42 / 4%);
   --iui-info: var(--iui-ink);
   --iui-info-soft: color-mix(in srgb, var(--iui-ink) 6%, transparent);
   --iui-success: #00805d;
@@ -89,6 +92,9 @@
   color-scheme: dark;
   --iui-shadow: 0 4px 20px rgb(0 0 0 / 35%);
   --iui-shadow-sm: 0 1px 3px rgb(0 0 0 / 30%);
+  --iui-segmented-active: rgb(255 255 255 / 11%);
+  --iui-segmented-shadow: 0 1px 2px rgb(0 0 0 / 35%), inset 0 0.5px 0 rgb(255 255 255 / 10%);
+  --iui-card-shadow: 0 1px 2px rgb(0 0 0 / 24%);
   --iui-info: var(--iui-ink);
   --iui-info-soft: color-mix(in srgb, var(--iui-ink) 6%, transparent);
   --iui-success: #5bcf9c;

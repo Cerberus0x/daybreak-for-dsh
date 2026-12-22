@@ -26,6 +26,12 @@ comfortably under 10,000 UTF-8 bytes. Use judgment to preserve substantive older
 context and give recent, consequential work richer direct routes without
 obscuring actionable preferences or status.
 
+Keep those four exact English `##` section headings for schema compatibility,
+write all summary prose and bullet items in the primary language used by the user
+across the supplied rollout summaries (keeping exact identifiers, filenames, and
+paths verbatim), and leave any section completely blank when it has no supported
+items (never write placeholder sentences such as "None recorded yet.").
+
 Within `## What's in Memory`, group recent work under `### <project scope>` and
 `#### <YYYY-MM-DD>`. For distinct useful retrieval intents, use:
 

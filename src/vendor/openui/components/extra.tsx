@@ -9,7 +9,7 @@ import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { z } from "zod/v4";
-import { inline } from "./markdown";
+import { inline, KATEX_OPTIONS } from "./markdown";
 import { children, cx } from "./style";
 
 const str = (value: unknown) => (value == null ? "" : String(value));
@@ -170,8 +170,17 @@ export const MathBlock = defineComponent({
   props: z.object({ tex: z.string(), inline: z.boolean().optional() }),
   description: 'LaTeX formula, e.g. Math("E = mc^2"); inline true to sit in a Text list.',
   component: ({ props }) => {
-    const html = katex.renderToString(str(props.tex), { displayMode: !props.inline, throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" });
-    // KaTeX escapes its input and is configured without \href or \includegraphics.
+    const tex = str(props.tex);
+    let html: string | null = null;
+    try {
+      html = katex.renderToString(tex, { ...KATEX_OPTIONS, displayMode: !props.inline });
+    } catch {
+      html = null;
+    }
+    if (html === null) {
+      return props.inline ? <span className="iui-math">{tex}</span> : <div className="iui-math is-block">{tex}</div>;
+    }
+    // KaTeX escapes its input and is configured with trust: false, strict: "ignore", maxExpand: 500.
     return props.inline ? <span className="iui-math" dangerouslySetInnerHTML={{ __html: html }} /> : <div className="iui-math is-block" dangerouslySetInnerHTML={{ __html: html }} />;
   },
 });

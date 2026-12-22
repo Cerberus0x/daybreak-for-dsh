@@ -454,6 +454,10 @@ try {
       throw new Error(`缺少插件 lib/mempipe 目录 (${mempipeSrc})`);
     }
     copyDirFiltered(mempipeSrc, path.join(libDst, "mempipe"), shouldSkipMempipeEntry);
+    const assetsSrc = path.join(libSrc, "assets");
+    if (fs.existsSync(assetsSrc) && fs.statSync(assetsSrc).isDirectory()) {
+      copyDirFiltered(assetsSrc, path.join(libDst, "assets"), (entryName) => entryName === ".DS_Store");
+    }
     validatePluginRuntimeFiles(dstDir);
     const marker = {
       mode: "copy",
@@ -738,6 +742,9 @@ try:
         if not os.path.isdir(mempipe_src):
             raise RuntimeError(f"缺少插件 lib/mempipe 目录 ({mempipe_src})")
         copy_dir_filtered(mempipe_src, os.path.join(lib_dst, "mempipe"), should_skip_mempipe_entry)
+        assets_src = os.path.join(lib_src, "assets")
+        if os.path.isdir(assets_src):
+            copy_dir_filtered(assets_src, os.path.join(lib_dst, "assets"), lambda n: n == ".DS_Store")
         validate_plugin_runtime_files(dst_dir)
         marker = {
             "mode": "copy",

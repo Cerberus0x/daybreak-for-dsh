@@ -7,8 +7,10 @@
  * `tool/result` confirms the server sent a same-turn repair instruction.
  */
 import { Renderer } from '@openuidev/react-lang'
-import { useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
+import { useDevDiagnostics } from './client-settings'
 import { copyText, submitTurn } from './dsh-adapter'
+import { CardErrorBoundary } from './error-boundary'
 import { t, useLocale } from './i18n'
 import {
   findingFromParseError,
@@ -19,12 +21,21 @@ import {
   type Finding,
 } from './lint'
 import { LintNotice } from './lint-notice'
-import { extractStreamingProgram, hasRenderableProgram, MotionGrow, UISkeleton } from './motion'
+import {
+  advanceStreamingProgramExtractor,
+  createStreamingProgramExtractor,
+  extractStreamingProgram,
+  hasRenderableProgram,
+  MotionGrow,
+  UISkeleton,
+} from './motion'
 import { loadState, saveState } from './state-store'
 import { library } from './vendor/openui/library'
 
 export const OPENUI_KIND = 'openui'
 export const PLUGIN_ID = '@local/dsh-openui'
+
+const CARD_ERROR_REPAIR_PROMPT = '上一张交互卡片在渲染时出现异常，请修复程序结构后重新调用 render_ui。'
 
 function readToolResultText(message: any): string {
   const parts = Array.isArray(message?.content) ? message.content : []
@@ -38,11 +49,12 @@ function applyOpenuiEvent(state: any, event: any) {
   if (event.type === 'tool/call') {
     const data = event.data
     const rawArgs = typeof data?.arguments === 'string' ? data.arguments : ''
+    const name = String(data?.name ?? state?.name ?? '')
     return {
       callId: String(data?.callId ?? state?.callId ?? ''),
-      name: String(data?.name ?? state?.name ?? ''),
-      rawArgs,
-      program: extractStreamingProgram(rawArgs),
+      name,
+      cursor: null,
+      program: name === 'render_ui' ? extractStreamingProgram(rawArgs) : '',
       streaming: false,
       rejected: false,
     }
@@ -68,23 +80,32 @@ function applyOpenuiEvent(state: any, event: any) {
     if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
       const rawArgs = typeof chunk.block.arguments === 'string' ? chunk.block.arguments : ''
       const name = String(chunk.block.name ?? state?.name ?? '')
+      const program =
+        name !== 'render_ui'
+          ? ''
+          : rawArgs.length > 0
+            ? extractStreamingProgram(rawArgs)
+            : String(state?.program ?? '')
       return {
         callId: String(chunk.block.id ?? state?.callId ?? ''),
         name,
-        rawArgs,
-        program: name === 'render_ui' ? extractStreamingProgram(rawArgs) : '',
+        cursor: state?.cursor ?? null,
+        program,
         streaming: false,
         rejected: Boolean(state?.rejected),
       }
     }
     if (chunk.type === 'tool-call-delta') {
       const name = typeof chunk.name === 'string' && chunk.name.length > 0 ? chunk.name : String(state?.name ?? '')
-      const rawArgs = String(state?.rawArgs ?? '') + String(chunk.argumentsDelta ?? '')
+      const delta = typeof chunk.argumentsDelta === 'string' ? chunk.argumentsDelta : ''
+      const shouldScan = name === '' || name === 'render_ui'
+      const prevCursor = state?.cursor ?? createStreamingProgramExtractor()
+      const nextCursor = shouldScan ? advanceStreamingProgramExtractor(prevCursor, delta) : prevCursor
       return {
         callId: String(chunk.id ?? state?.callId ?? ''),
         name,
-        rawArgs,
-        program: name === 'render_ui' ? extractStreamingProgram(rawArgs) : '',
+        cursor: nextCursor,
+        program: name === 'render_ui' ? nextCursor.program : '',
         streaming: true,
         rejected: false,
       }
@@ -127,7 +148,14 @@ export const openuiDefinition: any = {
 
   start(_context: any, match: any) {
     return applyOpenuiEvent(
-      { callId: '', name: '', rawArgs: '', program: '', streaming: false, rejected: false },
+      {
+        callId: '',
+        name: '',
+        cursor: createStreamingProgramExtractor(),
+        program: '',
+        streaming: false,
+        rejected: false,
+      },
       match.event,
     )
   },
@@ -160,23 +188,91 @@ export const openuiDefinition: any = {
 
 function OpenUIChatNode(props: any) {
   const locale = useLocale()
+  const devDiagnostics = useDevDiagnostics()
   const sessionId = String(props.sessionId ?? '')
   const ctx = props.ctx
   const data = props.node?.data
   const callId = String(data?.callId ?? props.node?.id ?? 'ui')
   const program = String(data?.program ?? '')
   const streaming = Boolean(data?.streaming)
-  const displayProgram = program.length > MAX_PROGRAM_CHARS ? program : streaming ? program : normalizeOpenuiProgram(program)
+
+  const displayProgram = useMemo(
+    () => (program.length > MAX_PROGRAM_CHARS ? program : streaming ? program : normalizeOpenuiProgram(program)),
+    [program, streaming],
+  )
+  const initialState = useMemo(() => loadState(sessionId, callId), [sessionId, callId])
+  const handleStateUpdate = useCallback(
+    (state: Record<string, unknown>) => saveState(sessionId, callId, state),
+    [sessionId, callId],
+  )
 
   const [status, setStatus] = useState('')
   const [findings, setFindings] = useState<Finding[]>([])
+
+  const handleAskFix = useCallback(() => {
+    setStatus(t('tail.fixing', undefined, locale))
+    const order = findings.length > 0 ? repairOrder(findings) : CARD_ERROR_REPAIR_PROMPT
+    void submitTurn(ctx, sessionId, order).then((r) => {
+      setStatus(t(r.ok ? 'tail.fixSent' : 'tail.fixFailed', undefined, locale))
+      setFindings([])
+    })
+  }, [ctx, sessionId, findings, locale])
+
+  const handleParseResult = useCallback(
+    (result: any) => {
+      if (streaming) {
+        setFindings([])
+        return
+      }
+      const next = [...lintProgram(displayProgram)]
+      for (const e of result?.meta?.errors ?? []) next.push(findingFromParseError(e))
+      for (const name of result?.meta?.orphaned ?? []) {
+        next.push({ rule: 'unreferenced', hint: t('tail.unreferencedHint', { name }, locale) })
+      }
+      setFindings(next)
+    },
+    [streaming, displayProgram, locale],
+  )
+
+  const handleAction = useCallback(
+    async (event: any) => {
+      const type = String(event?.type ?? '?')
+      console.log('[dsh-openui] action', type)
+      if (type === 'CopyToClipboard') {
+        const ok = await copyText(String(event.params?.text ?? ''))
+        setStatus(t(ok ? 'tail.copied' : 'tail.copyFailed', undefined, locale))
+        return
+      }
+      if (type === 'open_url') {
+        const url = String(event.params?.url ?? '')
+        if (/^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer')
+        return
+      }
+      if (type !== 'continue_conversation') return
+      const form = event.formState
+      const extra =
+        form && typeof form === 'object' && Object.keys(form).length > 0
+          ? '\n\n' + Object.entries(form).map(([k, v]) => `${k}: ${String(v)}`).join('\n')
+          : ''
+      const text = String(event.humanFriendlyMessage ?? '') + extra
+      setStatus(t('tail.sending', undefined, locale))
+      const result = await submitTurn(ctx, sessionId, text)
+      if (result.ok) {
+        setStatus(t('tail.sent', undefined, locale))
+        return
+      }
+      const copied = await copyText(text)
+      setStatus(t(copied ? 'tail.sendCopiedFallback' : 'tail.sendFailed', undefined, locale))
+    },
+    [ctx, sessionId, locale],
+  )
 
   if (!data) return null
 
   if (program.length > MAX_PROGRAM_CHARS || displayProgram.length > MAX_PROGRAM_CHARS) {
     return (
       <div className="dsh-openui-tail">
-        <MotionGrow className="dsh-openui-frame" key={callId}>
+        <MotionGrow className="dsh-openui-frame" key={callId} streaming={streaming}>
           <div
             className="dsh-openui dsh-openui-oversized"
             data-openui-oversized="true"
@@ -203,7 +299,7 @@ function OpenUIChatNode(props: any) {
 
   return (
     <div className="dsh-openui-tail">
-      <MotionGrow className="dsh-openui-frame" key={callId}>
+      <MotionGrow className="dsh-openui-frame" key={callId} streaming={streaming}>
         {streaming && !renderable ? (
           <UISkeleton label={t('tail.skeletonCard', undefined, locale)} />
         ) : (
@@ -214,54 +310,23 @@ function OpenUIChatNode(props: any) {
                 <span>{t('tail.streamingPill', undefined, locale)}</span>
               </div>
             ) : null}
-            <Renderer
-              response={displayProgram}
-              library={library}
-              isStreaming={streaming}
-              initialState={loadState(sessionId, callId)}
-              onStateUpdate={(state: Record<string, unknown>) => saveState(sessionId, callId, state)}
-              onParseResult={(result: any) => {
-                if (streaming) {
-                  setFindings([])
-                  return
-                }
-                const next = [...lintProgram(displayProgram)]
-                for (const e of result?.meta?.errors ?? []) next.push(findingFromParseError(e))
-                for (const name of result?.meta?.orphaned ?? []) {
-                  next.push({ rule: 'unreferenced', hint: t('tail.unreferencedHint', { name }, locale) })
-                }
-                setFindings(next)
-              }}
-              onAction={async (event: any) => {
-                const type = String(event?.type ?? '?')
-                console.log('[dsh-openui] action', type)
-                if (type === 'CopyToClipboard') {
-                  const ok = await copyText(String(event.params?.text ?? ''))
-                  setStatus(t(ok ? 'tail.copied' : 'tail.copyFailed', undefined, locale))
-                  return
-                }
-                if (type === 'open_url') {
-                  const url = String(event.params?.url ?? '')
-                  if (/^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer')
-                  return
-                }
-                if (type !== 'continue_conversation') return
-                const form = event.formState
-                const extra =
-                  form && typeof form === 'object' && Object.keys(form).length > 0
-                    ? '\n\n' + Object.entries(form).map(([k, v]) => `${k}: ${String(v)}`).join('\n')
-                    : ''
-                const text = String(event.humanFriendlyMessage ?? '') + extra
-                setStatus(t('tail.sending', undefined, locale))
-                const result = await submitTurn(ctx, sessionId, text)
-                if (result.ok) {
-                  setStatus(t('tail.sent', undefined, locale))
-                  return
-                }
-                const copied = await copyText(text)
-                setStatus(t(copied ? 'tail.sendCopiedFallback' : 'tail.sendFailed', undefined, locale))
-              }}
-            />
+            <CardErrorBoundary
+              resetKey={`${callId}:${displayProgram}`}
+              locale={locale}
+              onAskFix={handleAskFix}
+              rawFallback={displayProgram}
+              devDiagnostics={devDiagnostics}
+            >
+              <Renderer
+                response={displayProgram}
+                library={library}
+                isStreaming={streaming}
+                initialState={initialState}
+                onStateUpdate={handleStateUpdate}
+                onParseResult={handleParseResult}
+                onAction={handleAction}
+              />
+            </CardErrorBoundary>
           </div>
         )}
       </MotionGrow>
@@ -270,18 +335,12 @@ function OpenUIChatNode(props: any) {
           {status}
         </div>
       )}
-      {streaming ? null : (
+      {!streaming && devDiagnostics && findings.length > 0 ? (
         <LintNotice
           findings={findings}
-          onFix={() => {
-            setStatus(t('tail.fixing', undefined, locale))
-            void submitTurn(ctx, sessionId, repairOrder(findings)).then((r) => {
-              setStatus(t(r.ok ? 'tail.fixSent' : 'tail.fixFailed', undefined, locale))
-              setFindings([])
-            })
-          }}
+          onFix={handleAskFix}
         />
-      )}
+      ) : null}
     </div>
   )
 }
