@@ -74,8 +74,8 @@
 .iui-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; }
 
 /* Lists: dots, ink number circles, or a text lane (times); timeline joins them. */
-.iui-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
-.iui-list > li { position: relative; display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; align-items: start; }
+.iui-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.iui-list > li { position: relative; display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; align-items: start; min-width: 0; }
 .iui-list-bullet:not(.iui-timeline):not(.iui-list-wide) > li { grid-template-columns: 14px minmax(0, 1fr); column-gap: 8px; }
 .iui-list-none > li { grid-template-columns: minmax(0, 1fr); }
 .iui-list-none .iui-list-marker:empty { display: none; }
@@ -88,8 +88,10 @@
 .iui-list-marker-chip > span { display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 999px; background: var(--iui-ink); color: var(--iui-on-ink); font-size: 12px; line-height: 1; font-weight: 560; font-variant-numeric: tabular-nums; }
 .iui-list:has(.iui-list-marker-chip):not(.iui-list-wide) > li { grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; }
 .iui-list-marker-text { justify-content: flex-start; color: var(--iui-muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.iui-list-body { min-width: 0; overflow-wrap: anywhere; }
+.iui-list-title { overflow-wrap: anywhere; }
 .iui-list-rich .iui-list-title { font-weight: 560; }
-.iui-list-description { margin-top: 2px; color: var(--iui-muted); font-size: 0.93em; line-height: 1.55; }
+.iui-list-description { margin-top: 2px; color: var(--iui-muted); font-size: 0.93em; line-height: 1.55; overflow-wrap: anywhere; }
 .iui-list-children { margin-top: 8px; }
 .iui-timeline { gap: 0; }
 .iui-timeline > li { padding-bottom: 18px; }

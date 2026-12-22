@@ -9,7 +9,7 @@ import { webUrl } from "./style";
 // dsh: inline math. `$x$` renders; `$5` does not, because the body must contain a
 // math-ish character. Escaped \$ stays a literal dollar.
 const MATH = /\$(?!\s)([^$\n]*[\\^_{}=+*\/][^$\n]*)\$/;
-const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*|__[^_\n]+?__)|(~~[^~\n]+?~~)|(\*[^*\s][^*\n]*?\*|_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))/;
+const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*|(?<![\p{L}\p{N}_])__[^_\n]+?__(?![\p{L}\p{N}_]))|(~~[^~\n]+?~~)|(\*[^*\s][^*\n]*?\*|(?<![\p{L}\p{N}_])_[^_\s][^_\n]*?_(?![\p{L}\p{N}_]))|(\[[^\]\n]+\]\([^)\s]+\))/u;
 
 // Unified KaTeX options shared with MathBlock in extra.tsx.
 export const KATEX_OPTIONS = {

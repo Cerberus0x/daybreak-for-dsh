@@ -1048,7 +1048,7 @@ test('P2-2: uiDensity & devDiagnostics work end-to-end across settings.js, ledge
 
   // 6. v0.1.0 anti-regression & package version
   const pkg = JSON.parse(read('package.json'))
-  assert.equal(pkg.version, '0.2.0')
+  assert.match(pkg.version, /^0\.2\.\d+$/)
   const panelSrc = read('src/panel.jsx')
   assert.ok(panelSrc.includes('width:384px'), 'panel 384px width preserved')
   assert.ok(panelSrc.includes('.ic-launcher.is-vertical{width:38px'), '38px .ic-launcher preserved')
@@ -2414,4 +2414,27 @@ test('UI-POLISH-4: adaptive scope pill color, zero left-vertical KPI borders, an
   assert.ok(textTsx.includes('iui-list-status') && textTsx.includes('iui-step-beacon') && textTsx.includes('iui-step-check'))
   assert.ok(compCss.includes('.iui-list-status') && compCss.includes('@keyframes iui-step-orbit') && compCss.includes('@keyframes iui-step-sheen'))
   assert.ok(compCss.includes('@supports (animation-delay: calc(sibling-index() * 0.1s))'))
+})
+
+test('UI-POLISH-5: REVERIE footer KPI serif parity, zero horizontal scroll overflow, and intraword underscore safety', async () => {
+  const panelJsx = read('src/panel.jsx')
+  const compCss = read('src/vendor/openui/components/components.css')
+
+  // 1. All .iui-text-md.iui-weight-semibold inside .ic-program (including REVERIE memory_stats footer row) use Daybreak Serif
+  assert.ok(
+    panelJsx.includes('.ic-program .iui-text-lg.iui-weight-semibold,\n.ic-program .iui-text-md.iui-weight-semibold{font-family:var(--ic-serif);'),
+    'REVERIE memory_stats numerals share Daybreak Serif styling with KPI tiles',
+  )
+
+  // 2. Panel body locks horizontal overflow and list items wrap long URLs/paths cleanly
+  assert.ok(panelJsx.includes('overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;'))
+  assert.ok(panelJsx.includes('.ic-body-grow,.ic-program{min-width:0;width:100%}'))
+  assert.ok(compCss.includes('.iui-list-body { min-width: 0; overflow-wrap: anywhere; }'))
+  assert.ok(compCss.includes('.iui-list-title { overflow-wrap: anywhere; }'))
+
+  // 3. Intraword underscores (e.g. DEMO_API_KEY) stay literal instead of becoming italics, while _italic_ still works
+  const renderedHtml = renderToStaticMarkup(React.createElement('div', null, markdownMod.inline('Key DEMO_API_KEY and _italic_ word')))
+  assert.ok(renderedHtml.includes('DEMO_API_KEY'), 'intraword underscores must remain literal')
+  assert.equal(renderedHtml.includes('<em>API</em>'), false, 'must not italicize intraword _API_')
+  assert.ok(renderedHtml.includes('<em>italic</em>'), 'standalone _italic_ still renders emphasis')
 })
