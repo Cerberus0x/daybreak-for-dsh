@@ -11,6 +11,15 @@ import { webUrl } from "./style";
 const MATH = /\$(?!\s)([^$\n]*[\\^_{}=+*\/][^$\n]*)\$/;
 const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*|__[^_\n]+?__)|(~~[^~\n]+?~~)|(\*[^*\s][^*\n]*?\*|_[^_\s][^_\n]*?_)|(\[[^\]\n]+\]\([^)\s]+\))/;
 
+// Unified KaTeX options shared with MathBlock in extra.tsx.
+export const KATEX_OPTIONS = {
+  throwOnError: false,
+  trust: false,
+  strict: "ignore",
+  maxExpand: 500,
+  output: "htmlAndMathml",
+} as const;
+
 export function inline(text: string, key = "i"): ReactNode {
   const out: ReactNode[] = [];
   let rest = text;
@@ -24,7 +33,7 @@ export function inline(text: string, key = "i"): ReactNode {
       const k = `${key}-m${n++}`;
       let html: string | null = null;
       try {
-        html = katex.renderToString(tex, { throwOnError: false, displayMode: false, output: "htmlAndMathml" });
+        html = katex.renderToString(tex, { ...KATEX_OPTIONS, displayMode: false });
       } catch {
         html = null;
       }

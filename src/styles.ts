@@ -21,6 +21,13 @@ const katexNoFonts = katexCss.replace(/@font-face\{[^}]*\}/g, '')
 // block off [data-theme=dark], while DSH switches body[data-ds-dark-theme]; without
 // this, every card keeps light-mode ink on a dark page and becomes invisible.
 const hostTokens = `
+@font-face {
+  font-family: "Daybreak Serif";
+  src: url("/plugins/immersive-companion/assets/daybreak-serif.woff2") format("woff2");
+  font-weight: 500 700;
+  font-style: normal;
+  font-display: swap;
+}
 /* No global reset reaches a plugin subtree: without border-box, a card's padding
    and border are added on top of its grid track, so every cell is ~30px too wide
    and neighbouring columns overlap. */
@@ -35,13 +42,16 @@ const hostTokens = `
   --iui-on-ink: var(--dsw-alias-label-primary-foreground, #ffffff);
   --iui-muted: var(--dsw-alias-label-secondary, rgb(0 0 0 / 60%));
   --iui-faint: var(--dsw-alias-label-caption, rgb(0 0 0 / 45%));
-  --iui-border: var(--dsw-alias-border-l2, rgb(0 0 0 / 10%));
-  --iui-border-strong: var(--dsw-alias-border-l3, rgb(0 0 0 / 18%));
+  --iui-border: var(--dsw-alias-border-l2, color-mix(in oklab, var(--iui-ink) 8%, transparent));
+  --iui-border-strong: var(--dsw-alias-border-l3, color-mix(in oklab, var(--iui-ink) 14%, transparent));
   --iui-surface: var(--dsw-alias-bg-layer-1, rgb(0 0 0 / 4%));
   --iui-surface-strong: var(--dsw-alias-bg-layer-2, rgb(0 0 0 / 8%));
   --iui-surface-hover: var(--dsw-alias-bg-layer-2, rgb(0 0 0 / 6%));
   --iui-range-track: var(--dsw-alias-bg-layer-2, rgb(0 0 0 / 8%));
   --iui-shadow: 0 4px 20px var(--dsw-alias-bg-mask-1, rgb(0 0 0 / 12%));
+  --iui-segmented-active: var(--dsw-alias-bg-base, #ffffff);
+  --iui-segmented-shadow: 0 1px 2px rgb(15 23 42 / 8%), 0 0 0 0.5px rgb(15 23 42 / 6%);
+  --iui-card-shadow: 0 1px 2px rgb(15 23 42 / 4%);
   /* Soft status fills must composite with the page, not carry a light-mode tint:
      an opaque #edf9f2 behind light ink is unreadable on a dark page. */
   --iui-info: var(--iui-ink);
@@ -56,6 +66,12 @@ const hostTokens = `
   --iui-danger-soft: color-mix(in srgb, var(--iui-danger) 18%, transparent);
   --iui-purple-soft: color-mix(in srgb, var(--iui-purple) 18%, transparent);
   --iui-pink-soft: color-mix(in srgb, var(--iui-pink) 18%, transparent);
+}
+body[data-ds-dark-theme] .dsh-openui,
+body[data-ds-dark-theme] .dsh-openui-tail {
+  --iui-segmented-active: rgb(255 255 255 / 11%);
+  --iui-segmented-shadow: 0 1px 2px rgb(0 0 0 / 35%), inset 0 0.5px 0 rgb(255 255 255 / 10%);
+  --iui-card-shadow: 0 1px 2px rgb(0 0 0 / 24%);
 }
 `
 
@@ -80,6 +96,72 @@ const motionCss = `
 }
 .dsh-openui-grow-inner {
   min-width: 0;
+}
+
+.dsh-openui-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--iui-radius-lg, 12px);
+  border: 1px solid var(--iui-border, var(--dsw-alias-border-l2, #e5e5e5));
+  background: var(--iui-surface, var(--dsw-alias-bg-layer-1, #f7f7f7));
+  color: var(--iui-ink, var(--dsw-alias-label-primary, #0d0d0d));
+}
+.dsh-openui-error-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--iui-ink, var(--dsw-alias-label-primary, #0d0d0d));
+}
+.dsh-openui-error-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--iui-muted, var(--dsw-alias-label-secondary, #5a5a5a));
+}
+.dsh-openui-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.dsh-openui-error-btn {
+  appearance: none;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--iui-border-strong, var(--dsw-alias-border-l2, #d4d4d4));
+  background: var(--iui-canvas, var(--dsw-alias-bg-base, #ffffff));
+  color: var(--iui-ink, var(--dsw-alias-label-primary, #0d0d0d));
+  cursor: pointer;
+}
+.dsh-openui-error-btn:hover {
+  background: var(--iui-surface-hover, var(--dsw-alias-bg-layer-2, #efefef));
+}
+.dsh-openui-error-btn.is-primary {
+  border-color: transparent;
+  background: var(--iui-ink, var(--dsw-alias-label-primary, #0d0d0d));
+  color: var(--iui-on-ink, var(--dsw-alias-label-primary-foreground, #ffffff));
+}
+.dsh-openui-error-btn.is-primary:hover {
+  background: var(--iui-ink-hover, var(--dsw-alias-label-secondary, #3d3d3d));
+}
+.dsh-openui-error-raw {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--iui-border, var(--dsw-alias-border-l2, #e5e5e5));
+  background: var(--iui-canvas, var(--dsw-alias-bg-base, #ffffff));
+  color: var(--iui-muted, var(--dsw-alias-label-secondary, #5a5a5a));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
 }
 
 .dsh-openui-live-pill {

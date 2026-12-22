@@ -41,9 +41,9 @@ export function LintNotice(props: {
   onFix: () => void
   hidden?: boolean
 }) {
-  const { findings, onFix } = props
+  const { findings, onFix, hidden } = props
   const locale = useLocale()
-  if (findings.length === 0) return null
+  if (hidden || findings.length === 0) return null
   return (
     <div
       data-openui-lint

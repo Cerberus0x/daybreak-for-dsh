@@ -44,6 +44,7 @@ test('P0-2 & P1-2: repository governance, standalone node_modules, clean lib/mem
   for (const entry of [
     'lib/index.js',
     'lib/client.js',
+    'lib/assets/**/*',
     'lib/mempipe-worker.py',
     'lib/mempipe/**/*',
     'locale/*.json',
@@ -179,6 +180,8 @@ test('P1-1: install.sh handles custom DSH_HOME/profile with spaces, missing node
     assert.equal(lstatSync(linkPath).isSymbolicLink(), false)
     assert.equal(existsSync(join(linkPath, '.daybreak-install.json')), true)
     assert.equal(existsSync(join(linkPath, 'lib', 'mempipe', 'mempipe.py')), true)
+    assert.equal(existsSync(join(linkPath, 'lib', 'assets', 'daybreak-serif.woff2')), true)
+    assert.equal(existsSync(join(linkPath, 'lib', 'assets', 'LICENSE-OFL-1.1.txt')), true)
 
     // 6. Corrupt JSON fails non-zero without deleting existing copy mount
     const badProfile = join(work, 'bad profile')
@@ -272,6 +275,8 @@ test('close-verifier: npm pack tarball includes full Apache-2.0 license, root MI
       'package/LICENSE',
       'package/lib/index.js',
       'package/lib/client.js',
+      'package/lib/assets/daybreak-serif.woff2',
+      'package/lib/assets/LICENSE-OFL-1.1.txt',
       'package/lib/mempipe-worker.py',
       'package/lib/mempipe/LICENSE-APACHE-2.0.txt',
       'package/lib/mempipe/NOTICE.md',

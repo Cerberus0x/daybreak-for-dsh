@@ -1,4 +1,4 @@
-Default to calling `render_ui` whenever your answer contains ANY structured, visual, or choice-based content: 3+ bullet structured lists, capability overviews, feature summaries, multi-step plans/roadmaps, checklists, 2+ options/recommendations with @ToAssistant buttons, comparison tables, dashboards, diagrams (Svg), or calculators — instead of Markdown bullet walls. Put a complete openui-lang program in `program` and keep surrounding chat prose to 1-2 brief sentences without duplicating UI content. Skip `render_ui` ONLY for trivial 1-3 sentence chat replies, single-fact answers, or pure raw code edits / command logs. The syntax below applies ONLY to `program`; never print openui-lang in chat text, and never claim an interface is rendered unless you actually called `render_ui` in this turn.
+Call `render_ui` when interactive controls, comparisons, tables, charts, calculators, dashboards, step-by-step flows, or diagrams (Svg) materially improve clarity — respecting the active UI density rule. Put a complete openui-lang program in `program` and keep surrounding chat prose to 1-2 brief sentences without duplicating UI content. The syntax below applies ONLY to `program`; never print openui-lang in chat text, and never claim an interface is rendered unless you actually called `render_ui` in this turn.
 
 ## Syntax Rules
 
@@ -71,10 +71,10 @@ Form(children: Node[]) — Groups fields; their values go with any @ToAssistant 
 - Every input either changes something shown on the page, or sits in a Form whose submit Button sends a short first-person @ToAssistant ("Help me choose a bike"); the form values go with it. No dead inputs.
 
 ### Media and data
-Image(src: string, alt: string, aspectRatio?: number, radius?: Radius, fit?: "cover" | "contain") — Photo from a URL the user or a tool gave; if it fails, a photo is found for alt.
+Image(src: string, alt: string, aspectRatio?: number, radius?: Radius, fit?: "cover" | "contain") — Photo from a verified http(s) URL given by the user or a tool; no automatic image search fallback.
 Icon(name: string, size?: "sm" | "md" | "lg" | "xl", color?: Color) — Lucide icon by name, e.g. "map-pin".
-Table(columns: string[], rows: any[][]) — Each row lists its cells in column order; a cell may be a component. Number columns align right.
-Chart(type: "bar" | "line" | "area" | "pie" | "donut" | "scatter", data: Record<string, string | number>[], x?: string, series?: string[], format?: "number" | "currency" | "percent", currency?: string, stacked?: boolean, height?: number) — Rows of data; x is the category key (a number key for scatter), series the value keys (default: every number key). percent values are like 45; currency is a code like "EUR".
+Table(columns: string[], rows: any[][]) — Each row lists its cells in column order; a cell may be a component. Number columns align right. Supports built-in column sorting.
+Chart(type: "bar" | "line" | "area" | "pie" | "donut" | "scatter", data: Record<string, string | number>[], x?: string, series?: string[], format?: "number" | "currency" | "percent", currency?: string, stacked?: boolean, height?: number) — Rows of data; x is the category key (a number key for scatter), series the value keys (default: every number key). percent values are like 45; currency is a code like "EUR". Legend items toggle series.
 YouTube(video: string, title?: string) — Embedded YouTube video by id or URL. Only a video you know exists.
 
 ### Play
@@ -92,7 +92,7 @@ Path(d: string, fill?: Color, stroke?: Color, strokeWidth?: number, opacity?: nu
 Polyline(points: string, stroke?: Color, strokeWidth?: number, fill?: Color, opacity?: number) — points like "0,0 10,5 20,0".
 Polygon(points: string, fill?: Color, stroke?: Color, strokeWidth?: number, opacity?: number)
 SvgText(text: string, x: number, y: number, size?: number, fill?: Color, anchor?: "start" | "middle" | "end", weight?: "normal" | "medium" | "semibold")
-HtmlView(html: string, height?: number, title?: string) — Sandboxed HTML page with inline JS, for games and canvas. No network except script CDNs. Fits its content unless height is set.
+HtmlView(html: string, height?: number, title?: string) — Sandboxed HTML page with inline JS, for games and canvas. Fits its content unless height is set; optional bridge: window.daybreak.sendMessage(text) and window.daybreak.copy(text).
 
 ## Built-in Functions
 
@@ -275,4 +275,5 @@ Before finishing, walk your output and verify:
 - Object-literal keys that feed Chart or Table must be plain ASCII identifiers (month, cumulative, emergency): write `@Each(@Range(1, 13), "m", {month: m, cumulative: save * m})` and name them in the x and series arguments. Non-ASCII keys can parse and still leave every series at zero.
 - Every component takes exactly the arguments its signature lists. One extra argument is dropped silently and shifts nothing after it, so a single miscount leaves that element looking empty rather than broken.
 - Formulas belong in the card: use Math("I_x = \frac{bh^3}{12}") for a standalone equation, or write $I_x = bh^3/12$ inside Markdown/Text for inline math. This holds inside table cells and label/value rows too: `W = I / y_max` written as plain text is a bug, it must be $W = I / y_{max}$. Never leave a formula only in your chat prose — that text is rendered by the host, which draws no math.
-- Answer a plain knowledge or safety question with Markdown text, adding a Quote or a Table only where it helps.
+## When to stay in plain Markdown
+Skip `render_ui` and reply in plain Markdown for short replies or single-fact Q&A, simple flat bullet notes without interactivity, pure code diffs or terminal logs, and conversational prose without controls. Leverage built-ins instead of hand-coding: `Table` sorts client-side, `Chart` legend toggles series, and `HtmlView` offers optional click-gated `window.daybreak.sendMessage(text)` / `window.daybreak.copy(text)`.

@@ -136,6 +136,8 @@ const zhDict = {
   'view.set.tabGallery': '图鉴 {count}',
   'view.set.tabChecklist': '清单 {count}',
   'view.set.counterItems': '{count} 项',
+  'view.set.counterDone': '已完成 {done} / {total}',
+  'view.set.counterAllDone': '全部完成 · {total}',
   'view.set.counterPieces': '{count} 件',
   'view.set.empty': '暂无',
   'view.deadline.expiredReadOnly': '已归零 · 只读',
@@ -227,6 +229,9 @@ const zhDict = {
   'settings.err.saveFailed': '保存失败',
   'settings.err.consolidateFailed': '整理没有完成',
   'settings.err.providerUnavailable': '当前没有可用的记忆整理模型，请先在 DSH 中启用模型或改用自定义接口',
+  'settings.err.quotaExceeded': '当前选用的记忆模型额度不足，请换一个可用模型后再试',
+  'settings.err.authFailed': '当前选用的记忆模型授权异常，请检查配置或换一个模型',
+  'settings.err.modelRejected': '当前选用的记忆模型暂不兼容，请在设置里换一个模型后再试',
   'settings.err.invalidCustomEndpoint': '自定义记忆接口地址无效或未填写（仅支持 http/https 且不可包含账号密码）',
   'settings.err.pythonMissing': '未检测到可用的 Python 3 运行环境，暂无法执行 REVERIE 记忆整理',
   'settings.err.keyReadError': '无法读取自定义接口密钥，请检查本机权限或重新保存',
@@ -262,6 +267,12 @@ const zhDict = {
   'settings.guide.s3Item2': '磁吸与悬停：按住浮窗顶部拖到屏幕左、右或底边会自动磁吸停靠；拖到画面中间松手即可自由悬停。',
   'settings.guide.s3Item3': '方向键微调：选中顶部拖拽手柄后，直接按键盘方向键微调位置。',
 
+  // Inline reply card error boundary
+  'card.error.title': '这张卡片暂时无法显示',
+  'card.error.desc': '内容本身没有丢失，你可以让助手换一种方式整理',
+  'card.error.retryBtn': '重试显示',
+  'card.error.askFixBtn': '让助手重新整理',
+
   // Settings page: Default scope & proactive cards
   'settings.defaultScope.title': '新对话默认存到哪里',
   'settings.defaultScope.desc': '仅决定以后新开对话时的起始位置，不影响历史对话；聊天过程中随时可在浮窗左上角胶囊按钮自由切换。',
@@ -276,10 +287,30 @@ const zhDict = {
   'settings.proactive.offNotice': '已关闭主动绘制（仍可随时让助手手动绘制或记录）',
   'settings.proactive.title': '主动将复杂回答画成交互卡片，并自动同步进度与待办',
   'settings.proactive.desc': '开启后，遇到多方案对比、计算推演、步骤拆解或表格数据时，助手会直接画成可点选的交互卡片，并在边缘浮窗里实时同步进度',
+  'settings.density.title': '交互卡片出现频率',
+  'settings.density.desc': '控制助手在什么情况下把回答画成交互卡片',
+  'settings.density.richTitle': '丰富呈现',
+  'settings.density.richDesc': '需要对比、图表和表单时，尽可能用交互卡片展示',
+  'settings.density.balancedTitle': '均衡（默认）',
+  'settings.density.balancedDesc': '对比、表格、计算和流程用卡片，日常问答保持清爽文字',
+  'settings.density.minimalTitle': '精简克制',
+  'settings.density.minimalDesc': '只在你明确需要交互、图表或复杂对比时才生成卡片',
+  'settings.density.savedNotice': '交互卡片频率已切换为「{label}」',
+  'settings.diagnostics.title': '显示卡片排版诊断提示',
+  'settings.diagnostics.desc': '默认隐藏，仅在排查卡片排版问题时开启',
+  'settings.diagnostics.onNotice': '已开启卡片排版诊断提示',
+  'settings.diagnostics.offNotice': '已隐藏卡片排版诊断提示',
 
   // Settings page: REVERIE memory settings
   'settings.memory.title': 'REVERIE 长期记忆系统',
+  'settings.memory.emptyStats': 'REVERIE 已开启 · 还没有沉淀下对话笔记',
   'settings.memory.readyStats': 'REVERIE 已就绪：已沉淀 {rollouts} 份对话笔记 · 记忆摘要 {chars} 字{updated}',
+  'settings.memory.warnQuota': '当前选用的整理模型额度不足，近期对话暂未归档，建议在下方换一个可用模型',
+  'settings.memory.warnAuth': '当前选用的整理模型授权未通过，请在下方检查或换一个可用模型',
+  'settings.memory.warnInvalidRequest': '当前选用的整理模型暂不兼容，建议在下方换一个可用模型',
+  'settings.memory.warnProvider': '当前没有可用的记忆整理模型，请在下方选择一个可用模型',
+  'settings.memory.warnFailedCount': '近期有 {count} 次记忆整理未能完成，请检查下方所选模型后重试',
+  'settings.memory.warnFailedGeneric': '近期记忆整理未能完成，请检查下方所选模型后重试',
   'settings.memory.updatedSuffix': ' · 最近整理 {time}',
   'settings.memory.readyDesc': '开启后，REVERIE 会在后台跨所有项目与对话静默提炼你的偏好和项目约定，并自动融入每轮上下文；关闭不影响「仅本对话」和「项目共用」。',
   'settings.memory.consolidating': '整理中…',
@@ -517,6 +548,8 @@ const enDict: Record<I18nKey, string> = {
   'view.set.tabGallery': 'Gallery {count}',
   'view.set.tabChecklist': 'Checklist {count}',
   'view.set.counterItems': '{count} items',
+  'view.set.counterDone': '{done}/{total} done',
+  'view.set.counterAllDone': 'All {total} done',
   'view.set.counterPieces': '{count}',
   'view.set.empty': 'None',
   'view.deadline.expiredReadOnly': 'Time up · Read-only',
@@ -608,6 +641,9 @@ const enDict: Record<I18nKey, string> = {
   'settings.err.saveFailed': 'Failed to save',
   'settings.err.consolidateFailed': 'Could not finish organizing',
   'settings.err.providerUnavailable': 'No memory model is currently available. Enable a DSH model or configure a custom endpoint.',
+  'settings.err.quotaExceeded': 'The selected memory model is out of quota — switch to another model and try again',
+  'settings.err.authFailed': 'The selected memory model failed authorization — check its settings or pick another model',
+  'settings.err.modelRejected': 'The selected memory model rejected the request — switch to another model in Settings and try again',
   'settings.err.invalidCustomEndpoint': 'Custom memory endpoint URL is missing or invalid (use http/https without embedded credentials).',
   'settings.err.pythonMissing': 'Python 3 was not found on this machine, so REVERIE organization cannot run right now.',
   'settings.err.keyReadError': 'Could not read the saved custom API key. Check local permissions or save it again.',
@@ -643,6 +679,12 @@ const enDict: Record<I18nKey, string> = {
   'settings.guide.s3Item2': 'Dock & float: Drag the top bar to the left, right, or bottom edge to snap into place, or drop in the middle to float freely.',
   'settings.guide.s3Item3': 'Keyboard nudge: Focus the top drag grip and press the arrow keys to fine-tune position.',
 
+  // Inline reply card error boundary
+  'card.error.title': 'Unable to display this card',
+  'card.error.desc': 'Your content is still safe — ask the assistant to present it another way',
+  'card.error.retryBtn': 'Try again',
+  'card.error.askFixBtn': 'Ask assistant to reformat',
+
   // Settings page: Default scope & proactive cards
   'settings.defaultScope.title': 'Default destination for new chats',
   'settings.defaultScope.desc': 'Sets the starting destination for future chats without altering existing ones. Switch anytime from the panel header.',
@@ -657,10 +699,30 @@ const enDict: Record<I18nKey, string> = {
   'settings.proactive.offNotice': 'Proactive cards paused (you can still ask the assistant anytime)',
   'settings.proactive.title': 'Turn complex replies into interactive cards and sync progress automatically',
   'settings.proactive.desc': 'When enabled, comparisons, calculations, multi-step plans, and tables render as clickable cards while progress updates live in the edge panel.',
+  'settings.density.title': 'Interactive card style',
+  'settings.density.desc': 'Choose how often replies turn into interactive cards',
+  'settings.density.richTitle': 'Rich',
+  'settings.density.richDesc': 'Use interactive cards whenever structure, charts, or pickers help',
+  'settings.density.balancedTitle': 'Balanced (Default)',
+  'settings.density.balancedDesc': 'Use cards for comparisons, tables, math, and flows; keep casual answers plain',
+  'settings.density.minimalTitle': 'Minimal',
+  'settings.density.minimalDesc': 'Only render cards for clear interactive tools, charts, or when you ask',
+  'settings.density.savedNotice': 'Card style set to {label}',
+  'settings.diagnostics.title': 'Show card layout diagnostics',
+  'settings.diagnostics.desc': 'Hidden by default — turn on only when inspecting card layout issues',
+  'settings.diagnostics.onNotice': 'Card layout diagnostics enabled',
+  'settings.diagnostics.offNotice': 'Card layout diagnostics hidden',
 
   // Settings page: REVERIE memory settings
   'settings.memory.title': 'REVERIE Memory System',
+  'settings.memory.emptyStats': 'REVERIE is on — no chat notes captured yet',
   'settings.memory.readyStats': 'REVERIE ready: {rollouts} chat notes · {chars} chars in summary{updated}',
+  'settings.memory.warnQuota': 'Your selected memory model hit its quota limit — switch to another model below to resume archiving',
+  'settings.memory.warnAuth': 'Your selected memory model failed authorization — check it or pick another model below',
+  'settings.memory.warnInvalidRequest': 'Your selected memory model is incompatible — switch to another model below',
+  'settings.memory.warnProvider': 'No active memory model is available — select one below',
+  'settings.memory.warnFailedCount': '{count} recent memory runs did not complete — check your selected model below and try again',
+  'settings.memory.warnFailedGeneric': 'Recent memory runs did not complete — check your selected model below and try again',
   'settings.memory.updatedSuffix': ' · updated {time}',
   'settings.memory.readyDesc': 'When enabled, REVERIE quietly learns your preferences and project conventions across all chats and weaves them into every turn. Turning it off never affects This Chat or Project Shared.',
   'settings.memory.consolidating': 'Organizing…',
@@ -965,6 +1027,12 @@ const EXACT_MEMORY_LABELS_EN: Record<string, string> = {
   '已连接记忆系统 · 仅查看': 'REVERIE Cross-Session Memory',
   '自动整理': 'Auto-Organize',
   '自动同步': 'Auto-Sync',
+  '需要检查模型': 'Model Check Needed',
+  '模型额度不足，暂未更新': 'Model quota reached, paused for now',
+  '模型授权异常，暂未更新': 'Model authorization failed, paused for now',
+  '当前模型暂不兼容，请更换': 'Current model incompatible, switch models',
+  '最近整理未完成，请检查模型': 'Recent run incomplete, check your model',
+  '跨对话长期记忆': 'Cross-chat long-term memory',
   '仅查看': 'View Only',
   '仅读取': 'Read-Only',
   '已暂停': 'Paused',
@@ -975,12 +1043,44 @@ const EXACT_MEMORY_LABELS_EN: Record<string, string> = {
   '记忆条目': 'Memory Entries',
   '尚未归纳任何全局记忆，正常对话几轮后会自动在这里形成长期记忆。':
     'No long-term memories yet. Keep chatting for a few turns and REVERIE will start organizing them automatically.',
+  '还没有沉淀下长期记忆，正常聊几轮后会自动整理到这里':
+    'No long-term memories yet — keep chatting for a few turns and REVERIE will organize them here',
+  '当前选用的整理模型额度不足，请在设置里换一个可用模型':
+    'Your selected memory model is out of quota — switch to another model in Settings',
+  '当前选用的整理模型鉴权未通过，请在设置里检查或换一个模型':
+    'Your selected memory model failed authorization — check it or switch models in Settings',
+  '当前选用的整理模型暂不兼容，请在设置里换一个模型':
+    'Your selected memory model is incompatible — switch to another model in Settings',
+  '近期记忆整理未能完成，请检查设置里选用的模型是否可用':
+    'Recent memory organization did not complete — check that your selected model in Settings is available',
+}
+
+const REVERIE_SECTION_HEADINGS_ZH: Record<string, string> = {
+  'User Profile': '个人画像',
+  'User preferences': '使用偏好',
+  'User Preferences': '使用偏好',
+  'General Tips': '通用提示',
+  "What's in Memory": '记忆索引',
+}
+
+const REVERIE_SECTION_HEADINGS_EN: Record<string, string> = {
+  'User preferences': 'User Preferences',
 }
 
 export function localizeMemoryLabel(text: string, localeOverride?: AppLocale): string {
   if (typeof text !== 'string' || text.length === 0) return ''
   const loc = localeOverride ? normalizeLocale(localeOverride) : getLocale()
-  if (loc === 'zh') return text
+  if (loc === 'zh') {
+    const exactZh = REVERIE_SECTION_HEADINGS_ZH[text]
+    if (exactZh !== undefined) return exactZh
+    return text.replace(
+      /(^|\|\s*)(User Profile|User [Pp]references|General Tips|What's in Memory)(?=\s*：)/g,
+      (match, prefix: string, heading: string) => prefix + (REVERIE_SECTION_HEADINGS_ZH[heading] ?? heading),
+    )
+  }
+
+  const exactEnHeading = REVERIE_SECTION_HEADINGS_EN[text]
+  if (exactEnHeading !== undefined) return exactEnHeading
 
   const exact = EXACT_MEMORY_LABELS_EN[text]
   if (exact !== undefined) return exact
@@ -1005,6 +1105,12 @@ export function localizeMemoryLabel(text: string, localeOverride?: AppLocale): s
   if (pendingRolloutMatch) {
     const count = Number(pendingRolloutMatch[1])
     return `Captured ${count} chat ${count === 1 ? 'note' : 'notes'}, waiting to be consolidated into a summary.`
+  }
+
+  const waitingRolloutMatch = /^已沉淀\s+(\d+)\s+份对话笔记，等待汇总为长期记忆$/.exec(text)
+  if (waitingRolloutMatch) {
+    const count = Number(waitingRolloutMatch[1])
+    return `Captured ${count} chat ${count === 1 ? 'note' : 'notes'}, waiting to be summarized into long-term memory`
   }
 
   return text

@@ -40,6 +40,7 @@ const IMPORT_ROUTE = '/plugins/immersive-companion/import'
 const CLEAR_ROUTE = '/plugins/immersive-companion/clear'
 const SETTLE_ROUTE = '/plugins/immersive-companion/settle'
 const MEMORY_CONSOLIDATE_ROUTE = '/plugins/immersive-companion/memory/consolidate'
+const FONT_SERIF_ROUTE = '/plugins/immersive-companion/assets/daybreak-serif.woff2'
 
 const TOOL_STATE = 'immersive_state'
 const TOOL_READ = 'immersive_read'
@@ -124,6 +125,8 @@ function buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey
     memoryModelMode: next.memoryModelMode,
     memoryBoardSource: next.memoryBoardSource,
     proactiveAssist: Boolean(next.proactiveAssist),
+    uiDensity: next.uiDensity,
+    devDiagnostics: Boolean(next.devDiagnostics),
     lockGlobalUnderscoreKeys: Boolean(next.lockGlobalUnderscoreKeys),
     globalPresetWhitelistEnabled: Boolean(next.globalPresetWhitelistEnabled),
     memoryBudgetTokens: next.memoryBudgetTokens,
@@ -131,6 +134,26 @@ function buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey
     customApiKeyUpdated: Boolean(hasKeyInput && !wantsClearKey),
     customApiKeyCleared: Boolean(wantsClearKey),
   }
+}
+
+function buildProactiveUiRule(uiDensity) {
+  if (uiDensity === 'rich') {
+    return 'Proactive UI rule: 当前为「丰富呈现」模式，积极调用 render_ui。凡涉及结构化清单、对比、表格、图表、计算推演、步骤流程、选项推荐或可交互工具，优先用 render_ui 渲染卡片或网格并附带简洁的 @ToAssistant 快捷按钮；正文留 1–2 句精炼说明，不重复卡片内容；仅 1–2 句简单闲聊、纯代码编辑或终端日志跳过。'
+  }
+  if (uiDensity === 'minimal') {
+    return 'Proactive UI rule: 当前为「精简克制」模式，以清爽 Markdown 为主。仅在用户明确要求交互卡片、图表或可视化，或确实需要交互控件、计算器、图表与复杂多维对比时调用 render_ui（按需附 @ToAssistant 按钮）；普通问答、扁平列表、叙事说明、代码与日志直接用文字回复。'
+  }
+  return 'Proactive UI rule: 当前为「均衡」模式，按清晰度决定是否调用 render_ui。遇到对比、表格、图表、计算器、交互选择、仪表盘、步骤流程或架构图等确实能显著提升可读性或可操作性的内容时调用 render_ui（按需附 @ToAssistant 快捷按钮），正文只留 1–2 句总结且不重复卡片内容；日常简短问答、普通扁平列表、叙事说明、代码修改与终端日志保持清爽 Markdown。'
+}
+
+function buildLiveUiContextHint(uiDensity) {
+  if (uiDensity === 'rich') {
+    return '默认 UI 优先（render_ui · 丰富）：含清单、对比、表格、图表、计算、步骤或选项时优先调用 render_ui 渲染交互卡片（可附 @ToAssistant 按钮），正文留 1–2 句总结；仅简短闲聊、纯代码或日志跳过。'
+  }
+  if (uiDensity === 'minimal') {
+    return '默认 UI 优先（render_ui · 精简）：默认使用清爽 Markdown；仅在明确需要交互工具、图表、计算器或复杂多维对比时调用 render_ui，普通列表与问答直接用文字回复。'
+  }
+  return '默认 UI 优先（render_ui · 均衡）：对比、表格、图表、计算、选择与流程用 render_ui 卡片呈现（按需附 @ToAssistant 按钮），正文仅留 1–2 句总结；简短问答、普通扁平列表、叙事、代码与日志保持清爽 Markdown。'
 }
 
 function errorStatus(error) {
@@ -826,7 +849,11 @@ export function registerLedger(ctx) {
             key: { type: 'string' },
             field: { type: 'string', description: 'incField only: which record field moves.' },
             type: { type: 'string', enum: ['number', 'text', 'set', 'record', 'progress', 'series', 'deadline'] },
-            label: { type: 'string' },
+            label: {
+              type: 'string',
+              description:
+                'Short human-readable display title in the user\'s conversation language (e.g. "项目进度", "待办事项", "当前焦点", or "Build Progress", "Next Steps"). Never pass raw kebab-case or snake_case keys like "app-todos" as label.',
+            },
             value: {
               description:
                 'Depends on op and type: a number for number/inc/append, a string for text/removeItem, an array of strings for set, an object for record, {currentDelta?, correctDelta?} for advance, an array of numbers for series, or an ISO timestamp string for deadline.',
@@ -1283,9 +1310,7 @@ export function registerLedger(ctx) {
               if (digestLine) lines.push(digestLine)
 
               if (settings.proactiveAssist) {
-                lines.push(
-                  'Proactive UI rule: 默认优先调用 render_ui。只要回答包含 3 条以上结构化清单/能力介绍/功能汇总/步骤拆解、2 个以上方案对比或选项、表格/看板/流程图/表单，必须直接调用 render_ui 渲染卡片或网格并附带可点击的 @ToAssistant 快捷按钮，正文只留 1–2 句精炼总结，不要把卡片内容重复写成一大段 Markdown；仅在 1–3 句简单闲聊或纯代码修改时跳过。',
-                )
+                lines.push(buildProactiveUiRule(settings.uiDensity))
               }
 
               if (!canWrite) {
@@ -1302,19 +1327,19 @@ export function registerLedger(ctx) {
                     lines.push(
                       'Proactive project tracking: 当前面板为「项目共享」，同工作区所有对话共用。只要用户开始或推进任何项目开发、排错清单、需求拆解、里程碑或待办事项，无需等待用户提醒，同轮主动调用 ' +
                         TOOL_STATE +
-                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），并在步骤完成时随手用 advance/add/removeItem 同步。',
+                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），并在步骤完成时随手用 advance/add/removeItem 同步。待办/清单类 set 建议用 [x]（已完成）、[~]（进行中）、[ ]（待办）前缀标注状态。每个 label 必须用当前交流语言写简短自然标题（如「项目进度」「待办事项」「当前焦点」），不要直接填英文 kebab-case/snake_case key。',
                     )
                   } else if (activeScope === 'global') {
                     lines.push(
                       'Proactive global tracking: 当前面板为「全局共享（已授权可写）」。只要用户提及或推进跨项目长期目标、个人待办或重要里程碑，主动调用 ' +
                         TOOL_STATE +
-                        ' 同步记录（单仓库临时排错或闲聊不写入全局）。',
+                        ' 同步记录（单仓库临时排错或闲聊不写入全局）。每个 label 必须用当前交流语言写简短自然标题，不要直接填英文 slug/key。',
                     )
                   } else {
                     lines.push(
                       'Proactive tracking: 只要用户开始或推进多步骤任务、项目/功能计划、待办清单、排错、学习或游戏进度，无需等待用户开口要求，同轮主动调用 ' +
                         TOOL_STATE +
-                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），完成一步顺手增量更新。',
+                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），完成一步顺手增量更新。待办/清单类 set 建议用 [x]（已完成）、[~]（进行中）、[ ]（待办）前缀标注状态。每个 label 必须用当前交流语言写简短自然标题（如「项目进度」「待办事项」「当前焦点」），不要直接填英文 kebab-case/snake_case key。',
                     )
                   }
                 }
@@ -1401,9 +1426,7 @@ export function registerLedger(ctx) {
                   )
                 }
                 if (settings.proactiveAssist) {
-                  out.push(
-                    '默认 UI 优先（render_ui）：回答若含 3+ 条清单/自我介绍/能力汇总/步骤/对比/选项/表格/看板，直接调用 render_ui 渲染交互卡片（带 @ToAssistant 快捷按钮），正文仅留 1–2 句总结；仅简单闲聊或纯改代码时跳过。',
-                  )
+                  out.push(buildLiveUiContextHint(settings.uiDensity))
                   if (canWrite) {
                     out.push(
                       activeScope === 'global'
@@ -1729,6 +1752,7 @@ export function registerLedger(ctx) {
             send(res, 200, {
               ok: true,
               settings: sanitizeSettingsForPublic(next),
+              memoryStats: mempipe.getStatsSync(),
               hasCustomApiKey: mempipe.hasCustomApiKey(),
             })
           } catch (error) {
@@ -1758,15 +1782,44 @@ export function registerLedger(ctx) {
           if (sessionStore && typeof sessionStore.values === 'function') {
             for (const s of sessionStore.values()) active.push(s)
           }
-          const result = await mempipe.consolidateNow(active)
+          const rawResult = await mempipe.consolidateNow(active)
+          const memoryStats = mempipe.getStatsSync()
+          const result = Object.assign({}, rawResult)
+          const isQuotaCode = (val) => {
+            const s = String(val || '')
+            return /^quota$/i.test(s) || /rate.?limit|too_many_requests|429/i.test(s)
+          }
+          const isPromotedBridgeCode = (val) => {
+            const s = String(val || '')
+            return isQuotaCode(s) || s === 'AUTH' || s === 'INVALID_REQUEST'
+          }
+          if (!result.ok && result.status !== 'disabled' && result.error !== 'memory-board-disabled') {
+            const statsErr = memoryStats && memoryStats.lastErrorCode ? String(memoryStats.lastErrorCode) : ''
+            const normalizePromoted = (val) => {
+              const s = String(val || '')
+              return isQuotaCode(s) && /^quota$/i.test(s) ? 'QUOTA' : s
+            }
+            if (isPromotedBridgeCode(statsErr) && !isPromotedBridgeCode(result.error)) {
+              const promoted = normalizePromoted(statsErr)
+              result.error = promoted
+              result.reason = promoted
+              if (result.status === 'partial') result.status = 'failed'
+            } else if (isPromotedBridgeCode(result.error) && !isPromotedBridgeCode(result.reason)) {
+              result.reason = normalizePromoted(result.error)
+            } else if (isPromotedBridgeCode(result.reason) && !isPromotedBridgeCode(result.error)) {
+              result.error = normalizePromoted(result.reason)
+            }
+          }
           const statusCode = result.ok
             ? 200
             : result.status === 'disabled' || result.error === 'memory-board-disabled'
               ? 409
-              : 502
-          send(res, statusCode, Object.assign({}, result, { memoryStats: mempipe.getStatsSync() }))
+              : isQuotaCode(result.error) || isQuotaCode(result.reason)
+                ? 429
+                : 502
+          send(res, statusCode, Object.assign({}, result, { memoryStats }))
         } catch (error) {
-          send(res, 500, failure(error))
+          send(res, 500, Object.assign(failure(error), { memoryStats: mempipe.getStatsSync() }))
         }
       },
       'immersive-companion: memory consolidate route',
@@ -1990,6 +2043,39 @@ export function registerLedger(ctx) {
         }
       },
       'immersive-companion: settle route',
+    )
+
+    let cachedSerifFont = null
+    route(
+      FONT_SERIF_ROUTE,
+      async (req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          send(res, 405, { error: 'method-not-allowed' })
+          return
+        }
+        try {
+          if (cachedSerifFont === null) {
+            const candidates = [
+              fileURLToPath(new URL('./assets/daybreak-serif.woff2', import.meta.url)),
+              fileURLToPath(new URL('../assets/daybreak-serif.woff2', import.meta.url)),
+            ]
+            const found = candidates.find((p) => existsSync(p))
+            if (!found) {
+              send(res, 404, { error: 'font-not-found' })
+              return
+            }
+            cachedSerifFont = readFileSync(found)
+          }
+          res.statusCode = 200
+          res.setHeader('content-type', 'font/woff2')
+          res.setHeader('cache-control', 'public, max-age=31536000, immutable')
+          res.setHeader('x-content-type-options', 'nosniff')
+          res.end(req.method === 'HEAD' ? undefined : cachedSerifFont)
+        } catch {
+          send(res, 500, { error: 'font-read-failed' })
+        }
+      },
+      'immersive-companion: serif font route',
     )
 
     route(

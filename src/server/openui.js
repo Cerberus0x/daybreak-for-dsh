@@ -72,13 +72,12 @@ export function validateOpenuiProgram(program) {
 }
 
 const TOOL_DESCRIPTION = [
-  'Proactively render structured, visual, or interactive answers as rich UI instead of Markdown bullet walls.',
-  'Default to calling render_ui whenever your answer contains ANY of:',
-  '(1) 3+ bullet structured lists, capability overviews, self-introductions, feature summaries, checklists, or multi-section explanations (render clean Cards/Grid/List/Badges + clickable @ToAssistant follow-up buttons);',
-  '(2) 2+ options, plans, recommendations, or trade-offs for the user to choose from (Cards/RadioGroup + @ToAssistant buttons);',
-  '(3) comparisons, tables, metrics, progress dashboards, roadmaps, architecture/workflow diagrams (Svg), forms, or calculators.',
-  'Put the complete OpenUI Lang 1.0 program in `program` and keep surrounding chat prose to 1-2 brief sentences without duplicating the UI content.',
-  'Skip render_ui ONLY for trivial 1-3 sentence chat/confirmations, single-fact answers, or pure raw source-code edits / command logs.',
+  'Proactively render interactive or structured answers as native UI cards when visual structure or interactivity materially improves clarity.',
+  'Call render_ui for:',
+  '(1) interactive pickers, forms, calculators, sliders, stateful checklists, or multi-option choices (with @ToAssistant buttons for follow-ups);',
+  '(2) comparisons, tables, charts, dashboards, step-by-step interactive flows, or diagrams (Svg).',
+  'Put the complete OpenUI Lang 1.0 program in `program` and keep surrounding chat prose to 1-2 brief sentences without duplicating card content.',
+  'Skip render_ui and reply in plain Markdown for brief Q&A, simple flat bullet notes, narrative prose without controls, source-code edits, or terminal logs.',
 ].join(' ')
 
 /**

@@ -342,7 +342,7 @@ test('view: non-collectible set renders universal checklist Badges with zero pad
   assert.equal(program.includes('#1C2029'), false, 'no gray padlock fallback tile')
 })
 
-test('view: dense multi-section ledger emits SegmentedControl tabs and Quote blocks', () => {
+test('view: dense multi-section ledger emits SegmentedControl tabs and frameless note blocks', () => {
   const program = buildProgram({
     revision: 9,
     assets: {
@@ -356,8 +356,10 @@ test('view: dense multi-section ledger emits SegmentedControl tabs and Quote blo
   })
   assert.ok(program.includes('$tab = "概览"'))
   assert.ok(program.includes('SegmentedControl($tab,'))
-  assert.ok(program.includes('Quote("等待客户端验证", "当前阻塞")'))
-  assert.ok(program.includes('Box([Col(['))
+  assert.ok(
+    program.includes('Col([Caption("当前阻塞"), Text("等待客户端验证", "sm", "ink", "medium")], 1)'),
+  )
+  assert.equal(program.includes('Quote('), false, 'regular text note uses frameless Col instead of Quote')
   assert.equal(program.includes('{'), false, 'still zero raw JSON braces')
   assert.equal(buildProgram({ revision: 1, assets: { ox: { key: 'ox', type: 'deadline', label: '氧气', value: new Date(Date.now() - 1000).toISOString() } } }, { readOnly: true }).includes('@ToAssistant('), false, 'readOnly hides deadline settle button')
 })
@@ -549,7 +551,12 @@ test('view: buildProgram renders clean English when locale=en including REVERIE 
   assert.ok(enProg.includes('Title("REVERIE Memory Board"'))
   assert.ok(enProg.includes('Caption("REVERIE Cross-Session Memory")'))
   assert.ok(enProg.includes('Badge("Auto-Organize"'))
-  assert.ok(enProg.includes('Memories 12') && enProg.includes('Chats Curated 5'))
+  assert.ok(
+    enProg.includes('Col([Divider(), Row([Row([Caption("Memories"), Text("12", "md", "ink", "semibold", false, false, true)], 2, "center"), Row([Caption("Chats Curated"), Text("5", "md", "ink", "semibold", false, false, true)], 2, "center")], 2, "center", "between")], 2)'),
+    'REVERIE memory_stats renders as a clean frameless footer stat row',
+  )
+  assert.equal(enProg.includes('Svg(['), false, 'non-ratio memory_stats renders zero stacked proportion SVG bar')
+  assert.equal(enProg.includes('Quote('), false, 'memory_summary renders frameless Col instead of Quote')
   assert.ok(enProg.includes('countdown has expired'))
   assert.equal(/[\u4e00-\u9fff]/.test(enProg), false, 'English view emits zero Chinese characters for system labels')
 })

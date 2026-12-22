@@ -162,45 +162,97 @@ function stripJsonFence(text) {
   return m ? m[1].trim() : s
 }
 
-function parseSummaryMarkdown(markdown) {
+function isQuotaErrorCode(code) {
+  const s = String(code || '')
+  return /^quota$/i.test(s) || /rate.?limit|too_many_requests|429/i.test(s)
+}
+
+function isPlaceholderMemoryItem(text) {
+  const cleaned = String(text || '').trim().replace(/[.。]+$/g, '').trim()
+  if (!cleaned) return true
+  if (/^(?:none|n\/a|nil|null|empty|nothing|tbd|待补充|无|暂无|暂无记录|暂无内容|尚未记录|未记录|无记录)$/i.test(cleaned)) {
+    return true
+  }
+  if (/^(?:none|nothing)\s+(?:recorded|stored|captured|noted|available|found|yet)(?:\s+yet)?$/i.test(cleaned)) {
+    return true
+  }
+  if (/^no\s+(?:[\w'-]+\s+){0,8}(?:recorded|stored|captured|noted|available|found|saved|present|yet)(?:\s+yet)?$/i.test(cleaned)) {
+    return true
+  }
+  if (/^(?:目前|当前|暂时|尚)?(?:无|没有|未)(?:任何)?(?:可用|有效|相关|历史|长期)?(?:记录|内容|信息|条目|记忆|偏好|提示|工作项)(?:可展示|记录)?$/.test(cleaned)) {
+    return true
+  }
+  return false
+}
+
+export function parseSummaryMarkdown(markdown) {
   const raw = String(markdown || '').trim()
-  if (!raw) return { summaryText: '', sections: [] }
+  if (!raw) {
+    return { summaryText: '', sections: [], itemCount: 0, effectiveChars: 0, isEmpty: true }
+  }
   const lines = raw.split(/\r?\n/)
   const intro = []
-  const sections = []
+  const rawSections = []
   let current = null
 
   for (const line of lines) {
-    const h2 = /^##\s+(.+?)\s*$/.exec(line)
-    const h1 = /^#\s+(.+?)\s*$/.exec(line)
-    if (h1 && !current && intro.length === 0) continue
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (/^v\d+(?:\.\d+)*$/i.test(trimmed)) continue
+    const h2 = /^##\s+(.+?)\s*$/.exec(trimmed)
     if (h2) {
       current = {
-        id: 'sec_' + (sections.length + 1),
         title: h2[1].trim(),
         items: [],
       }
-      sections.push(current)
+      rawSections.push(current)
       continue
     }
-    const trimmed = line.trim()
-    if (!trimmed) continue
+    if (/^#{1,6}(?:\s+.*)?$/.test(trimmed)) continue
+    if (/^[-*•]\s*$/.test(trimmed)) continue
+    const bullet = /^[-*•]\s+(.+)$/.exec(trimmed)
+    const text = bullet ? bullet[1].trim() : trimmed
+    if (!text || isPlaceholderMemoryItem(text)) continue
     if (current) {
-      const bullet = /^[-*•]\s+(.+)$/.exec(trimmed)
-      current.items.push(bullet ? bullet[1].trim() : trimmed)
+      current.items.push(text)
     } else {
-      intro.push(trimmed)
+      intro.push(text)
     }
   }
 
-  let summaryText = intro.join(' ')
+  const sections = rawSections
+    .filter((sec) => sec.items.length > 0)
+    .map((sec, idx) => ({
+      id: 'sec_' + (idx + 1),
+      title: sec.title,
+      items: sec.items,
+    }))
+
+  const introText = intro.join(' ').trim()
+  let summaryText = introText
   if (!summaryText && sections.length > 0) {
     summaryText = sections
       .slice(0, 2)
-      .map((s) => s.title + '：' + s.items.slice(0, 2).join('；'))
+      .map((s) =>
+        s.title +
+        '：' +
+        s.items
+          .slice(0, 2)
+          .map((item) => item.replace(/[。.;；\s]+$/g, ''))
+          .filter(Boolean)
+          .join('；'),
+      )
       .join(' | ')
   }
-  return { summaryText, sections }
+
+  const sectionItemCount = sections.reduce((sum, sec) => sum + sec.items.length, 0)
+  const itemCount = sectionItemCount > 0 ? sectionItemCount : summaryText.length > 0 ? 1 : 0
+  const effectiveChars =
+    introText.length +
+    sections.reduce((sum, sec) => sum + sec.items.reduce((s, item) => s + item.length, 0), 0)
+  const isEmpty = effectiveChars === 0
+
+  return { summaryText, sections, itemCount, effectiveChars, isEmpty }
 }
 
 function toTimestampMs(val) {
@@ -242,15 +294,17 @@ function extractSessionCursorMeta(session, events) {
  * Enforces bearer auth, payload size caps, concurrency caps, response caps,
  * per-request timeout, client-disconnect abort propagation, and clean shutdown.
  */
-function createLoopbackBridge({
+export function createLoopbackBridge({
   getLlm,
   noteLine,
+  onOutcome,
   maxRequestBytes = DEFAULT_BRIDGE_MAX_REQUEST_BYTES,
   maxConcurrent = DEFAULT_BRIDGE_MAX_CONCURRENT,
   maxResponseBytes = DEFAULT_BRIDGE_MAX_RESPONSE_BYTES,
   requestTimeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
 }) {
   const token = randomBytes(24).toString('hex')
+  const bridgeSessionId = 'session-reverie-' + randomBytes(12).toString('hex')
   let server = null
   let port = 0
   let startPromise = null
@@ -260,9 +314,20 @@ function createLoopbackBridge({
   let reqSeq = 0
   const activeControllers = new Set()
 
-  function logSafe(reqId, code, ms) {
+  function reportOutcome(outcome) {
+    if (typeof onOutcome === 'function') {
+      try {
+        onOutcome(outcome)
+      } catch {
+        /* ignore observer error */
+      }
+    }
+  }
+
+  function logSafe(reqId, code, ms, upstreamStatus = null) {
     if (typeof noteLine === 'function') {
-      noteLine('loopback method=POST reqId=' + reqId + ' code=' + code + ' ms=' + ms)
+      const statusPart = Number.isInteger(upstreamStatus) ? ' status=' + upstreamStatus : ''
+      noteLine('loopback method=POST reqId=' + reqId + ' code=' + code + statusPart + ' ms=' + ms)
     }
   }
 
@@ -465,6 +530,11 @@ function createLoopbackBridge({
         throw makeCodeError('provider_unavailable')
       }
 
+      const reqSessionId =
+        (typeof body.session_id === 'string' && body.session_id.trim()) ||
+        (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) ||
+        bridgeSessionId
+
       const stream = llm.stream({
         provider,
         model,
@@ -475,6 +545,7 @@ function createLoopbackBridge({
             content: [{ type: 'text', text: userParts.join('\n\n') || 'Proceed.' }],
           },
         ],
+        sessionId: reqSessionId,
         purpose: 'compaction',
         signal: ac.signal,
       })
@@ -506,11 +577,15 @@ function createLoopbackBridge({
             rawBytes += chunkBytes
             rawText += chunk.text
           } else if (chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'error') {
-            const code = safeErrorCode(chunk.reason.failure, 'upstream_stream_error')
-            throw makeCodeError(code)
+            const failure = chunk.reason.failure
+            const code = safeErrorCode(failure, 'upstream_stream_error')
+            const upstreamStatus = failure && Number.isInteger(failure.status) ? failure.status : null
+            throw makeCodeError(code, upstreamStatus !== null ? { upstreamStatus } : null)
           } else if (chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'aborted') {
-            const code = safeErrorCode(chunk.reason.failure, 'upstream_stream_aborted')
-            throw makeCodeError(code)
+            const failure = chunk.reason.failure
+            const code = safeErrorCode(failure, 'upstream_stream_aborted')
+            const upstreamStatus = failure && Number.isInteger(failure.status) ? failure.status : null
+            throw makeCodeError(code, upstreamStatus !== null ? { upstreamStatus } : null)
           }
         }
       } finally {
@@ -534,11 +609,14 @@ function createLoopbackBridge({
       res.write('data: ' + JSON.stringify({ type: 'response.completed', response: { output_text: finalText } }) + '\n\n')
       res.write('data: [DONE]\n\n')
       res.end()
+      reportOutcome({ ok: true })
     } catch (error) {
       const code = ac.signal.aborted
         ? safeErrorCode(ac.signal.reason, safeErrorCode(error, 'upstream_aborted'))
         : safeErrorCode(error, 'upstream_error')
-      logSafe(reqId, code, Date.now() - startedAt)
+      const upstreamStatus = error && Number.isInteger(error.upstreamStatus) ? error.upstreamStatus : null
+      logSafe(reqId, code, Date.now() - startedAt, upstreamStatus)
+      reportOutcome({ ok: false, code })
       if (!res.headersSent && !res.writableEnded) {
         const status =
           code === 'loopback_timeout'
@@ -547,7 +625,13 @@ function createLoopbackBridge({
               ? 503
               : code === 'client_aborted'
                 ? 499
-                : 502
+                : isQuotaErrorCode(code)
+                  ? 429
+                  : code === 'AUTH'
+                    ? 401
+                    : code === 'INVALID_REQUEST'
+                      ? 400
+                      : 502
         const extraHeaders = code === 'loopback_timeout' || code === 'loopback_closed' ? { connection: 'close' } : null
         if (extraHeaders && !req.complete) {
           res.once('finish', () => {
@@ -1312,9 +1396,31 @@ export function createMempipeRuntime({
   }
 
   const available = Boolean(mempipeDir && workerScript && isReadableRegularFile(workerScript))
+  let lastHealthError = null
+  let bridgeErrorSeq = 0
+  let statusRefreshInFlight = null
+  let closed = false
+
+  function recordHealthError(code) {
+    if (closed || !code || code === 'loopback_closed' || code === 'memory-board-disabled') return
+    lastHealthError = { code: String(code), at: new Date().toISOString() }
+  }
+
+  function clearHealthError() {
+    lastHealthError = null
+  }
+
   const bridge = createLoopbackBridge({
     getLlm,
     noteLine,
+    onOutcome: (outcome) => {
+      if (outcome && outcome.ok) {
+        clearHealthError()
+      } else if (outcome && outcome.code) {
+        bridgeErrorSeq += 1
+        recordHealthError(outcome.code)
+      }
+    },
     ...(bridgeLimits && typeof bridgeLimits === 'object' ? bridgeLimits : {}),
   })
 
@@ -1371,7 +1477,21 @@ export function createMempipeRuntime({
   let summaryCache = { mtimeMs: -1, size: -1, raw: '' }
   let consolidatingPromise = null
   let cachedStatusStats = null
-  let closed = false
+
+  function refreshStatusStatsNonBlocking() {
+    if (statusRefreshInFlight || closed || !available || !readWorker || pythonMissing) return
+    statusRefreshInFlight = readWorker
+      .call('status', {}, resolveReadConfig)
+      .then((st) => {
+        if (st && typeof st === 'object') cachedStatusStats = st
+      })
+      .catch(() => {
+        /* ignore non-blocking cold-start status refresh failures */
+      })
+      .finally(() => {
+        statusRefreshInFlight = null
+      })
+  }
 
   function cancelPendingCaptures() {
     for (const timer of debounceTimers.values()) clearTimeout(timer)
@@ -1759,11 +1879,13 @@ export function createMempipeRuntime({
 
     const startedAt = Date.now()
     const cursorMeta = extractSessionCursorMeta(session, events)
+    let errSeqBefore = bridgeErrorSeq
 
     try {
       const preCfg = await resolveEngineConfig(settings)
       if (!preCfg || preCfg.available === false) {
         const reason = (preCfg && preCfg.reason) || 'provider_unavailable'
+        recordHealthError(reason)
         if (typeof noteLine === 'function') {
           noteLine('mempipe method=record_dsh_events reqId=preflight code=' + reason + ' ms=' + (Date.now() - startedAt))
         }
@@ -1785,6 +1907,7 @@ export function createMempipeRuntime({
           }
         }
 
+        errSeqBefore = bridgeErrorSeq
         const res = await writeWorker.call(
           'record_dsh_events',
           {
@@ -1810,6 +1933,13 @@ export function createMempipeRuntime({
         lastRes = res
         if (res && res.outcome === 'Claimed') {
           anyClaimed = true
+          clearHealthError()
+        } else if (res && res.outcome === 'error') {
+          if (bridgeErrorSeq > errSeqBefore && lastHealthError) {
+            lastRes = Object.assign({}, res, { code: res.code || lastHealthError.code })
+          } else {
+            recordHealthError(res.code || 'upstream_error')
+          }
         }
         if (!res || res.outcome !== 'Claimed' || res.has_more !== true) {
           hasMorePending = false
@@ -1834,7 +1964,10 @@ export function createMempipeRuntime({
     } catch (error) {
       const code = safeErrorCode(error, 'record_error')
       if (code === 'memory-board-disabled') return { outcome: 'disabled' }
-      if (code === 'python-missing') return { outcome: 'unavailable', reason: 'python-missing' }
+      if (code === 'python-missing') {
+        recordHealthError('python-missing')
+        return { outcome: 'unavailable', reason: 'python-missing' }
+      }
       if (
         code === 'provider_unavailable' ||
         code === 'custom_endpoint_missing' ||
@@ -1842,17 +1975,44 @@ export function createMempipeRuntime({
         code === 'key_read_error' ||
         code === 'invalid_key_target'
       ) {
+        recordHealthError(code)
         return { outcome: 'skipped', reason: code }
+      }
+      const effectiveCode =
+        bridgeErrorSeq > errSeqBefore && lastHealthError ? lastHealthError.code : code
+      if (!(bridgeErrorSeq > errSeqBefore && lastHealthError)) {
+        recordHealthError(code)
       }
       const reqId = (error && error.reqId) || 'none'
       if (typeof noteLine === 'function') {
-        noteLine('mempipe method=record_dsh_events reqId=' + reqId + ' code=' + code + ' ms=' + (Date.now() - startedAt))
+        noteLine('mempipe method=record_dsh_events reqId=' + reqId + ' code=' + effectiveCode + ' ms=' + (Date.now() - startedAt))
       }
-      return { outcome: 'error', code, requestId: reqId }
+      return { outcome: 'error', code: effectiveCode, requestId: reqId }
     }
   }
 
-  function triggerConsolidateInBackground() {
+  async function clearFailedJobBackoffs(kind = null) {
+    if (!available || !writeWorker || closed || pythonMissing) return 0
+    const settings = loadSettings()
+    if (settings.memoryBoardEnabled === false) return 0
+    try {
+      const preCfg = await resolveEngineConfig(settings)
+      if (!preCfg || preCfg.available === false) return 0
+      const params = typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}
+      const res = await writeWorker.call('clear_retry_backoffs', params, async () => {
+        const freshSettings = loadSettings()
+        if (freshSettings.memoryBoardEnabled === false) {
+          return { available: false, reason: 'memory-board-disabled' }
+        }
+        return resolveEngineConfig(freshSettings)
+      })
+      return res && Number.isFinite(res.cleared) ? res.cleared : 0
+    } catch {
+      return 0
+    }
+  }
+
+  function triggerConsolidateInBackground({ forceRetry = false } = {}) {
     if (!available || !writeWorker || closed) {
       return Promise.resolve({ exit_code: 1, status: 'failed', error: unavailableReason || 'mempipe-unavailable' })
     }
@@ -1867,6 +2027,7 @@ export function createMempipeRuntime({
     if (consolidatingPromise) return consolidatingPromise
 
     const startedAt = Date.now()
+    let errSeqBefore = bridgeErrorSeq
     consolidatingPromise = Promise.resolve()
       .then(async () => {
         const currentSettings = loadSettings()
@@ -1877,13 +2038,15 @@ export function createMempipeRuntime({
         const preCfg = await resolveEngineConfig(currentSettings)
         if (!preCfg || preCfg.available === false) {
           const reason = (preCfg && preCfg.reason) || 'provider_unavailable'
+          recordHealthError(reason)
           if (typeof noteLine === 'function') {
             noteLine('mempipe method=consolidate reqId=preflight code=' + reason + ' ms=' + (Date.now() - startedAt))
           }
           return { exit_code: 1, status: 'skipped', skipped: true, configUnavailable: true, reason, error: reason }
         }
 
-        const res = await writeWorker.call('consolidate', {}, async () => {
+        errSeqBefore = bridgeErrorSeq
+        const res = await writeWorker.call('consolidate', { force_retry: Boolean(forceRetry) }, async () => {
           const freshSettings = loadSettings()
           if (freshSettings.memoryBoardEnabled === false) {
             cancelPendingCaptures()
@@ -1909,6 +2072,13 @@ export function createMempipeRuntime({
               : status === 'skipped'
                 ? 'no_changes'
                 : 'consolidate_failed'
+        if (status === 'completed' && exitCode === 0) {
+          clearHealthError()
+        } else if (status === 'failed' || exitCode !== 0) {
+          if (!(bridgeErrorSeq > errSeqBefore && lastHealthError)) {
+            recordHealthError((res && res.error) || reason)
+          }
+        }
         return Object.assign({}, res, { exit_code: exitCode, status, reason })
       })
       .catch((error) => {
@@ -1923,13 +2093,19 @@ export function createMempipeRuntime({
           code === 'key_read_error' ||
           code === 'invalid_key_target'
         ) {
+          recordHealthError(code)
           return { exit_code: 1, status: 'skipped', skipped: true, configUnavailable: true, reason: code, error: code }
+        }
+        const effectiveCode =
+          bridgeErrorSeq > errSeqBefore && lastHealthError ? lastHealthError.code : code
+        if (!(bridgeErrorSeq > errSeqBefore && lastHealthError)) {
+          recordHealthError(code)
         }
         const reqId = (error && error.reqId) || 'none'
         if (typeof noteLine === 'function') {
-          noteLine('mempipe method=consolidate reqId=' + reqId + ' code=' + code + ' ms=' + (Date.now() - startedAt))
+          noteLine('mempipe method=consolidate reqId=' + reqId + ' code=' + effectiveCode + ' ms=' + (Date.now() - startedAt))
         }
-        return { exit_code: 1, status: 'failed', reason: code, error: code, requestId: reqId }
+        return { exit_code: 1, status: 'failed', reason: effectiveCode, error: effectiveCode, requestId: reqId }
       })
       .finally(() => {
         consolidatingPromise = null
@@ -1971,6 +2147,8 @@ export function createMempipeRuntime({
       cancelPendingCaptures()
       return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
     }
+
+    await clearFailedJobBackoffs()
 
     let failedCaptures = 0
     let totalCaptures = 0
@@ -2019,7 +2197,7 @@ export function createMempipeRuntime({
         skippedConfigReason = rec.reason
       } else if (rec.outcome === 'error') {
         failedCaptures += 1
-        lastCaptureError = rec.code || 'capture_failed'
+        lastCaptureError = rec.code || (lastHealthError && lastHealthError.code) || 'capture_failed'
       }
     }
 
@@ -2028,7 +2206,7 @@ export function createMempipeRuntime({
       return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
     }
 
-    const res = await triggerConsolidateInBackground()
+    const res = await triggerConsolidateInBackground({ forceRetry: true })
     if (res && res.status === 'disabled') {
       return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
     }
@@ -2061,12 +2239,24 @@ export function createMempipeRuntime({
             : 'consolidate_failed'
 
     const phase2Failed = Boolean(!res || res.error || workerStatus === 'failed' || exitCode !== 0)
+    const normalizePromotedCode = (val) => {
+      const s = String(val || '')
+      if (isQuotaErrorCode(s)) return /^quota$/i.test(s) ? 'QUOTA' : s
+      if (s === 'AUTH' || s === 'INVALID_REQUEST') return s
+      return null
+    }
+    const activePromotedCode =
+      normalizePromotedCode(lastHealthError && lastHealthError.code) ||
+      normalizePromotedCode(lastCaptureError)
+
     if (phase2Failed) {
+      const surfacedError = activePromotedCode || (res && res.error) || lastCaptureError || workerReason || 'consolidate_failed'
+      const surfacedReason = activePromotedCode || workerReason
       return {
         ok: false,
         status: 'failed',
-        reason: workerReason,
-        error: (res && res.error) || lastCaptureError || workerReason || 'consolidate_failed',
+        reason: surfacedReason,
+        error: surfacedError,
         exitCode,
         failedCaptures,
         totalCaptures,
@@ -2079,6 +2269,21 @@ export function createMempipeRuntime({
     }
 
     if (failedCaptures > 0) {
+      if (workerStatus === 'skipped' && activePromotedCode) {
+        return {
+          ok: false,
+          status: 'failed',
+          reason: activePromotedCode,
+          error: activePromotedCode,
+          exitCode: 1,
+          failedCaptures,
+          totalCaptures,
+          skippedSessions,
+          skippedDisabled,
+          skippedSubagent,
+          skippedEmpty,
+        }
+      }
       return {
         ok: false,
         status: 'partial',
@@ -2094,6 +2299,9 @@ export function createMempipeRuntime({
       }
     }
 
+    if (workerStatus === 'completed') {
+      clearHealthError()
+    }
     return {
       ok: true,
       status: workerStatus === 'skipped' ? 'skipped' : 'completed',
@@ -2126,10 +2334,13 @@ export function createMempipeRuntime({
   }
 
   async function reconfigure() {
+    clearHealthError()
     bumpConfigGeneration()
     summaryCache.mtimeMs = -1
     if (loadSettings().memoryBoardEnabled === false) {
       cancelPendingCaptures()
+    } else {
+      void clearFailedJobBackoffs()
     }
     if (!available || !readWorker || pythonMissing) return null
     try {
@@ -2142,6 +2353,7 @@ export function createMempipeRuntime({
 
   function getStatsSync() {
     const raw = readSummaryRawSync()
+    const parsed = parseSummaryMarkdown(raw)
     const { count, latestMs } = countRolloutFiles()
     let summaryMtimeMs = 0
     try {
@@ -2149,18 +2361,26 @@ export function createMempipeRuntime({
     } catch {
       /* ignore */
     }
-    const newest = Math.max(latestMs, summaryMtimeMs)
+    const hasRealContent = parsed.effectiveChars > 0 || count > 0
+    const newest = parsed.effectiveChars > 0 ? Math.max(latestMs, summaryMtimeMs) : latestMs
     const effectiveAvailable = available && !pythonMissing
+    const jobs = cachedStatusStats && Array.isArray(cachedStatusStats.jobs) ? cachedStatusStats.jobs : []
+    const failedJobCount = jobs.filter((j) => j && j.status === 'error').length
     return {
       available: effectiveAvailable,
       reason: effectiveAvailable ? null : unavailableReason || 'mempipe-unavailable',
       missingFiles: effectiveAvailable ? undefined : missingFiles,
       homeDir,
       rolloutCount: count,
-      summaryChars: raw.trim().length,
+      summaryChars: parsed.effectiveChars,
       stage1Rows: cachedStatusStats ? cachedStatusStats.stage1_rows : count,
-      lastUpdatedAt: newest > 0 ? new Date(newest).toISOString() : null,
+      lastUpdatedAt: hasRealContent && newest > 0 ? new Date(newest).toISOString() : null,
       consolidating: Boolean(consolidatingPromise),
+      itemCount: parsed.itemCount,
+      hasRealContent,
+      lastErrorCode: lastHealthError ? lastHealthError.code : null,
+      lastErrorAt: lastHealthError ? lastHealthError.at : null,
+      failedJobCount,
     }
   }
 
@@ -2177,11 +2397,41 @@ export function createMempipeRuntime({
         }
       },
       getSnapshot: async () => {
+        if (cachedStatusStats === null && available && readWorker && !pythonMissing) {
+          refreshStatusStatsNonBlocking()
+        }
         const s = loadSettings()
         const raw = readSummaryRawSync()
         const parsed = parseSummaryMarkdown(raw)
         const stats = getStatsSync()
-        const rev = stats.lastUpdatedAt ? Math.floor(Date.parse(stats.lastUpdatedAt) / 1000) : 0
+        const rev = stats.hasRealContent && stats.lastUpdatedAt ? Math.floor(Date.parse(stats.lastUpdatedAt) / 1000) : 0
+        const errorCode = stats.lastErrorCode || null
+        const healthStatus = errorCode
+          ? 'error'
+          : !stats.hasRealContent && stats.failedJobCount > 0
+            ? 'warning'
+            : 'ok'
+        const health = {
+          status: healthStatus,
+          errorCode,
+          failedJobs: stats.failedJobCount,
+        }
+        let summaryText = parsed.summaryText
+        if (parsed.isEmpty) {
+          if (health.status === 'error' || health.status === 'warning') {
+            summaryText = isQuotaErrorCode(health.errorCode)
+              ? '当前选用的整理模型额度不足，请在设置里换一个可用模型'
+              : health.errorCode === 'AUTH'
+                ? '当前选用的整理模型鉴权未通过，请在设置里检查或换一个模型'
+                : health.errorCode === 'INVALID_REQUEST'
+                  ? '当前选用的整理模型暂不兼容，请在设置里换一个模型'
+                  : '近期记忆整理未能完成，请检查设置里选用的模型是否可用'
+          } else if (stats.rolloutCount > 0) {
+            summaryText = '已沉淀 ' + stats.rolloutCount + ' 份对话笔记，等待汇总为长期记忆'
+          } else {
+            summaryText = '还没有沉淀下长期记忆，正常聊几轮后会自动整理到这里'
+          }
+        }
         return {
           revision: Math.max(1, rev),
           enabled: s.memoryBoardEnabled !== false,
@@ -2189,17 +2439,14 @@ export function createMempipeRuntime({
           updateMemories: s.memoryBoardEnabled !== false,
           source: 'external',
           label: 'REVERIE 记忆板',
-          summaryText:
-            parsed.summaryText ||
-            (stats.rolloutCount > 0
-              ? '已沉淀 ' + stats.rolloutCount + ' 份对话笔记，正在等待汇总为长期摘要。'
-              : '尚未归纳任何全局记忆，正常对话几轮后会自动在这里形成长期记忆。'),
+          summaryText,
           sections: parsed.sections,
           stats: {
-            total: parsed.sections.reduce((sum, sec) => sum + sec.items.length, 0) || (parsed.summaryText ? 1 : 0),
+            total: parsed.itemCount,
             rollouts: stats.rolloutCount,
-            lastConsolidatedAt: stats.lastUpdatedAt || undefined,
+            lastConsolidatedAt: stats.hasRealContent && stats.lastUpdatedAt ? stats.lastUpdatedAt : undefined,
           },
+          health,
         }
       },
     }

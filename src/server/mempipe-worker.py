@@ -110,6 +110,33 @@ def main() -> int:
             return "upstream_error", f"upstream_error: {type(exc).__name__}"
         return "worker_error", f"worker_error: {type(exc).__name__}"
 
+    def clear_error_backoffs(eng: MemoryEngine, *, kind: str | None = None) -> int:
+        if eng.read_only:
+            raise ConfigError("clear_retry_backoffs is forbidden in read_only mode")
+        has_jobs = (
+            eng.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
+            ).fetchone()
+            is not None
+        )
+        if not has_jobs:
+            return 0
+        with eng.conn:
+            if isinstance(kind, str) and kind.strip():
+                cur = eng.conn.execute(
+                    "UPDATE jobs SET retry_at = NULL, "
+                    "retry_remaining = CASE WHEN retry_remaining < 1 THEN 1 ELSE retry_remaining END "
+                    "WHERE kind = ? AND status = 'error'",
+                    (kind.strip(),),
+                )
+            else:
+                cur = eng.conn.execute(
+                    "UPDATE jobs SET retry_at = NULL, "
+                    "retry_remaining = CASE WHEN retry_remaining < 1 THEN 1 ELSE retry_remaining END "
+                    "WHERE status = 'error'"
+                )
+        return int(cur.rowcount or 0)
+
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -189,8 +216,14 @@ def main() -> int:
                 eng = ensure_engine()
                 if eng.read_only:
                     raise ConfigError("consolidate is forbidden in read_only mode")
+                if bool(params.get("force_retry")):
+                    clear_error_backoffs(eng, kind="memory_consolidate_global")
                 res = eng.consolidate_detailed()
                 _reply(req_id, True, result=res)
+            elif method == "clear_retry_backoffs":
+                eng = ensure_engine()
+                cleared = clear_error_backoffs(eng, kind=params.get("kind"))
+                _reply(req_id, True, result={"cleared": cleared})
             elif method == "set_thread_mode":
                 eng = ensure_engine()
                 if eng.read_only:

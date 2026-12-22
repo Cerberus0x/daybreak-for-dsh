@@ -123,6 +123,37 @@ type ItemElement = { type: "element"; typeName: string; props: Record<string, un
 const isItem = (value: unknown): value is ItemElement =>
   !!value && typeof value === "object" && (value as ItemElement).type === "element" && (value as ItemElement).typeName === "ListItem";
 
+const STEP_STATUS_MARKERS: Record<string, "done" | "active" | "todo"> = {
+  "status:done": "done",
+  "status:active": "active",
+  "status:todo": "todo",
+};
+
+function renderStepMarker(status: "done" | "active" | "todo") {
+  if (status === "done") {
+    return (
+      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.75" className="iui-step-ring" />
+        <path d="M4.9 8.2l2.05 2.05 4.15-4.3" className="iui-step-check" />
+      </svg>
+    );
+  }
+  if (status === "active") {
+    return (
+      <span className="iui-step-beacon" aria-hidden="true">
+        <span className="iui-step-pulse" />
+        <span className="iui-step-orbit" />
+        <span className="iui-step-core" />
+      </span>
+    );
+  }
+  return (
+    <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="5.9" className="iui-step-todo-ring" />
+    </svg>
+  );
+}
+
 export const ListItem = defineComponent({
   name: "ListItem",
   props: z.object({
@@ -153,19 +184,33 @@ export const List = defineComponent({
   component: ({ props, renderNode }) => {
     const items = (Array.isArray(props.items) ? props.items.flat() : []) as unknown[];
     const marker = props.marker ?? "bullet";
-    const textMarkers = items.some((item) => isItem(item) && typeof item.props.marker === "string" && item.props.marker.length > 2);
+    const hasStepStatus = items.some((item) => isItem(item) && typeof item.props.marker === "string" && item.props.marker in STEP_STATUS_MARKERS);
+    const textMarkers = items.some(
+      (item) =>
+        isItem(item) &&
+        typeof item.props.marker === "string" &&
+        !(item.props.marker in STEP_STATUS_MARKERS) &&
+        item.props.marker.length > 2,
+    );
     const Tag = marker === "number" ? "ol" : "ul";
     return (
-      <Tag className={cx("iui-list", `iui-list-${marker}`, props.timeline && "iui-timeline", textMarkers && "iui-list-wide")}>
+      <Tag className={cx("iui-list", `iui-list-${marker}`, props.timeline && "iui-timeline", textMarkers && "iui-list-wide", hasStepStatus && "iui-list-status")}>
         {items.map((item, i) => {
           if (item == null) return null;
           const custom = isItem(item) && typeof item.props.marker === "string" && item.props.marker ? item.props.marker : null;
-          const step = !!custom && /^[0-9A-Za-z]{1,2}$/.test(custom);
+          const stepStatus = custom && custom in STEP_STATUS_MARKERS ? STEP_STATUS_MARKERS[custom] : null;
+          const step = !!custom && !stepStatus && /^[0-9A-Za-z]{1,2}$/.test(custom);
           const rich = isItem(item) && (!!item.props.description || !!item.props.children);
           return (
-            <li key={i} className={cx(rich && "iui-list-rich")}>
-              <span className={cx("iui-list-marker", custom && (step ? "iui-list-marker-chip" : "iui-list-marker-text"))} aria-hidden={!custom}>
-                {step ? <span>{custom}</span> : custom ?? (marker === "number" ? i + 1 : null)}
+            <li key={i} className={cx(rich && "iui-list-rich", stepStatus && `iui-step-${stepStatus}`)}>
+              <span
+                className={cx(
+                  "iui-list-marker",
+                  stepStatus ? `iui-step-marker is-${stepStatus}` : custom && (step ? "iui-list-marker-chip" : "iui-list-marker-text"),
+                )}
+                aria-hidden={!custom || Boolean(stepStatus)}
+              >
+                {stepStatus ? renderStepMarker(stepStatus) : step ? <span>{custom}</span> : custom ?? (marker === "number" ? i + 1 : null)}
               </span>
               {isItem(item) ? renderNode(item) : <div className="iui-list-body">{inline(str(item))}</div>}
             </li>
