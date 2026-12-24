@@ -100,13 +100,29 @@ function noteLine(text) {
   }
 }
 
+/** Recursively omit undefined object keys and normalize non-finite numbers for strict lossless-JSON tool outputs. */
+function stripUndefinedDeep(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'object') return value
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : stripUndefinedDeep(item)))
+  }
+  const out = {}
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) continue
+    out[k] = stripUndefinedDeep(v)
+  }
+  return out
+}
+
 /** Map a LedgerError (or runtime error) to a sanitized tool/HTTP result without leaking raw bodies/secrets. */
 function failure(error) {
   if (error instanceof LedgerError) {
-    return Object.assign({ ok: false, error: error.code }, error.detail)
+    return stripUndefinedDeep(Object.assign({ ok: false, error: error.code }, error.detail))
   }
   const code = safeErrorCode(error, 'internal')
-  const reqId = error && typeof error === 'object' && typeof error.reqId === 'string' ? error.reqId : undefined
+  const reqId = error && typeof error === 'object' && typeof error.reqId === 'string' ? error.reqId : null
   return reqId ? { ok: false, error: code, requestId: reqId } : { ok: false, error: code }
 }
 
@@ -125,6 +141,7 @@ function buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey
     memoryModelMode: next.memoryModelMode,
     memoryBoardSource: next.memoryBoardSource,
     proactiveAssist: Boolean(next.proactiveAssist),
+    autoSyncNativeTasks: next.autoSyncNativeTasks !== false,
     uiDensity: next.uiDensity,
     devDiagnostics: Boolean(next.devDiagnostics),
     lockGlobalUnderscoreKeys: Boolean(next.lockGlobalUnderscoreKeys),
@@ -208,7 +225,8 @@ function summarizeLedgerForPrompt(assets, revision) {
       case 'progress': {
         const cur = a.value && Number.isFinite(a.value.current) ? a.value.current : 0
         const tot = a.value && Number.isFinite(a.value.total) ? a.value.total : 0
-        return key + ' (progress ' + cur + '/' + tot + ')'
+        const doneSuffix = tot > 0 && cur >= tot ? ' [已完成]' : ''
+        return key + ' (progress ' + cur + '/' + tot + doneSuffix + ')'
       }
       case 'number':
         return key + ' (number ' + a.value + (a.max !== undefined ? '/' + a.max : '') + ')'
@@ -253,6 +271,7 @@ const stateOutput = {
       replayed: { type: 'boolean' },
       assets: { type: 'object' },
       delta: { type: 'object' },
+      syncedLedgers: { type: 'array', items: { type: 'object' } },
     },
     required: ['ok'],
   },
@@ -271,11 +290,17 @@ const stateOutput = {
     const lines = Object.entries(value.assets || {}).map(([key, asset]) => {
       return '- ' + key + ' (' + asset.type + ') ' + asset.label + ' = ' + JSON.stringify(asset.value)
     })
+    const syncedHeader =
+      Array.isArray(value.syncedLedgers) && value.syncedLedgers.length > 1
+        ? '[synced: ' + value.syncedLedgers.map((s) => s.scope + '@' + s.revision).join(', ') + '] '
+        : value.ledgerId
+          ? '[' + value.ledgerId + '] '
+          : ''
     return [
       {
         type: 'text',
         text:
-          (value.ledgerId ? '[' + value.ledgerId + '] ' : '') +
+          syncedHeader +
           'revision ' +
           value.revision +
           (value.replayed ? ' (replayed, nothing written)' : '') +
@@ -300,6 +325,7 @@ const readOutput = {
       revision: { type: 'integer' },
       assets: { type: 'object' },
       events: { type: 'array', items: { type: 'object' } },
+      projectSnapshot: { type: 'object' },
     },
     required: ['ok'],
   },
@@ -481,10 +507,212 @@ export function registerLedger(ctx) {
     }
   }
 
-  // Per-turn binding snapshots keyed by `${sessionId}:${turnStartSeq}`.
+  // Per-turn binding snapshots (retained for cleanup/diagnostics; top-pill switching is pure view switching).
   const turnPins = new Map()
   const sessionTurnOrder = new Map()
   const activeTurnSeq = new Map()
+  // Per-session live tracker for DSH native team/task & goal/change events.
+  const liveNativeState = new Map()
+
+  function clipGoalText(raw, maxLen = 140) {
+    const cleaned = String(raw || '').replace(/\s+/g, ' ').trim()
+    if (!cleaned) return ''
+    if (cleaned.length <= maxLen) return cleaned
+    const slice = cleaned.slice(0, maxLen)
+    const boundary = Math.max(slice.lastIndexOf('。'), slice.lastIndexOf('；'), slice.lastIndexOf(';'), slice.lastIndexOf(' '))
+    if (boundary >= Math.floor(maxLen * 0.6)) return slice.slice(0, boundary).trim() + '…'
+    return slice.trim() + '…'
+  }
+
+  function applyTeamTaskEventToState(state, event) {
+    const data = (event && event.data) || event || {}
+    const task = data.task
+    if (!task || typeof task.id !== 'string' || !task.id) return false
+    const teamId = typeof data.teamId === 'string' && data.teamId.length > 0 ? data.teamId : null
+    if (teamId && state.teamId && teamId !== state.teamId && state.tasks.size > 0) {
+      state.tasks.clear()
+      state.nextOrder = 0
+    }
+    if (teamId) state.teamId = teamId
+    const status = String(task.status || 'pending').toLowerCase()
+    if (status === 'deleted' || status === 'cancelled' || status === 'canceled') {
+      return state.tasks.delete(task.id)
+    }
+    const existing = state.tasks.get(task.id)
+    const subject = String(task.subject || task.title || (existing && existing.subject) || task.id).replace(/\s+/g, ' ').trim().slice(0, 120)
+    const order = existing ? existing.order : state.nextOrder++
+    state.tasks.set(task.id, {
+      id: task.id,
+      order,
+      subject,
+      status,
+      updatedAt: Date.now(),
+    })
+    return true
+  }
+
+  function applyGoalEventToState(state, event) {
+    const data = (event && event.data) || event || {}
+    const op = String(data.operation || '').toLowerCase()
+    const goal = data.goal
+    if (op === 'cancel' || op === 'abort' || op === 'deleted') {
+      state.goal = null
+      return true
+    }
+    if (!goal || typeof goal !== 'object') return false
+    const objective = clipGoalText(goal.objective || (state.goal && state.goal.objective) || '')
+    if (!objective) return false
+    if (op === 'complete' || op === 'completed') {
+      state.goal = {
+        id: goal.id || (state.goal && state.goal.id) || 'goal',
+        objective,
+        completed: true,
+        updatedAt: Date.now(),
+      }
+      return true
+    }
+    if (op === 'create' || op === 'update' || op === 'resume' || op === 'activate' || !op) {
+      state.goal = {
+        id: goal.id || (state.goal && state.goal.id) || 'goal',
+        objective,
+        completed: false,
+        updatedAt: Date.now(),
+      }
+      return true
+    }
+    return false
+  }
+
+  function getOrHydrateNativeState(session) {
+    const sid = session.id
+    if (liveNativeState.has(sid)) return liveNativeState.get(sid)
+    const state = { teamId: null, tasks: new Map(), nextOrder: 0, goal: null }
+    if (Array.isArray(session.log)) {
+      for (const ev of session.log) {
+        if (!ev || typeof ev !== 'object') continue
+        if (ev.type === 'team/task') applyTeamTaskEventToState(state, ev)
+        else if (ev.type === 'goal/change') applyGoalEventToState(state, ev)
+      }
+    }
+    liveNativeState.set(sid, state)
+    return state
+  }
+
+  function summarizeLiveTasks(state) {
+    if (!state || !state.tasks || state.tasks.size === 0) return null
+    const ordered = Array.from(state.tasks.values()).sort((a, b) => a.order - b.order)
+    const total = ordered.length
+    const done = ordered.filter((t) => t.status === 'completed').length
+    const inProgress = ordered.filter((t) => t.status === 'in_progress').length
+    return { total, done, inProgress, ordered }
+  }
+
+  function syncNativeTasksToLedgers(session, event) {
+    if (!ledger || !session || typeof session.id !== 'string' || !event) return
+    if (event.type !== 'team/task' && event.type !== 'goal/change') return
+    const settings = loadSettings(settingsPath())
+    if (settings.autoSyncNativeTasks === false) return
+    const actor = inspectActor(session.id, { session })
+    if (actor.role === 'subagent') return
+
+    const state = getOrHydrateNativeState(session)
+    let ops = []
+    let opTag = ''
+    if (event.type === 'team/task') {
+      if (!applyTeamTaskEventToState(state, event)) return
+      const summary = summarizeLiveTasks(state)
+      if (!summary) {
+        ops = [
+          { op: 'remove', key: 'dsh_live_progress' },
+          { op: 'remove', key: 'dsh_live_tasks' },
+        ]
+      } else {
+        const items = summary.ordered.map((t) => {
+          const prefix = t.status === 'completed' ? '[x] ' : t.status === 'in_progress' ? '[~] ' : '[ ] '
+          return prefix + t.subject
+        })
+        ops = [
+          {
+            op: 'set',
+            key: 'dsh_live_progress',
+            type: 'progress',
+            label: '当前任务进度',
+            value: { current: summary.done, total: summary.total, correct: 0 },
+          },
+          {
+            op: 'set',
+            key: 'dsh_live_tasks',
+            type: 'set',
+            label: '实时任务清单',
+            value: items,
+          },
+        ]
+      }
+      const evTask = (event.data && event.data.task) || {}
+      opTag =
+        'native-task-' +
+        (event.seq !== undefined ? event.seq : Date.now()) +
+        '-' +
+        String(evTask.id || 't') +
+        '-r' +
+        String(evTask.revision ?? 0)
+    } else {
+      if (!applyGoalEventToState(state, event)) return
+      if (!state.goal) {
+        ops = [{ op: 'remove', key: 'dsh_live_goal' }]
+      } else {
+        const textVal = state.goal.completed ? '已完成：' + state.goal.objective : state.goal.objective
+        ops = [
+          {
+            op: 'set',
+            key: 'dsh_live_goal',
+            type: 'text',
+            label: '当前目标',
+            value: textVal,
+          },
+        ]
+      }
+      const evGoal = (event.data && event.data.goal) || {}
+      opTag =
+        'native-goal-' +
+        (event.seq !== undefined ? event.seq : Date.now()) +
+        '-' +
+        String(evGoal.id || 'g') +
+        '-r' +
+        String(evGoal.revision ?? 0)
+    }
+
+    if (ops.length === 0) return
+    const targets = ['session:' + session.id]
+    const ws = resolveWorkspaceSync(session.id, session.header)
+    if (ws.available && ws.id) {
+      const wsMeta = workspaceMetaForLedger('project:' + ws.id)
+      if (!(workspaceRegistry && wsMeta && wsMeta.exists === false)) {
+        targets.push('project:' + ws.id)
+      }
+    }
+
+    for (const targetLedgerId of targets) {
+      const opId = targetLedgerId.startsWith('project:') ? opTag + '::project' : opTag
+      try {
+        ledger.applyBatch({
+          sessionId: session.id,
+          targetLedgerId,
+          allowOverwrite: true,
+          skipExistingUnderscore: true,
+          actorRole: actor.role,
+          actorPreset: actor.agentPreset,
+          opId,
+          ops,
+          note: event.type === 'team/task' ? 'auto-sync DSH team/task' : 'auto-sync DSH goal',
+        })
+      } catch (error) {
+        if (!(error instanceof LedgerError && (error.code === 'opId-conflict' || error.code === 'binding-changed'))) {
+          noteLine('native-sync failed (' + targetLedgerId + '): ' + safeErrorCode(error, 'sync_error'))
+        }
+      }
+    }
+  }
 
   function readSessionHeader(sessionId, exec) {
     if (exec && exec.agent && exec.agent.session && exec.agent.session.header) {
@@ -690,6 +918,7 @@ export function registerLedger(ctx) {
 
   function clearSessionPins(sessionId) {
     activeTurnSeq.delete(sessionId)
+    liveNativeState.delete(sessionId)
     const order = sessionTurnOrder.get(sessionId)
     if (order) {
       for (const k of order) turnPins.delete(k)
@@ -798,6 +1027,12 @@ export function registerLedger(ctx) {
         } else if (event.type === 'turn/end') {
           activeTurnSeq.delete(session.id)
           mempipe.scheduleSessionCapture(session)
+        } else if (event.type === 'team/task' || event.type === 'goal/change') {
+          try {
+            syncNativeTasksToLedgers(session, event)
+          } catch {
+            /* Do not break session log append. */
+          }
         }
       })
       sub.on('session/disposed', (session) => {
@@ -821,32 +1056,43 @@ export function registerLedger(ctx) {
         description: [
           'Proactively maintain live durable state in the user\'s floating companion panel (project progress,',
           'todos/done, current focus/blockers, study milestones, scores, achievements, and deadlines).',
-          'Call this in the SAME turn whenever the user starts, plans, or advances a project, multi-step task,',
-          'bug list, or todo list — do NOT wait to be asked. The panel is a structured ledger, NOT a second',
-          'chat transcript (tables/pickers/cards/charts inside a reply belong to render_ui).',
+          'Top-bar switching in the UI is purely a view switch — viewing REVERIE or switching views mid-turn NEVER blocks writes.',
+          'Inside a project workspace, default scope="auto" automatically keeps BOTH the current chat board and the project board in sync (non-destructive).',
+          'When a previous progress bar is already N/N (100%) and a new wave/phase starts, replace/start new progress + [x]/[~]/[ ] todos + focus.',
+          'Prefer op="batch" to update progress + todos + focus atomically in a single call.',
+          'One-off visuals (tables/pickers/cards/charts inside a reply) belong to render_ui, never the ledger.',
           '',
           'Types (declare on first write):',
           '  progress { value: {current,total,correct} }  ops: set, advance ({currentDelta, correctDelta}; for project milestones set correct=current or 0)',
-          '  set      { value: ["Fix login","Tests"] }   ops: set, add, removeItem (use for todos, completed items, achievements)',
-          '  text     { value: "Implementing OAuth" }     ops: set (use for current focus, blocker, or milestone summary)',
+          '  set      { value: ["[x] Done","[~] Active","[ ] Todo"] }  ops: set, add, removeItem',
+          '  text     { value: "Implementing OAuth" }     ops: set (current focus, blocker, or milestone summary)',
           '  number   { value: 45 }                       ops: set, inc (optional max clamps upper bound)',
           '  record   { value: { wins: 3, losses: 2 } }   ops: set, incField (needs field)',
           '  series   { value: [0, 1, 2] }                ops: set, append',
           '  deadline { value: "2026-12-01T15:00:00Z" }   ops: set (ISO timestamp)',
           '',
-          'Prefer `inc` / `add` / `removeItem` / `incField` / `advance` / `append` over read-modify-write: they are atomic.',
-          'On shared ledgers (project/global), overwriting/deleting existing keys or changing label/max/tone',
-          'with set/remove requires `expectedRevision`. Creating a brand-new key is atomic (`key-exists` if taken).',
-          'Global ledger writes also require explicit user permission in the panel header.',
+          'Global ledger writes (scope="global") still require explicit user permission in the panel header.',
         ].join('\n'),
         parameters: {
           type: 'object',
           properties: {
             op: {
               type: 'string',
-              enum: ['set', 'inc', 'add', 'removeItem', 'incField', 'advance', 'append', 'remove'],
+              enum: ['set', 'inc', 'add', 'removeItem', 'incField', 'advance', 'append', 'remove', 'batch'],
             },
-            key: { type: 'string' },
+            key: { type: 'string', description: 'Required for all ops except op="batch".' },
+            scope: {
+              type: 'string',
+              enum: ['auto', 'session', 'project', 'both', 'global'],
+              description:
+                'Target board(s). Default "auto" updates both the current chat and project board when inside a workspace (never blocked by viewing REVERIE).',
+            },
+            ops: {
+              type: 'array',
+              items: { type: 'object' },
+              description:
+                'For op="batch": array of up to 20 mutations ({op, key, type?, label?, value?, field?, max?, tone?, note?}) applied atomically.',
+            },
             field: { type: 'string', description: 'incField only: which record field moves.' },
             type: { type: 'string', enum: ['number', 'text', 'set', 'record', 'progress', 'series', 'deadline'] },
             label: {
@@ -864,7 +1110,7 @@ export function registerLedger(ctx) {
             opId: { type: 'string', description: 'Idempotency key. Defaults to the tool call id.' },
             note: { type: 'string', description: 'Why it changed; stored in the audit trail.' },
           },
-          required: ['op', 'key'],
+          required: ['op'],
         },
         output: stateOutput,
         async execute(args, exec) {
@@ -873,56 +1119,169 @@ export function registerLedger(ctx) {
             return failure(new LedgerError('no-session'))
           }
           try {
-            const settings = loadSettings(settingsPath())
-            const actor = inspectActor(sessionId, exec)
-            const defaultLedgerId = await computeDefaultLedgerId(sessionId, actor.header, settings)
-            const binding = ledger.ensureBinding(sessionId, defaultLedgerId, 'default')
-            const scope = scopeOf(binding.ledgerId)
-
-            const turnPin = resolveTurnPin(sessionId, exec)
-            let expectedLedgerId
-            let expectedBindingVersion
-            if (turnPin.pin) {
-              expectedLedgerId = turnPin.pin.ledgerId
-              expectedBindingVersion = turnPin.pin.bindingVersion
-            } else if (sessionStore !== null && turnPin.hasLiveSession && isSharedLedger(binding.ledgerId)) {
-              return failure(new LedgerError('binding-changed', { reason: 'turn-unverified' }))
+            if (args.op === 'batch') {
+              if (!Array.isArray(args.ops) || args.ops.length === 0 || args.ops.length > 20) {
+                return failure(
+                  new LedgerError('invalid-value', {
+                    field: 'ops',
+                    hint: 'batch ops must be a non-empty array of at most 20 operations',
+                  }),
+                )
+              }
+            } else if (typeof args.key !== 'string' || args.key.length === 0) {
+              return failure(new LedgerError('invalid-value', { field: 'key', hint: 'key is required unless op="batch"' }))
             }
 
-            // On Global scope, require verified main-session identity whenever a live session/store exists
-            // or whenever global scope is active, except mock calls without a session header still must fail
-            // if global requires strictIdentity.
-            const perms = computePermissions(binding, actor, settings, {
-              strictIdentity: scope === 'global',
-            })
+            const settings = loadSettings(settingsPath())
+            const actor = inspectActor(sessionId, exec)
+            const ws = await resolveWorkspaceForSession(sessionId, actor.header)
+            const sessionLedgerId = 'session:' + sessionId
+            const projectLedgerId = ws.available && ws.id ? 'project:' + ws.id : null
+            const viewBinding = ledger.getBinding(sessionId)
+            const requestedScope =
+              typeof args.scope === 'string' && args.scope.length > 0 ? args.scope : 'auto'
 
-            const result = ledger.apply({
-              sessionId,
-              defaultLedgerId,
-              expectedLedgerId,
-              expectedBindingVersion,
-              readOnly: !perms.canWrite,
-              readOnlyReason: perms.readOnlyReason,
-              lockUnderscoreKeys: perms.lockUnderscoreKeys,
-              actorRole: actor.role,
-              actorPreset: actor.agentPreset,
-              opId:
-                typeof args.opId === 'string' && args.opId.length > 0
-                  ? args.opId
-                  : (exec && exec.callId) || 'auto-' + Date.now(),
-              op: args.op,
-              key: args.key,
-              field: args.field,
-              type: args.type,
-              label: args.label,
-              value: args.value,
-              max: args.max,
-              tone: args.tone,
-              expectedRevision: args.expectedRevision,
-              note: args.note,
-            })
+            let targets = []
+            let writeOpts = {
+              readOnly: false,
+              readOnlyReason: null,
+              lockUnderscoreKeys: false,
+              allowOverwrite: true,
+              skipExistingUnderscore: false,
+            }
 
-            return Object.assign({}, result, { scope: scopeOf(result.ledgerId) })
+            if (requestedScope === 'global') {
+              const memoryStatus = await memoryBridge.getStatusAsync(settings)
+              const globalBinding = {
+                ledgerId: 'global:default',
+                bindingVersion: viewBinding.bindingVersion,
+                globalWriteGranted: Boolean(viewBinding.persisted && viewBinding.ledgerId === 'global:default' && viewBinding.globalWriteGranted),
+              }
+              const perms = computePermissions(globalBinding, actor, settings, {
+                strictIdentity: true,
+                memoryStatus,
+              })
+              if (!perms.canWrite) {
+                return failure(new LedgerError('scope-read-only', { ledgerId: 'global:default', reason: perms.readOnlyReason }))
+              }
+              targets = ['global:default']
+              writeOpts = {
+                readOnly: false,
+                readOnlyReason: null,
+                lockUnderscoreKeys: perms.lockUnderscoreKeys,
+                allowOverwrite: args.expectedRevision === undefined,
+                skipExistingUnderscore: false,
+              }
+            } else if (
+              requestedScope === 'auto' &&
+              viewBinding.persisted &&
+              viewBinding.ledgerId === 'global:default' &&
+              viewBinding.globalWriteGranted === true
+            ) {
+              const memoryStatus = await memoryBridge.getStatusAsync(settings)
+              if (memoryStatus.source !== 'external') {
+                const perms = computePermissions(viewBinding, actor, settings, {
+                  strictIdentity: true,
+                  memoryStatus,
+                })
+                if (!perms.canWrite) {
+                  return failure(new LedgerError('scope-read-only', { ledgerId: 'global:default', reason: perms.readOnlyReason }))
+                }
+                targets = ['global:default']
+                writeOpts = {
+                  readOnly: false,
+                  readOnlyReason: null,
+                  lockUnderscoreKeys: perms.lockUnderscoreKeys,
+                  allowOverwrite: true,
+                  skipExistingUnderscore: false,
+                }
+              }
+            }
+
+            if (targets.length === 0) {
+              if (requestedScope === 'project') {
+                if (actor.role === 'subagent') return failure(new LedgerError('subagent-forbidden'))
+                if (!projectLedgerId) {
+                  return failure(new LedgerError('no-workspace', { reason: ws.reason || 'no-workspace' }))
+                }
+                const perms = computePermissions(
+                  { ledgerId: projectLedgerId, bindingVersion: viewBinding.bindingVersion, globalWriteGranted: false },
+                  actor,
+                  settings,
+                )
+                if (!perms.canWrite) {
+                  return failure(new LedgerError('scope-read-only', { ledgerId: projectLedgerId, reason: perms.readOnlyReason }))
+                }
+                targets = [projectLedgerId]
+              } else if (requestedScope === 'session') {
+                targets = [sessionLedgerId]
+              } else {
+                // Option A ("auto" or "both"): always update session; also update project when in a workspace (main agent only).
+                targets = [sessionLedgerId]
+                if (projectLedgerId && actor.role !== 'subagent') {
+                  const perms = computePermissions(
+                    { ledgerId: projectLedgerId, bindingVersion: viewBinding.bindingVersion, globalWriteGranted: false },
+                    actor,
+                    settings,
+                  )
+                  if (perms.canWrite) targets.push(projectLedgerId)
+                }
+              }
+            }
+
+            const baseOpId =
+              typeof args.opId === 'string' && args.opId.length > 0
+                ? args.opId
+                : (exec && exec.callId) || 'auto-' + Date.now()
+            const results = []
+            for (const target of targets) {
+              const targetOpId =
+                targets.length > 1 && target === projectLedgerId ? baseOpId + '::project' : baseOpId
+              const skipExistingUnderscore =
+                requestedScope === 'auto' && target === projectLedgerId
+              const commonArgs = {
+                sessionId,
+                targetLedgerId: target,
+                readOnly: writeOpts.readOnly,
+                readOnlyReason: writeOpts.readOnlyReason,
+                lockUnderscoreKeys: writeOpts.lockUnderscoreKeys,
+                allowOverwrite: writeOpts.allowOverwrite,
+                skipExistingUnderscore,
+                actorRole: actor.role,
+                actorPreset: actor.agentPreset,
+                opId: targetOpId,
+                expectedRevision: targets.length === 1 ? args.expectedRevision : undefined,
+                note: args.note,
+              }
+              const res =
+                args.op === 'batch'
+                  ? ledger.applyBatch(Object.assign({}, commonArgs, { ops: args.ops }))
+                  : ledger.apply(
+                      Object.assign({}, commonArgs, {
+                        op: args.op,
+                        key: args.key,
+                        field: args.field,
+                        type: args.type,
+                        label: args.label,
+                        value: args.value,
+                        max: args.max,
+                        tone: args.tone,
+                      }),
+                    )
+              results.push(res)
+            }
+
+            const viewedLedgerId = viewBinding.persisted ? viewBinding.ledgerId : sessionLedgerId
+            const primary = results.find((r) => r.ledgerId === viewedLedgerId) || results[0]
+            const out = Object.assign({}, primary, {
+              scope: scopeOf(primary.ledgerId),
+              syncedLedgers: results.map((r) => ({
+                ledgerId: r.ledgerId,
+                scope: scopeOf(r.ledgerId),
+                revision: r.revision,
+              })),
+            })
+            return stripUndefinedDeep(out)
           } catch (error) {
             return failure(error)
           }
@@ -931,14 +1290,20 @@ export function registerLedger(ctx) {
       {
         name: TOOL_READ,
         description: [
-          'Read the currently bound Immersive panel ledger: scope, permissions, current assets, and',
+          'Read the companion panel ledger: scope, permissions, current assets, and',
           'optionally change history. Reading is side-effect free and never alters bindings.',
+          'Pass scope="both" inside a workspace to inspect both the current chat and project board.',
         ].join('\n'),
         parameters: {
           type: 'object',
           properties: {
             keys: { type: 'array', items: { type: 'string' }, description: 'Only these keys.' },
             history: { type: 'integer', description: 'How many past events to include (max 200).' },
+            scope: {
+              type: 'string',
+              enum: ['current', 'session', 'project', 'both', 'global'],
+              description: 'Which board to read (defaults to "current" viewed board).',
+            },
           },
         },
         output: readOutput,
@@ -950,8 +1315,22 @@ export function registerLedger(ctx) {
             }
             const settings = loadSettings(settingsPath())
             const actor = inspectActor(sessionId, exec)
-            const binding = await resolveEffectiveBindingReadOnly(sessionId, actor.header, settings)
-            const scope = scopeOf(binding.ledgerId)
+            const viewBinding = await resolveEffectiveBindingReadOnly(sessionId, actor.header, settings)
+            const reqScope = typeof args.scope === 'string' && args.scope.length > 0 ? args.scope : 'current'
+            const ws = await resolveWorkspaceForSession(sessionId, actor.header)
+            const projectLedgerId = ws.available && ws.id ? 'project:' + ws.id : null
+
+            let targetLedgerId = viewBinding.ledgerId
+            if (reqScope === 'session' || reqScope === 'both') {
+              targetLedgerId = 'session:' + sessionId
+            } else if (reqScope === 'project') {
+              if (!projectLedgerId) return failure(new LedgerError('no-workspace', { reason: ws.reason || 'no-workspace' }))
+              targetLedgerId = projectLedgerId
+            } else if (reqScope === 'global') {
+              targetLedgerId = 'global:default'
+            }
+
+            const scope = scopeOf(targetLedgerId)
             const memSnap =
               scope === 'global'
                 ? await memoryBridge.readSnapshot(settings, { sessionId, cwd: actor.header && actor.header.cwd })
@@ -959,8 +1338,12 @@ export function registerLedger(ctx) {
             const memoryStatus = memSnap ? memSnap.status : await memoryBridge.getStatusAsync(settings)
             const snapshot = memSnap
               ? { revision: memSnap.revision, assets: memSnap.assets }
-              : ledger.snapshotOf(binding.ledgerId)
-            const perms = computePermissions(binding, actor, settings, {
+              : ledger.snapshotOf(targetLedgerId)
+            const targetBinding =
+              targetLedgerId === viewBinding.ledgerId
+                ? viewBinding
+                : { ledgerId: targetLedgerId, bindingVersion: viewBinding.bindingVersion, globalWriteGranted: false }
+            const perms = computePermissions(targetBinding, actor, settings, {
               strictIdentity: scope === 'global',
               memoryStatus,
             })
@@ -969,20 +1352,32 @@ export function registerLedger(ctx) {
             for (const [key, asset] of Object.entries(snapshot.assets)) {
               if (wanted === null || wanted.indexOf(key) >= 0) assets[key] = asset
             }
-            return {
+            const out = {
               ok: true,
-              ledgerId: binding.ledgerId,
+              ledgerId: targetLedgerId,
               scope,
-              bindingVersion: binding.bindingVersion,
+              bindingVersion: viewBinding.bindingVersion,
               canWrite: perms.canWrite,
-              readOnlyReason: perms.readOnlyReason || undefined,
               revision: snapshot.revision,
               assets,
-              events:
-                args.history && !(scope === 'global' && memoryStatus.source === 'external')
-                  ? ledger.historyOf(binding.ledgerId, wanted, args.history)
-                  : undefined,
             }
+            if (perms.readOnlyReason) out.readOnlyReason = perms.readOnlyReason
+            if (args.history && !(scope === 'global' && memoryStatus.source === 'external')) {
+              out.events = ledger.historyOf(targetLedgerId, wanted, args.history)
+            }
+            if (reqScope === 'both' && projectLedgerId) {
+              const pSnap = ledger.snapshotOf(projectLedgerId)
+              const pAssets = {}
+              for (const [key, asset] of Object.entries(pSnap.assets)) {
+                if (wanted === null || wanted.indexOf(key) >= 0) pAssets[key] = asset
+              }
+              out.projectSnapshot = {
+                ledgerId: projectLedgerId,
+                revision: pSnap.revision,
+                assets: pAssets,
+              }
+            }
+            return stripUndefinedDeep(out)
           } catch (error) {
             return failure(error)
           }
@@ -1007,7 +1402,7 @@ export function registerLedger(ctx) {
           try {
             const sessionId = exec && exec.agent && exec.agent.id
             const items = ledger.pendingIntents(sessionId, args.limit, args.markDelivered)
-            return { ok: true, count: items.length, items }
+            return stripUndefinedDeep({ ok: true, count: items.length, items })
           } catch (error) {
             return failure(error)
           }
@@ -1090,7 +1485,7 @@ export function registerLedger(ctx) {
         async execute(args) {
           try {
             const res = await mempipe.list(args || {})
-            return { ok: true, ...res }
+            return stripUndefinedDeep({ ok: true, ...res })
           } catch (error) {
             return { ok: false, error: safeErrorCode(error, 'retrieval_error'), message: safeToolErrorMessage(error) }
           }
@@ -1113,7 +1508,7 @@ export function registerLedger(ctx) {
         async execute(args) {
           try {
             const res = await mempipe.read(args || {})
-            return { ok: true, ...res }
+            return stripUndefinedDeep({ ok: true, ...res })
           } catch (error) {
             return { ok: false, error: safeErrorCode(error, 'retrieval_error'), message: safeToolErrorMessage(error) }
           }
@@ -1141,7 +1536,7 @@ export function registerLedger(ctx) {
         async execute(args) {
           try {
             const res = await mempipe.search(args || {})
-            return { ok: true, ...res }
+            return stripUndefinedDeep({ ok: true, ...res })
           } catch (error) {
             return { ok: false, error: safeErrorCode(error, 'retrieval_error'), message: safeToolErrorMessage(error) }
           }
@@ -1199,10 +1594,15 @@ export function registerLedger(ctx) {
     const expired = []
     let scopeLine = ''
     let digestLine = ''
+    let projectDigestLine = ''
+    let viewedScope = 'session'
     let activeScope = 'session'
+    let hasProject = false
     let canWrite = true
     let readOnlyReason = ''
     let lockUnderscore = false
+    let hasLiveNativeTasks = false
+    let liveNativeSummary = ''
     const settings = loadSettings(settingsPath())
 
     try {
@@ -1224,45 +1624,86 @@ export function registerLedger(ctx) {
           (sessionStore && typeof sessionStore.get === 'function'
             ? (sessionStore.get(scoped) || {}).header || null
             : null)
-        const effectiveLedgerId = binding.persisted
+        const viewedLedgerId = binding.persisted
           ? binding.ledgerId
           : computeDefaultLedgerSync(scoped, header, settings)
-        const effectiveBinding = binding.persisted
-          ? binding
-          : {
-              ledgerId: effectiveLedgerId,
-              bindingVersion: 0,
-              globalWriteGranted: false,
-            }
-        activeScope = scopeOf(effectiveLedgerId)
+        viewedScope = scopeOf(viewedLedgerId)
         const actor = inspectActor(scoped, { agent: context && context.agent, session: header ? { header } : null })
-        const memStatus = activeScope === 'global' ? memoryBridge.getStatus(settings) : null
-        const perms = computePermissions(effectiveBinding, actor, settings, {
-          strictIdentity: activeScope === 'global' && Boolean(header),
-          memoryStatus: memStatus || undefined,
-        })
-        canWrite = perms.canWrite
-        readOnlyReason = perms.readOnlyReason || ''
-        lockUnderscore = perms.lockUnderscoreKeys
+        const sessionLedgerId = 'session:' + scoped
+        const ws = resolveWorkspaceSync(scoped, header)
+        const projectLedgerId = ws.available && ws.id ? 'project:' + ws.id : null
+        const projectMeta = projectLedgerId ? workspaceMetaForLedger(projectLedgerId) : null
+        const projectWritable = Boolean(
+          projectLedgerId &&
+            actor.role !== 'subagent' &&
+            !(workspaceRegistry && projectMeta && projectMeta.exists === false),
+        )
+        hasProject = Boolean(projectLedgerId)
+        activeScope = projectWritable ? 'project' : 'session'
+
+        const memStatus = viewedScope === 'global' ? memoryBridge.getStatus(settings) : null
+        const isBuiltinGlobalWritable = Boolean(
+          viewedScope === 'global' &&
+            binding.persisted &&
+            binding.globalWriteGranted &&
+            memStatus &&
+            memStatus.source !== 'external',
+        )
+        // Decoupled view/write: viewing REVERIE never blocks writing to session + project boards.
+        canWrite = true
+        readOnlyReason = ''
+        lockUnderscore = isBuiltinGlobalWritable ? settings.lockGlobalUnderscoreKeys !== false : false
+
+        const viewingLabel =
+          viewedScope === 'global'
+            ? 'REVERIE 记忆板'
+            : viewedScope === 'project'
+              ? 'project board'
+              : 'session board'
         scopeLine =
-          'Active ledger: ' +
-          effectiveLedgerId +
-          ' (' +
-          activeScope +
-          (canWrite ? ', writable' : ', READ-ONLY: ' + (readOnlyReason || 'read-only')) +
-          ').'
+          'Viewing: ' +
+          viewingLabel +
+          ' | Writable: ' +
+          (projectWritable ? sessionLedgerId + ' + ' + projectLedgerId + ' (auto-synced)' : sessionLedgerId + ' (writable)') +
+          (isBuiltinGlobalWritable ? ' + global:default' : '') +
+          '.'
 
         const nowMs = Date.now()
-        if (memStatus && memStatus.source === 'external') {
-          digestLine = 'Current panel (Memory Board): managed externally by the memory system.'
-        } else {
-          const snap = ledger.snapshotOf(effectiveLedgerId)
-          const assets = snap.assets || {}
-          digestLine = summarizeLedgerForPrompt(assets, snap.revision)
-          for (const asset of Object.values(assets)) {
+        const sessionSnap = ledger.snapshotOf(sessionLedgerId)
+        const sessionAssets = sessionSnap.assets || {}
+        digestLine = 'Session panel ' + summarizeLedgerForPrompt(sessionAssets, sessionSnap.revision).replace(/^Current panel /, '')
+        for (const asset of Object.values(sessionAssets)) {
+          if (asset && asset.type === 'deadline') {
+            const at = Date.parse(asset.value)
+            if (Number.isFinite(at) && at <= nowMs) expired.push({ ledger: 'session', asset })
+          }
+        }
+        if (projectLedgerId) {
+          const projectSnap = ledger.snapshotOf(projectLedgerId)
+          const projectAssets = projectSnap.assets || {}
+          projectDigestLine =
+            'Project panel ' + summarizeLedgerForPrompt(projectAssets, projectSnap.revision).replace(/^Current panel /, '')
+          for (const asset of Object.values(projectAssets)) {
             if (asset && asset.type === 'deadline') {
               const at = Date.parse(asset.value)
-              if (Number.isFinite(at) && at <= nowMs) expired.push(asset)
+              if (Number.isFinite(at) && at <= nowMs) expired.push({ ledger: 'project', asset })
+            }
+          }
+        }
+
+        const nativeState = liveNativeState.get(scoped)
+        const nativeSummary = summarizeLiveTasks(nativeState)
+        if (settings.autoSyncNativeTasks !== false) {
+          if (nativeSummary) {
+            hasLiveNativeTasks = true
+            liveNativeSummary = nativeSummary.done + '/' + nativeSummary.total
+          } else if (sessionAssets.dsh_live_tasks && sessionAssets.dsh_live_progress) {
+            const lp = sessionAssets.dsh_live_progress.value || {}
+            const cur = Number.isFinite(lp.current) ? lp.current : 0
+            const tot = Number.isFinite(lp.total) ? lp.total : 0
+            if (tot > 0 && cur < tot) {
+              hasLiveNativeTasks = true
+              liveNativeSummary = cur + '/' + tot
             }
           }
         }
@@ -1276,10 +1717,15 @@ export function registerLedger(ctx) {
       expired,
       scopeLine,
       digestLine,
+      projectDigestLine,
+      viewedScope,
       activeScope,
+      hasProject,
       canWrite,
       readOnlyReason,
       lockUnderscore,
+      hasLiveNativeTasks,
+      liveNativeSummary,
       settings,
     }
   }
@@ -1295,53 +1741,60 @@ export function registerLedger(ctx) {
             text: (context) => {
               const info = resolvePromptSnapshot(context)
               if (!info) return ''
-              const { pending, expired, scopeLine, digestLine, activeScope, canWrite, lockUnderscore, settings } = info
+              const {
+                pending,
+                expired,
+                scopeLine,
+                digestLine,
+                projectDigestLine,
+                hasProject,
+                canWrite,
+                lockUnderscore,
+                hasLiveNativeTasks,
+                liveNativeSummary,
+                settings,
+              } = info
 
               const lines = [
                 '## Immersive Companion Panel & Smart UI',
                 'The floating panel is a durable state ledger between you and the user',
                 '(project progress, todo lists, current focus/blockers, study milestones, achievements, scores), not a second chat transcript.',
-                'Answer from it when the reply depends on that history: call ' + TOOL_READ + '.',
-                'When that state changes, call ' + TOOL_STATE + ' — prefer inc/add/removeItem/incField/advance/append;',
-                'the write returns the whole ledger, so no read is needed first.',
+                'Top-bar switching is pure view navigation — viewing REVERIE or switching tabs mid-turn never blocks writes.',
+                'Answer from it when the reply depends on that history: call ' + TOOL_READ + ' (scope="both" reads chat + project).',
+                'When state changes, call ' + TOOL_STATE + ' — prefer op="batch" to update progress/todos/focus atomically in one call.',
                 'One-off visuals (cards, pickers, tables, charts) belong to render_ui, never the ledger.',
               ]
               if (scopeLine) lines.push(scopeLine)
               if (digestLine) lines.push(digestLine)
+              if (projectDigestLine) lines.push(projectDigestLine)
 
               if (settings.proactiveAssist) {
                 lines.push(buildProactiveUiRule(settings.uiDensity))
               }
 
-              if (!canWrite) {
-                lines.push('This ledger is READ-ONLY for this conversation: do NOT call ' + TOOL_STATE + '.')
-              } else {
-                if (activeScope === 'global') {
+              if (hasLiveNativeTasks) {
+                lines.push(
+                  'DSH native task sync active: 本对话任务进度与清单已由 DSH team_task 自动实时同步（当前 ' +
+                    liveNativeSummary +
+                    '），无需再用 ' +
+                    TOOL_STATE +
+                    ' 重复写入同一批任务清单或进度；仅需按需更新关键焦点、结论或项目级里程碑。',
+                )
+              }
+
+              if (canWrite && settings.proactiveAssist) {
+                if (hasProject) {
                   lines.push(
-                    'Global admission contract: only record durable cross-project facts, long-term personal goals,',
-                    'or explicit user-requested milestones. Never store single-repo CI/bugs, temporary tasks, or chat logs here.',
+                    'Proactive dual-board tracking: 当前处于项目工作区，' +
+                      TOOL_STATE +
+                      ' 默认 scope="auto" 会自动同步更新「仅本对话」与「项目共用」两块板（不覆盖项目板无关字段）。需要单写一边时可传 scope="session" 或 scope="project"。若旧进度已是 N/N [已完成] 且用户开启新一批任务，立刻开启新阶段并替换/新增 progress、todos（建议用 [x]/[~]/[ ] 前缀）与 focus。每个 label 必须用当前交流语言写简短自然标题，不要填英文 kebab-case/snake_case key。',
                   )
-                }
-                if (settings.proactiveAssist) {
-                  if (activeScope === 'project') {
-                    lines.push(
-                      'Proactive project tracking: 当前面板为「项目共享」，同工作区所有对话共用。只要用户开始或推进任何项目开发、排错清单、需求拆解、里程碑或待办事项，无需等待用户提醒，同轮主动调用 ' +
-                        TOOL_STATE +
-                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），并在步骤完成时随手用 advance/add/removeItem 同步。待办/清单类 set 建议用 [x]（已完成）、[~]（进行中）、[ ]（待办）前缀标注状态。每个 label 必须用当前交流语言写简短自然标题（如「项目进度」「待办事项」「当前焦点」），不要直接填英文 kebab-case/snake_case key。',
-                    )
-                  } else if (activeScope === 'global') {
-                    lines.push(
-                      'Proactive global tracking: 当前面板为「全局共享（已授权可写）」。只要用户提及或推进跨项目长期目标、个人待办或重要里程碑，主动调用 ' +
-                        TOOL_STATE +
-                        ' 同步记录（单仓库临时排错或闲聊不写入全局）。每个 label 必须用当前交流语言写简短自然标题，不要直接填英文 slug/key。',
-                    )
-                  } else {
-                    lines.push(
-                      'Proactive tracking: 只要用户开始或推进多步骤任务、项目/功能计划、待办清单、排错、学习或游戏进度，无需等待用户开口要求，同轮主动调用 ' +
-                        TOOL_STATE +
-                        ' 初始化/更新 progress（type progress）、todos/done（type set）与 focus（type text），完成一步顺手增量更新。待办/清单类 set 建议用 [x]（已完成）、[~]（进行中）、[ ]（待办）前缀标注状态。每个 label 必须用当前交流语言写简短自然标题（如「项目进度」「待办事项」「当前焦点」），不要直接填英文 kebab-case/snake_case key。',
-                    )
-                  }
+                } else {
+                  lines.push(
+                    'Proactive tracking: 只要用户开始或推进多步骤任务、项目/功能计划、待办清单、排错、学习或游戏进度，无需等待用户开口要求，同轮主动调用 ' +
+                      TOOL_STATE +
+                      '（优先 op="batch"）初始化/更新 progress、todos（set，用 [x]/[~]/[ ] 前缀）与 focus（text）。若旧进度已是 N/N [已完成] 且开启新阶段，立刻替换更新。每个 label 必须用当前交流语言写简短自然标题，不要填英文 kebab-case/snake_case key。',
+                  )
                 }
               }
 
@@ -1362,18 +1815,21 @@ export function registerLedger(ctx) {
               }
 
               if (expired.length > 0) {
-                if (activeScope === 'session') {
+                const sessionExpired = expired.filter((x) => x.ledger === 'session').map((x) => x.asset)
+                const projectExpired = expired.filter((x) => x.ledger === 'project').map((x) => x.asset)
+                if (sessionExpired.length > 0) {
                   lines.push(
                     'Expired deadline(s): ' +
-                      expired.map((a) => a.key + ' (' + a.label + ', expired at ' + a.value + ')').join('; ') +
+                      sessionExpired.map((a) => a.key + ' (' + a.label + ', expired at ' + a.value + ')').join('; ') +
                       '. Settle the consequence in this turn, then remove or update the deadline via ' +
                       TOOL_STATE +
                       '.',
                   )
-                } else {
+                }
+                if (projectExpired.length > 0) {
                   lines.push(
                     'Expired deadline(s) on shared ledger: ' +
-                      expired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
+                      projectExpired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
                       '. Shared deadlines are settled explicitly from the floating panel button to avoid duplicate settlement across conversations.',
                   )
                 }
@@ -1412,35 +1868,61 @@ export function registerLedger(ctx) {
               text: (context) => {
                 const info = resolvePromptSnapshot(context)
                 if (!info) return ''
-                const { pending, expired, scopeLine, digestLine, activeScope, canWrite, settings } = info
+                const {
+                  pending,
+                  expired,
+                  scopeLine,
+                  digestLine,
+                  projectDigestLine,
+                  hasProject,
+                  canWrite,
+                  hasLiveNativeTasks,
+                  liveNativeSummary,
+                  settings,
+                } = info
                 const out = ['[伴生面板 / Companion Panel] ' + (scopeLine || 'Ledger active.')]
                 if (digestLine) out.push(digestLine)
+                if (projectDigestLine) out.push(projectDigestLine)
                 if (pending > 0) {
                   out.push(pending + ' panel action(s) waiting: call ' + TOOL_INBOX + ' -> apply -> ' + TOOL_ACK + '.')
                 }
                 if (expired.length > 0) {
-                  out.push(
-                    (activeScope === 'session' ? 'Expired deadline(s): ' : 'Expired shared deadline(s): ') +
-                      expired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
-                      '.',
-                  )
-                }
-                if (settings.proactiveAssist) {
-                  out.push(buildLiveUiContextHint(settings.uiDensity))
-                  if (canWrite) {
+                  const sessionExpired = expired.filter((x) => x.ledger === 'session').map((x) => x.asset)
+                  const projectExpired = expired.filter((x) => x.ledger === 'project').map((x) => x.asset)
+                  if (sessionExpired.length > 0) {
                     out.push(
-                      activeScope === 'global'
-                        ? '默认主动记账（' +
-                          TOOL_STATE +
-                          '）：当前为可写全局账本，涉及跨项目长期目标或重要待办里程碑时主动同步更新，无需等用户提醒（临时琐事勿入全局）。'
-                        : '默认主动记账（' +
-                          TOOL_STATE +
-                          '）：涉及项目推进、多步任务、排错清单、待办或目标时，同轮主动初始化/更新 progress、todos（set）与 focus（text），无需等用户要求。',
+                      'Expired deadline(s): ' +
+                        sessionExpired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
+                        '.',
+                    )
+                  }
+                  if (projectExpired.length > 0) {
+                    out.push(
+                      'Expired shared deadline(s): ' +
+                        projectExpired.map((a) => a.key + ' (' + a.label + ')').join('; ') +
+                        '.',
                     )
                   }
                 }
-                if (!canWrite) {
-                  out.push('READ-ONLY: 禁止调用 ' + TOOL_STATE + '。')
+                if (settings.proactiveAssist) {
+                  out.push(buildLiveUiContextHint(settings.uiDensity))
+                  if (hasLiveNativeTasks) {
+                    out.push(
+                      'DSH team_task 已自动实时同步（当前 ' +
+                        liveNativeSummary +
+                        '），无需重复写入同一批任务清单或进度；按需补充关键焦点/结论或项目级里程碑即可。',
+                    )
+                  } else if (canWrite) {
+                    out.push(
+                      hasProject
+                        ? '默认双板同步记账（' +
+                            TOOL_STATE +
+                            '，优先 op="batch"）：默认 scope="auto" 会同时更新「仅本对话」和「项目共用」两块板（翻看 REVERIE 也不阻塞写入）；若旧进度已是 N/N [已完成] 且开始新任务，立刻更新为新阶段进度、todos（[x]/[~]/[ ]）与 focus。'
+                        : '默认主动记账（' +
+                            TOOL_STATE +
+                            '，优先 op="batch"）：涉及项目推进、多步任务、排错清单、待办或目标时，同轮主动初始化/更新 progress、todos（[x]/[~]/[ ]）与 focus；若旧进度已是 N/N [已完成] 且开启新阶段，立刻替换更新。',
+                    )
+                  }
                 }
                 return out.join('\n')
               },

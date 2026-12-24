@@ -20,7 +20,7 @@ const require = createRequire(import.meta.url)
 const React = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 const { Renderer, useTriggerAction, defineComponent, createLibrary } = require('@openuidev/react-lang')
-const { createParser } = require('@openuidev/lang-core')
+const { createParser, createStore, evaluate, evaluateRoot } = require('@openuidev/lang-core')
 const { z } = require('zod/v4')
 
 const ROOT = new URL('..', import.meta.url)
@@ -2437,4 +2437,340 @@ test('UI-POLISH-5: REVERIE footer KPI serif parity, zero horizontal scroll overf
   assert.ok(renderedHtml.includes('DEMO_API_KEY'), 'intraword underscores must remain literal')
   assert.equal(renderedHtml.includes('<em>API</em>'), false, 'must not italicize intraword _API_')
   assert.ok(renderedHtml.includes('<em>italic</em>'), 'standalone _italic_ still renders emphasis')
+})
+
+function assertLosslessJson(value, label) {
+  const walk = (node, path) => {
+    assert.notEqual(node, undefined, `${label}: undefined value at ${path}`)
+    if (typeof node === 'number') {
+      assert.ok(Number.isFinite(node), `${label}: non-finite number at ${path}`)
+    } else if (Array.isArray(node)) {
+      node.forEach((item, idx) => walk(item, `${path}[${idx}]`))
+    } else if (node !== null && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) {
+        assert.notEqual(v, undefined, `${label}: undefined own-property ${path}.${k}`)
+        walk(v, `${path}.${k}`)
+      }
+    }
+  }
+  walk(value, '$')
+  assert.deepEqual(value, JSON.parse(JSON.stringify(value)), `${label}: must round-trip losslessly through JSON`)
+}
+
+test('SYNC-V022-1..4: lossless JSON outputs, Option A dual-board batch sync, native team/task & goal auto-sync, and 3-layer phase archive', async () => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'daybreak-sync-v022-'))
+  tempDirs.push(dshHome)
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshHome
+  const mod = await import(`../lib/index.js?sync=${Date.now()}-${Math.random()}`)
+
+  const tools = {}
+  const routes = {}
+  const listeners = { 'session/event': [], 'session/disposed': [] }
+  let section = null
+  let liveContext = null
+  const sid = 'sess-sync-main'
+  const subSid = 'sess-sync-sub'
+  const ws = { id: 'ws-sync', path: '/tmp/ws-sync', title: 'Sync WS', sessionIds: [sid, subSid] }
+  const mainHeader = { version: 4, id: sid, createdAt: Date.now(), isSeeded: false, cwd: '/tmp/ws-sync' }
+  const subHeader = { version: 4, id: subSid, createdAt: Date.now(), isSeeded: false, origin: 'subagent', delegationDepth: 1, parentSession: sid, cwd: '/tmp/ws-sync' }
+  const sessionsMap = new Map([
+    [sid, { id: sid, header: mainHeader, log: [] }],
+    [subSid, { id: subSid, header: subHeader, log: [] }],
+  ])
+
+  const callLocalRoute = async (handler, method, body, query = '') => {
+    let text = ''
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
+    req.method = method
+    req.url = '/test' + query
+    req.headers = { 'content-type': 'application/json', host: '127.0.0.1' }
+    const res = {
+      statusCode: 200,
+      setHeader() {},
+      writeHead(code) { this.statusCode = code },
+      end(chunk) { text = chunk === undefined ? '' : String(chunk) },
+    }
+    await handler(req, res)
+    return { status: res.statusCode, json: text ? JSON.parse(text) : {} }
+  }
+
+  try {
+    mod.apply({
+      effect: (fn) => {
+        const d = fn()
+        if (typeof d === 'function') serverCleanups.push(d)
+      },
+      inject: (deps, cb) => {
+        const name = deps[0]
+        if (name === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (def) => { tools[def.name] = def; return () => {} } } })
+        if (name === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (spec) => { routes[spec.path] = spec.handler; return () => {} } } })
+        if (name === 'systemPrompt') {
+          cb({
+            effect: (fn) => void fn(),
+            systemPrompt: {
+              section: (s) => { if (s.name === 'immersive-companion.panel') section = s; return () => {} },
+              context: (c) => { liveContext = c; return () => {} },
+            },
+          })
+        }
+        if (name === 'workspaceRegistry') {
+          cb({
+            workspaceRegistry: {
+              list: () => [ws],
+              get: (id) => (id === ws.id ? ws : undefined),
+              resolveByPath: async (p) => (p === ws.path ? ws : undefined),
+            },
+          })
+        }
+        if (name === 'sessions') {
+          cb({
+            sessions: { get: (id) => sessionsMap.get(id), values: () => sessionsMap.values() },
+            on: (eventName, fn) => { if (listeners[eventName]) listeners[eventName].push(fn) },
+          })
+        }
+      },
+    })
+
+    const emit = (sessionObj, ev) => {
+      for (const fn of listeners['session/event']) fn(sessionObj, ev)
+    }
+
+    // Seed custom presentation & unrelated project asset on project board
+    const projSeed = await tools.immersive_state.execute(
+      {
+        op: 'batch',
+        scope: 'project',
+        opId: 'seed-proj-1',
+        ops: [
+          { op: 'set', key: '_title', type: 'text', label: '标题', value: '项目总看板' },
+          { op: 'set', key: 'other_sub', type: 'number', label: '其他子项', value: 40 },
+        ],
+      },
+      { agent: { id: sid, session: { id: sid, header: mainHeader } }, callId: 'c-seed' },
+    )
+    assert.equal(projSeed.ok, true)
+    assertLosslessJson(projSeed, 'projSeed')
+
+    // User switches top-bar view to read-only REVERIE (global)
+    const bindGlobal = await callLocalRoute(routes['/plugins/immersive-companion/binding'], 'PUT', {
+      sessionId: sid,
+      mode: 'global',
+    })
+    assert.equal(bindGlobal.status, 200)
+    assert.equal(bindGlobal.json.scope, 'global')
+
+    // 1. Option A: default scope='auto' batch updates BOTH session & project even while viewing REVERIE
+    const batchRes = await tools.immersive_state.execute(
+      {
+        op: 'batch',
+        opId: 'batch-dual-1',
+        ops: [
+          { op: 'set', key: '_title', type: 'text', label: '标题', value: '临时会话标题' },
+          { op: 'set', key: 'phase1_progress', type: 'progress', label: '第一阶段进度', value: { current: 6, total: 6, correct: 0 } },
+          { op: 'set', key: 'phase1_todos', type: 'set', label: '第一阶段清单', value: ['[x] 解包资源', '[x] 搭建框架', '[x] 公式排版'] },
+          { op: 'set', key: 'phase1_focus', type: 'text', label: '当前焦点', value: '第一阶段全部完成' },
+        ],
+      },
+      { agent: { id: sid, session: { id: sid, header: mainHeader } }, callId: 'c-batch-1' },
+    )
+    assert.equal(batchRes.ok, true)
+    assert.equal(batchRes.syncedLedgers.length, 2)
+    assertLosslessJson(batchRes, 'batchRes')
+
+    // Idempotent replay with same opId returns replayed:true without mutating
+    const replayRes = await tools.immersive_state.execute(
+      {
+        op: 'batch',
+        opId: 'batch-dual-1',
+        ops: [
+          { op: 'set', key: '_title', type: 'text', label: '标题', value: '临时会话标题' },
+          { op: 'set', key: 'phase1_progress', type: 'progress', label: '第一阶段进度', value: { current: 6, total: 6, correct: 0 } },
+          { op: 'set', key: 'phase1_todos', type: 'set', label: '第一阶段清单', value: ['[x] 解包资源', '[x] 搭建框架', '[x] 公式排版'] },
+          { op: 'set', key: 'phase1_focus', type: 'text', label: '当前焦点', value: '第一阶段全部完成' },
+        ],
+      },
+      { agent: { id: sid, session: { id: sid, header: mainHeader } }, callId: 'c-batch-1' },
+    )
+    assert.equal(replayRes.ok, true)
+    assert.equal(replayRes.replayed, true)
+    assertLosslessJson(replayRes, 'replayRes')
+
+    // Read both boards back losslessly: project kept _title='项目总看板' and other_sub=40!
+    const bothRead = await tools.immersive_read.execute(
+      { scope: 'both', history: 5 },
+      { agent: { id: sid, session: { id: sid, header: mainHeader } }, callId: 'c-read-both' },
+    )
+    assert.equal(bothRead.ok, true)
+    assertLosslessJson(bothRead, 'bothRead')
+    assert.equal(bothRead.assets._title.value, '临时会话标题')
+    assert.equal(bothRead.projectSnapshot.assets._title.value, '项目总看板', 'auto sync must preserve existing project _title')
+    assert.equal(bothRead.projectSnapshot.assets.other_sub.value, 40, 'auto sync must preserve unrelated project keys')
+    assert.deepEqual(bothRead.projectSnapshot.assets.phase1_progress.value, { current: 6, total: 6, correct: 0 })
+
+    // Subagent write with scope='auto' updates session only (never project); explicit scope='project' is rejected losslessly
+    const subAuto = await tools.immersive_state.execute(
+      { op: 'set', key: 'sub_note', type: 'text', label: '子任务', value: 'ok', opId: 'sub-auto-1' },
+      { agent: { id: subSid, session: { id: subSid, header: subHeader } }, callId: 'c-sub-1' },
+    )
+    assert.equal(subAuto.ok, true)
+    assert.equal(subAuto.syncedLedgers.length, 1)
+    assert.equal(subAuto.syncedLedgers[0].scope, 'session')
+    assertLosslessJson(subAuto, 'subAuto')
+
+    const subProjErr = await tools.immersive_state.execute(
+      { op: 'set', scope: 'project', key: 'sub_bad', type: 'text', label: '非法', value: 'x', opId: 'sub-proj-1' },
+      { agent: { id: subSid, session: { id: subSid, header: subHeader } }, callId: 'c-sub-2' },
+    )
+    assert.equal(subProjErr.ok, false)
+    assert.equal(subProjErr.error, 'subagent-forbidden')
+    assertLosslessJson(subProjErr, 'subProjErr')
+
+    const inboxRes = await tools.immersive_inbox.execute({}, { agent: { id: sid } })
+    assert.equal(inboxRes.ok, true)
+    assertLosslessJson(inboxRes, 'inboxRes')
+
+    // 2. Native DSH team/task & goal/change events auto-sync live into BOTH session & project boards
+    await new Promise((r) => setTimeout(r, 15))
+    const sessionObj = sessionsMap.get(sid)
+    emit(sessionObj, {
+      seq: 101,
+      type: 'team/task',
+      data: { teamId: sid, task: { id: 'task-1', revision: 1, subject: 'M1 交互运行时', status: 'in_progress' } },
+    })
+    emit(sessionObj, {
+      seq: 102,
+      type: 'team/task',
+      data: { teamId: sid, task: { id: 'task-2', revision: 1, subject: 'M2 流式增量解析', status: 'completed' } },
+    })
+    emit(sessionObj, {
+      seq: 103,
+      type: 'team/task',
+      data: { teamId: sid, task: { id: 'task-3', revision: 1, subject: 'M3 沙箱安全兜底', status: 'pending' } },
+    })
+    emit(sessionObj, {
+      seq: 104,
+      type: 'goal/change',
+      data: { operation: 'create', goal: { id: 'goal-1', revision: 1, objective: '完成第二阶段交互运行时与流式解析' } },
+    })
+    // Subagent team/task must be ignored
+    emit(sessionsMap.get(subSid), {
+      seq: 201,
+      type: 'team/task',
+      data: { teamId: subSid, task: { id: 'sub-t1', revision: 1, subject: '不应同步', status: 'completed' } },
+    })
+
+    const afterNative = await tools.immersive_read.execute(
+      { scope: 'both' },
+      { agent: { id: sid, session: { id: sid, header: mainHeader } }, callId: 'c-read-native' },
+    )
+    assertLosslessJson(afterNative, 'afterNative')
+    assert.deepEqual(afterNative.assets.dsh_live_progress.value, { current: 1, total: 3, correct: 0 })
+    assert.deepEqual(afterNative.projectSnapshot.assets.dsh_live_progress.value, { current: 1, total: 3, correct: 0 })
+    assert.equal(afterNative.assets.dsh_live_tasks.value.length, 3)
+    assert.equal(afterNative.assets.dsh_live_goal.value, '完成第二阶段交互运行时与流式解析')
+    assert.equal(afterNative.projectSnapshot.assets.other_sub.value, 40, 'native auto-sync stays non-destructive')
+
+    // System prompt & live context inject anti-duplication notice + dual digests
+    const promptTxt = section.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header: mainHeader } } })
+    const liveTxt = liveContext.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header: mainHeader } } })
+    assert.ok(promptTxt.includes('phase1_progress (progress 6/6 [已完成])'))
+    assert.ok(promptTxt.includes('DSH native task sync active'))
+    assert.ok(liveTxt.includes('DSH team_task 已自动实时同步（当前 1/3）'))
+
+    // autoSyncNativeTasks: false pauses native sync
+    const pausedPut = await callLocalRoute(routes['/plugins/immersive-companion/settings'], 'PUT', { autoSyncNativeTasks: false })
+    assert.equal(pausedPut.status, 200)
+    assert.equal(pausedPut.json.settings.autoSyncNativeTasks, false)
+    emit(sessionObj, {
+      seq: 105,
+      type: 'team/task',
+      data: { teamId: sid, task: { id: 'task-3', revision: 2, subject: 'M3 沙箱安全兜底', status: 'completed' } },
+    })
+    const pausedRead = await tools.immersive_read.execute(
+      { scope: 'session' },
+      { agent: { id: sid, session: { id: sid, header: mainHeader } }, callId: 'c-read-paused' },
+    )
+    assert.deepEqual(pausedRead.assets.dsh_live_progress.value, { current: 1, total: 3, correct: 0 })
+
+    // 3. 3-Layer Anti-Duplication & Collapsible "Previous Completed Phase" Archive
+    const viewAssets = {
+      ...afterNative.assets,
+      // Duplicate manual list overlapping M1/M2/M3 should be suppressed by Layer 3A
+      dup_todos: {
+        key: 'dup_todos',
+        type: 'set',
+        label: '重复清单',
+        value: ['M1 交互运行时实现', 'M2 流式解析器', 'M3 沙箱兜底'],
+        updated: new Date(Date.now() + 1000).toISOString(),
+      },
+    }
+    const zhView = buildProgram({ revision: 12, assets: viewAssets }, { locale: 'zh', theme: 'light' })
+    assert.ok(zhView.includes('"1 / 3"'), 'active live wave takes over primary progress')
+    assert.equal(zhView.includes('"6 / 6"'), false, 'old completed 6/6 no longer hogs primary KPI')
+    assert.equal(zhView.includes('重复清单'), false, 'overlapping manual task list suppressed')
+    assert.ok(zhView.includes('上一阶段已完成'), 'previous completed phase folded cleanly')
+    assert.ok(zhView.includes('$prevPhaseOpen = false'))
+    assert.ok(zhView.includes('@Set($prevPhaseOpen, !$prevPhaseOpen)'))
+    assert.ok(zhView.includes('ListItem("解包资源", null, "status:done")'))
+    const zhParsed = openuiParser.parse(zhView)
+    assert.equal((zhParsed.meta?.errors ?? []).length, 0, 'zh archived phase program parses with zero OpenUI errors')
+
+    const renderedHtml = renderToStaticMarkup(
+      React.createElement(Renderer, { response: zhView, library: libraryMod.library, isStreaming: false }),
+    )
+    assert.ok(renderedHtml.includes('上一阶段已完成'), 'Renderer mounts collapsible previous phase cleanly')
+    assert.ok(renderedHtml.includes('1 / 3'))
+    assert.ok(renderedHtml.includes('M1 交互运行时'), 'active live checklist visible directly without unnecessary tab split')
+
+    // Runtime toggle verification for @Set($prevPhaseOpen, !$prevPhaseOpen)
+    const runtimeParser = createParser(libraryMod.library.toJSONSchema())
+    const rtParsed = runtimeParser.parse(zhView)
+    assert.equal((rtParsed.meta?.errors ?? []).length, 0)
+    const store = createStore()
+    store.initialize(rtParsed.stateDeclarations ?? {}, {})
+    const evalState = () => {
+      const ctx = { getState: (n) => store.get(n), getQuery: () => void 0, getMutation: () => void 0, getTool: () => void 0 }
+      const evalCtx = { ctx, library: libraryMod.library, store, errors: [] }
+      return { evalCtx, tree: evaluateRoot(rtParsed, evalCtx) }
+    }
+    const findNode = (node, pred) => {
+      if (!node || typeof node !== 'object') return null
+      if (pred(node)) return node
+      for (const propKey of ['children', 'items']) {
+        const kids = node.props && node.props[propKey]
+        if (Array.isArray(kids)) {
+          for (const k of kids) {
+            const hit = findNode(k, pred)
+            if (hit) return hit
+          }
+        }
+      }
+      return null
+    }
+    const step1 = evalState()
+    assert.equal(step1.evalCtx.errors.length, 0)
+    assert.equal(store.get('$prevPhaseOpen'), false)
+    assert.ok(findNode(step1.tree, (n) => n.typeName === 'Caption' && n.props?.text === '展开 ▾'))
+    assert.equal(findNode(step1.tree, (n) => n.typeName === 'ListItem' && n.props?.title === '解包资源'), null)
+    const toggleNode = findNode(step1.tree, (n) => n.typeName === 'Pressable' && n.props?.action?.steps?.[0]?.target === '$prevPhaseOpen')
+    assert.ok(toggleNode, 'Pressable with @Set($prevPhaseOpen, ...) exists')
+    const setStep = toggleNode.props.action.steps[0]
+    store.set(setStep.target, evaluate(setStep.valueAST, step1.evalCtx.ctx))
+    assert.equal(store.get('$prevPhaseOpen'), true)
+    const step2 = evalState()
+    assert.equal(step2.evalCtx.errors.length, 0)
+    assert.ok(findNode(step2.tree, (n) => n.typeName === 'Caption' && n.props?.text === '收起 ▴'))
+    assert.ok(findNode(step2.tree, (n) => n.typeName === 'ListItem' && n.props?.title === '解包资源'))
+
+    const enView = buildProgram({ revision: 12, assets: viewAssets }, { locale: 'en', theme: 'dark' })
+    assert.ok(enView.includes('Previous phase done'))
+    assert.ok(enView.includes('(6 / 6)'))
+    assert.ok(enView.includes('Live Tasks'))
+    assert.equal(enView.includes('当前任务进度'), false)
+    assert.equal((openuiParser.parse(enView).meta?.errors ?? []).length, 0, 'en archived phase program parses cleanly')
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+  }
 })

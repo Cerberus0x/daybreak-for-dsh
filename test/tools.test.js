@@ -289,13 +289,13 @@ function bootRich({ workspaces = [], presets = [], sessionHeaders = {}, codexMem
   }
 }
 
-test('acceptance #3: mid-turn switch (project -> global -> project) rejects stale turn writes with binding-changed', async () => {
+test('acceptance #3: mid-turn view switch never blocks writes; stale PUT /binding still returns 409 binding-changed', async () => {
   const sid = 'sess-pin-' + Date.now()
   const ws = { id: 'ws-pin', path: '/tmp/ws-pin', title: 'Pinned WS', sessionIds: [sid] }
   const header = { version: 4, id: sid, createdAt: Date.now(), isSeeded: false, cwd: '/tmp/ws-pin' }
   const host = bootRich({ workspaces: [ws], sessionHeaders: { [sid]: header } })
 
-  // Bind session to project ledger first
+  // Bind session view to project ledger first
   const bind1 = await call(host.routes['/plugins/immersive-companion/binding'], 'PUT', {
     sessionId: sid,
     mode: 'project',
@@ -305,10 +305,10 @@ test('acceptance #3: mid-turn switch (project -> global -> project) rejects stal
   assert.equal(bind1.json.ledgerId, 'project:ws-pin')
   assert.equal(bind1.json.bindingVersion, 1)
 
-  // Start Turn 1 (pins project:ws-pin @ v1)
+  // Start Turn 1
   host.emitSessionEvent({ id: sid, header }, { type: 'turn/start', seq: 10 })
 
-  // Switch away to global then back to project mid-turn -> bindingVersion is now 3
+  // Switch view away to global then back to project mid-turn -> bindingVersion is now 3
   const bind2 = await call(host.routes['/plugins/immersive-companion/binding'], 'PUT', {
     sessionId: sid,
     mode: 'global',
@@ -323,16 +323,30 @@ test('acceptance #3: mid-turn switch (project -> global -> project) rejects stal
   assert.equal(bind3.status, 200)
   assert.equal(bind3.json.bindingVersion, 3)
 
-  // Stale tool execution from Turn 1 must be refused even though current ledger is project:ws-pin again
-  const execCtx = { agent: { id: sid, session: { id: sid, header } }, callId: 'call-stale-1' }
+  // Mid-turn write MUST succeed (view switching is decoupled from writing) and sync both boards!
+  const execCtx = { agent: { id: sid, session: { id: sid, header } }, callId: 'call-live-1' }
   const writeRes = await host.tools.immersive_state.execute(
-    { op: 'set', key: 'staleKey', type: 'number', label: '陈旧写入', value: 42 },
+    { op: 'set', key: 'liveKey', type: 'number', label: '实时进度', value: 42 },
     execCtx,
   )
-  assert.equal(writeRes.ok, false)
-  assert.equal(writeRes.error, 'binding-changed')
+  assert.equal(writeRes.ok, true)
+  assert.equal(writeRes.assets.liveKey.value, 42)
+  assert.equal(writeRes.syncedLedgers.length, 2)
 
-  // Concurrent PUT /binding with stale version returns 409
+  // Even while viewing read-only global (REVERIE), default auto write STILL updates session + project
+  await call(host.routes['/plugins/immersive-companion/binding'], 'PUT', {
+    sessionId: sid,
+    mode: 'global',
+    expectedBindingVersion: 3,
+  })
+  const whileViewingGlobal = await host.tools.immersive_state.execute(
+    { op: 'set', key: 'liveKey2', type: 'text', label: '当前焦点', value: '继续推进' },
+    { agent: { id: sid, session: { id: sid, header } }, callId: 'call-live-2' },
+  )
+  assert.equal(whileViewingGlobal.ok, true)
+  assert.equal(whileViewingGlobal.syncedLedgers.length, 2)
+
+  // Concurrent PUT /binding with stale version still returns 409
   const staleBind = await call(host.routes['/plugins/immersive-companion/binding'], 'PUT', {
     sessionId: sid,
     mode: 'session',
@@ -411,13 +425,21 @@ test('global 4-gate authorization, fork allowance, subagent block, preset AND ga
   host.emitSessionEvent({ id: mainId, header: headers[mainId] }, { type: 'turn/start', seq: 1 })
   host.emitSessionEvent({ id: forkId, header: headers[forkId] }, { type: 'turn/start', seq: 1 })
 
-  // Main without grant is scope-read-only
+  // Main without grant attempting explicit scope='global' is scope-read-only
   const roRes = await host.tools.immersive_state.execute(
-    { op: 'set', key: 'g_note', type: 'text', label: '笔记', value: 'hello', opId: 'ro-1' },
+    { op: 'set', scope: 'global', key: 'g_note', type: 'text', label: '笔记', value: 'hello', opId: 'ro-1' },
     { agent: { id: mainId, session: { id: mainId, header: headers[mainId] } }, callId: 'c-ro' },
   )
   assert.equal(roRes.ok, false)
   assert.equal(roRes.error, 'scope-read-only')
+
+  // Default scope='auto' while viewing read-only global safely writes to session without touching global
+  const autoRedirect = await host.tools.immersive_state.execute(
+    { op: 'set', key: 'local_note', type: 'text', label: '本对话笔记', value: 'safe', opId: 'ro-auto-1' },
+    { agent: { id: mainId, session: { id: mainId, header: headers[mainId] } }, callId: 'c-ro-auto' },
+  )
+  assert.equal(autoRedirect.ok, true)
+  assert.equal(autoRedirect.ledgerId, 'session:' + mainId)
 
   // Normal fork with grant IS allowed as main agent, and _title is locked by default
   const lockedRes = await host.tools.immersive_state.execute(
@@ -530,37 +552,40 @@ test('proactive guidance for render_ui and project/todo tracking responds to sco
   const projPrompt = host.section.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header } } })
   assert.equal(host.section.order, 10250, 'panel section sits right after DEPLOYMENT_PERSONA_SUFFIX')
   assert.equal(host.section.interpolate, false, 'panel section disables variable interpolation')
-  assert.ok(projPrompt.includes('Current panel (rev 1, 1 items): todos (set: 1 items)'), 'injects live panel digest')
+  assert.ok(projPrompt.includes('Session panel (rev 1, 1 items): todos (set: 1 items)'), 'injects live session digest')
+  assert.ok(projPrompt.includes('Project panel (rev 1, 1 items): todos (set: 1 items)'), 'injects live project digest')
   assert.ok(projPrompt.includes('Proactive UI rule:'), 'includes proactive render_ui nudge')
-  assert.ok(projPrompt.includes('Proactive project tracking:'), 'encourages cross-session project tracking')
+  assert.ok(projPrompt.includes('Proactive dual-board tracking:'), 'encourages dual-board auto-sync tracking')
 
   assert.ok(host.liveContext, 'registers <system-reminder> live context provider')
   assert.equal(host.liveContext.name, 'immersive-companion:live')
   assert.equal(host.liveContext.order, 250)
   assert.equal(host.liveContext.interpolate, false)
   const projCtx = host.liveContext.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header } } })
-  assert.ok(projCtx.includes('Current panel (rev 1, 1 items): todos (set: 1 items)'), 'live context carries current digest')
+  assert.ok(projCtx.includes('Session panel (rev 1, 1 items): todos (set: 1 items)'), 'live context carries session digest')
+  assert.ok(projCtx.includes('Project panel (rev 1, 1 items): todos (set: 1 items)'), 'live context carries project digest')
   assert.ok(projCtx.includes('render_ui'), 'live context reinforces render_ui')
   assert.ok(projCtx.includes('immersive_state'), 'live context reinforces immersive_state when writable')
 
-  // On read-only Global, read-only rule stays strict and no proactive write nudge is emitted
+  // Viewing REVERIE (global) keeps session + project writable and never injects READ-ONLY write block
   await call(host.routes['/plugins/immersive-companion/binding'], 'PUT', { sessionId: sid, mode: 'global', expectedBindingVersion: 1 })
   const roPrompt = host.section.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header } } })
-  assert.ok(roPrompt.includes('This ledger is READ-ONLY for this conversation: do NOT call immersive_state'))
-  assert.equal(roPrompt.includes('Proactive global tracking:'), false)
+  assert.ok(roPrompt.includes('Viewing: REVERIE 记忆板'))
+  assert.ok(roPrompt.includes('Proactive dual-board tracking:'))
+  assert.equal(roPrompt.includes('READ-ONLY: 禁止调用 immersive_state'), false)
   const roCtx = host.liveContext.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header } } })
-  assert.ok(roCtx.includes('READ-ONLY: 禁止调用 immersive_state'))
-  assert.equal(roCtx.includes('默认主动记账'), false)
+  assert.ok(roCtx.includes('Viewing: REVERIE 记忆板'))
+  assert.ok(roCtx.includes('默认双板同步记账'))
 
   // Disabling proactiveAssist suppresses proactive UI/tracking nudges
   await call(host.routes['/plugins/immersive-companion/binding'], 'PUT', { sessionId: sid, mode: 'project', expectedBindingVersion: 2 })
   await call(host.routes['/plugins/immersive-companion/settings'], 'PUT', { proactiveAssist: false })
   const mutedPrompt = host.section.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header } } })
   assert.equal(mutedPrompt.includes('Proactive UI rule:'), false)
-  assert.equal(mutedPrompt.includes('Proactive project tracking:'), false)
+  assert.equal(mutedPrompt.includes('Proactive dual-board tracking:'), false)
   const mutedCtx = host.liveContext.text({ scope: { id: sid }, agent: { id: sid, session: { id: sid, header } } })
   assert.equal(mutedCtx.includes('默认 UI 优先'), false)
-  assert.equal(mutedCtx.includes('默认主动记账'), false)
+  assert.equal(mutedCtx.includes('默认双板同步记账'), false)
 
   // Restore default proactiveAssist: true
   await call(host.routes['/plugins/immersive-companion/settings'], 'PUT', { proactiveAssist: true })
@@ -686,10 +711,10 @@ test('Memory Board independent switch & pluggable external codexMemory bridge wo
   assert.deepEqual(bindRes.json.assets.mem_prefs.value, ['回答简洁直给', '[规则] 禁止跳过测试'])
   assert.equal(bindRes.json.assets.memory_stats.value['记忆条数'], 12)
 
-  // Writes to external-owned Memory Board must be rejected with scope-read-only so there is zero dual-write
+  // Writes explicitly targeting external-owned Memory Board must be rejected with scope-read-only so there is zero dual-write
   host.emitSessionEvent({ id: sid, header }, { type: 'turn/start', seq: 1 })
   const writeAttempt = await host.tools.immersive_state.execute(
-    { op: 'set', key: 'x', type: 'text', label: 'X', value: 'hack', opId: 'mem-w-1' },
+    { op: 'set', scope: 'global', key: 'x', type: 'text', label: 'X', value: 'hack', opId: 'mem-w-1' },
     { agent: { id: sid, session: { id: sid, header } }, callId: 'c-mem-1' },
   )
   assert.equal(writeAttempt.ok, false)

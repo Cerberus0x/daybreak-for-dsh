@@ -32,6 +32,7 @@ export const DEFAULT_SETTINGS = {
   globalPresetWhitelist: [],
   lockGlobalUnderscoreKeys: true,
   proactiveAssist: true,
+  autoSyncNativeTasks: true,
   uiDensity: 'balanced',
   devDiagnostics: false,
   memoryBoardEnabled: true,
@@ -153,6 +154,8 @@ export function normalizeSettings(raw) {
     src.lockGlobalUnderscoreKeys === undefined ? true : Boolean(src.lockGlobalUnderscoreKeys)
   const proactiveAssist =
     src.proactiveAssist === undefined ? true : Boolean(src.proactiveAssist)
+  const autoSyncNativeTasks =
+    src.autoSyncNativeTasks === undefined ? true : Boolean(src.autoSyncNativeTasks)
   const uiDensity = ALLOWED_UI_DENSITIES.includes(src.uiDensity) ? src.uiDensity : 'balanced'
   const devDiagnostics = Boolean(src.devDiagnostics)
   const memoryBoardEnabled =
@@ -186,6 +189,7 @@ export function normalizeSettings(raw) {
     globalPresetWhitelist,
     lockGlobalUnderscoreKeys,
     proactiveAssist,
+    autoSyncNativeTasks,
     uiDensity,
     devDiagnostics,
     memoryBoardEnabled,
