@@ -340,11 +340,213 @@ function locText(str, locale) {
   return localizeMemoryLabel(String(str || ''), locale)
 }
 
+function isCompletedMeter(asset) {
+  const p = (asset && asset.value) || {}
+  const cur = Number(p.current) || 0
+  const tot = Number(p.total) || 0
+  return tot > 0 && cur >= tot
+}
+
+function assetTimeMs(asset) {
+  const raw = asset && asset.updated
+  const ts = typeof raw === 'string' ? Date.parse(raw) : NaN
+  return Number.isFinite(ts) ? ts : 0
+}
+
+function normalizeTaskFingerprint(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/^(?:\[[xX✓✔~>\-\s]?\]|[✓✔✅☑🔄⏳▸▶☐○◯])\s*/, '')
+    .replace(/^(?:已完成|完成|已搞定|进行中|处理中|当前|待办|待处理|未完成|未开始|下一步|计划|done|wip|doing|todo|next|pending|in\s+progress)\s*[:：]\s*/i, '')
+    .replace(/[\s·•:：,，;；。.!！?？()（）【】\[\]{}<>"'`~_\\/\-|]+/g, '')
+}
+
+function extractTaskTag(raw) {
+  const m = /\b(m\d+|p\d+|task[-_ ]?\d+|phase[-_ ]?\d+)\b/i.exec(String(raw || ''))
+  return m ? m[1].toLowerCase().replace(/[\s_-]+/g, '') : null
+}
+
+function hasHighTaskOverlap(manualItems, liveItems) {
+  if (!Array.isArray(manualItems) || manualItems.length === 0) return false
+  if (!Array.isArray(liveItems) || liveItems.length === 0) return false
+  const liveEntries = liveItems
+    .map((item) => ({ fp: normalizeTaskFingerprint(item), tag: extractTaskTag(item) }))
+    .filter((e) => e.fp.length > 0)
+  if (liveEntries.length === 0) return false
+  let matches = 0
+  let counted = 0
+  for (const raw of manualItems) {
+    const fp = normalizeTaskFingerprint(raw)
+    if (!fp) continue
+    counted += 1
+    const tag = extractTaskTag(raw)
+    const matched = liveEntries.some((le) => {
+      if (tag && le.tag && tag === le.tag) return true
+      if (fp.length >= 4 && le.fp.length >= 4) {
+        if (fp.includes(le.fp) || le.fp.includes(fp)) return true
+        const prefixLen = Math.min(4, fp.length, le.fp.length)
+        if (fp.slice(0, prefixLen) === le.fp.slice(0, prefixLen)) return true
+      }
+      return false
+    })
+    if (matched) matches += 1
+  }
+  return counted > 0 && matches / counted >= 0.5
+}
+
+function isFocusLikeText(asset) {
+  const hay = String((asset && asset._key) || '') + ' ' + String((asset && asset.label) || '')
+  return /focus|焦点|current|goal|目标/i.test(hay)
+}
+
+function isCollectibleLikeSet(asset, explicitSetStyle) {
+  const isMemorySet = String((asset && asset._key) || '').startsWith('mem_')
+  if (isMemorySet) return false
+  const values = Array.isArray(asset && asset.value) ? asset.value : []
+  return (
+    explicitSetStyle === 'gallery' ||
+    (explicitSetStyle !== 'checklist' &&
+      /成就|记忆|图鉴|收藏|徽章|纪念|achievement|badge|memory|collect/i.test((asset && asset.label) || '') &&
+      values.length <= 6)
+  )
+}
+
+function partitionPhasesAndDedupe(visible, explicitSetStyle) {
+  const metersRaw = visible.filter((a) => a.type === 'progress')
+  const textsRaw = visible.filter((a) => a.type === 'text')
+  const setsRaw = visible.filter((a) => a.type === 'set')
+
+  let activeMeters = metersRaw.slice()
+  const archivedMeters = []
+  const archivedSets = []
+  let archivedFocus = null
+
+  if (metersRaw.length >= 2) {
+    const newestMeter = metersRaw.reduce((best, m) => (assetTimeMs(m) >= assetTimeMs(best) ? m : best), metersRaw[0])
+    const hasActiveWave = metersRaw.some((m) => !isCompletedMeter(m))
+    const hasNewerAfterCompleted = metersRaw.some(
+      (m) => isCompletedMeter(m) && (m._key !== newestMeter._key && assetTimeMs(newestMeter) > assetTimeMs(m)),
+    )
+    if (hasActiveWave || hasNewerAfterCompleted) {
+      const kept = []
+      for (const m of metersRaw) {
+        const isLive = m._key === 'dsh_live_progress'
+        const isOldCompleted = isCompletedMeter(m) && !isLive && (hasActiveWave || m._key !== newestMeter._key)
+        if (isOldCompleted) archivedMeters.push(m)
+        else kept.push(m)
+      }
+      if (kept.length > 0) {
+        // Put live or incomplete/most-recently-updated meter first so primaryRing reflects active wave.
+        kept.sort((a, b) => {
+          const aDone = isCompletedMeter(a) ? 1 : 0
+          const bDone = isCompletedMeter(b) ? 1 : 0
+          if (aDone !== bDone) return aDone - bDone
+          const aLive = a._key === 'dsh_live_progress' ? 1 : 0
+          const bLive = b._key === 'dsh_live_progress' ? 1 : 0
+          if (aLive !== bLive) return bLive - aLive
+          return assetTimeMs(b) - assetTimeMs(a)
+        })
+        activeMeters = kept
+      } else {
+        archivedMeters.length = 0
+      }
+    }
+  }
+
+  let activeSets = setsRaw.slice()
+  let activeTexts = textsRaw.slice()
+
+  if (archivedMeters.length > 0) {
+    const maxArchivedTime = Math.max(...archivedMeters.map(assetTimeMs))
+    const activePhaseTime = Math.min(...activeMeters.map((m) => assetTimeMs(m) || Infinity))
+    const hasValidTimes = maxArchivedTime > 0 && Number.isFinite(activePhaseTime) && activePhaseTime > maxArchivedTime
+
+    activeSets = []
+    for (const s of setsRaw) {
+      const isMemorySet = String(s._key || '').startsWith('mem_')
+      const isLiveSet = s._key === 'dsh_live_tasks'
+      const isCollectible = isCollectibleLikeSet(s, explicitSetStyle)
+      if (!isMemorySet && !isLiveSet && !isCollectible) {
+        const st = assetTimeMs(s)
+        const olderThanActive = hasValidTimes && st > 0 && st <= maxArchivedTime + 5000 && st < activePhaseTime
+        const prefixMatchedArchived = archivedMeters.some((m) => {
+          const p = String(m._key || '').replace(/[-_](?:progress|milestones?)$/i, '')
+          return p && p !== m._key && String(s._key || '').startsWith(p)
+        })
+        if (olderThanActive || (!hasValidTimes && prefixMatchedArchived)) {
+          archivedSets.push(s)
+          continue
+        }
+      }
+      activeSets.push(s)
+    }
+
+    const newerFocusCandidates = textsRaw.filter(
+      (t) => t._key === 'dsh_live_goal' || (isFocusLikeText(t) && hasValidTimes && assetTimeMs(t) >= activePhaseTime),
+    )
+    activeTexts = []
+    for (const t of textsRaw) {
+      const isLiveGoal = t._key === 'dsh_live_goal'
+      if (!isLiveGoal && isFocusLikeText(t)) {
+        const tt = assetTimeMs(t)
+        const olderThanActive = hasValidTimes && tt > 0 && tt <= maxArchivedTime + 5000 && tt < activePhaseTime
+        const prefixMatchedArchived = archivedMeters.some((m) => {
+          const p = String(m._key || '').replace(/[-_](?:progress|milestones?)$/i, '')
+          return p && p !== m._key && String(t._key || '').startsWith(p)
+        })
+        if (olderThanActive || (prefixMatchedArchived && newerFocusCandidates.length > 0)) {
+          if (!archivedFocus) archivedFocus = t
+          continue
+        }
+      }
+      activeTexts.push(t)
+    }
+  }
+
+  // Layer 3A: suppress manual task sets that heavily overlap with active dsh_live_tasks.
+  const liveTaskSet = activeSets.find((s) => s._key === 'dsh_live_tasks' && Array.isArray(s.value) && s.value.length > 0)
+  if (liveTaskSet) {
+    activeSets = activeSets.filter((s) => {
+      if (s === liveTaskSet) return true
+      if (String(s._key || '').startsWith('mem_')) return true
+      if (isCollectibleLikeSet(s, explicitSetStyle)) return true
+      return !hasHighTaskOverlap(s.value, liveTaskSet.value)
+    })
+  }
+
+  // Layer 3B: deduplicate dsh_live_goal vs manual focus text (prefer newer; tie -> manual curated focus).
+  const liveGoal = activeTexts.find((t) => t._key === 'dsh_live_goal')
+  const manualFocus = activeTexts.find((t) => t._key !== 'dsh_live_goal' && isFocusLikeText(t))
+  if (liveGoal && manualFocus) {
+    const goalMs = assetTimeMs(liveGoal)
+    const manualMs = assetTimeMs(manualFocus)
+    if (goalMs > manualMs) {
+      activeTexts = activeTexts.filter((t) => t !== manualFocus)
+    } else {
+      activeTexts = activeTexts.filter((t) => t !== liveGoal)
+    }
+  }
+
+  return {
+    activeMeters,
+    activeTexts,
+    activeSets,
+    archivedMeters,
+    archivedSets,
+    archivedFocus,
+  }
+}
+
 export function buildProgram(snapshot, options = {}) {
   const opts = options && typeof options === 'object' ? options : {}
   const locale = normalizeLocale(opts.locale || getLocale())
   const tr = (key, vars) => t(key, vars, locale)
-  const labelOf = (a) => humanizeSlugLabel(locText(a && a.label ? a.label : '', locale), locale)
+  const labelOf = (a) => {
+    if (a && a._key === 'dsh_live_progress') return tr('view.live.progressLabel')
+    if (a && a._key === 'dsh_live_tasks') return tr('view.live.tasksLabel')
+    if (a && a._key === 'dsh_live_goal') return tr('view.live.goalLabel')
+    return humanizeSlugLabel(locText(a && a.label ? a.label : '', locale), locale)
+  }
   const readOnly = Boolean(opts.readOnly)
   const isLight = opts.theme === 'light'
   const trackStroke = isLight ? '#E2E6EF' : '#252A34'
@@ -356,14 +558,29 @@ export function buildProgram(snapshot, options = {}) {
     .filter((key) => key.charAt(0) !== '_')
     .map((key) => ({ ...all[key], _key: key }))
 
-  const heading = inferHeading(all, visible, locale)
+  const explicitSetStyle = all._setStyle && typeof all._setStyle.value === 'string' ? all._setStyle.value.trim().toLowerCase() : ''
+  const partitioned = partitionPhasesAndDedupe(visible, explicitSetStyle)
+  const meters = partitioned.activeMeters
+  const texts = partitioned.activeTexts
+  const sets = partitioned.activeSets
+  const archivedMeters = partitioned.archivedMeters
+  const archivedSets = partitioned.archivedSets
+  const archivedFocus = partitioned.archivedFocus
+
+  const activeVisible = visible.filter(
+    (a) =>
+      !archivedMeters.includes(a) &&
+      !archivedSets.includes(a) &&
+      a !== archivedFocus &&
+      !(a.type === 'set' && !sets.includes(a)) &&
+      !(a.type === 'text' && !texts.includes(a)),
+  )
+
+  const heading = inferHeading(all, activeVisible.length > 0 ? activeVisible : visible, locale)
   const panelTone = resolveTone(all._tone && typeof all._tone.value === 'string' ? all._tone.value : heading.tone, 'info', isLight)
 
   const withMax = visible.filter((a) => a.type === 'number' && a.max !== undefined)
-  const meters = visible.filter((a) => a.type === 'progress')
   const plain = visible.filter((a) => a.type === 'number' && a.max === undefined)
-  const texts = visible.filter((a) => a.type === 'text')
-  const sets = visible.filter((a) => a.type === 'set')
   const records = visible.filter((a) => a.type === 'record')
   const series = visible.filter((a) => a.type === 'series')
   const deadlines = visible.filter((a) => a.type === 'deadline')
@@ -446,8 +663,6 @@ export function buildProgram(snapshot, options = {}) {
     if (/控制室|终端|房间|实验室/.test(name)) return 'room'
     return 'lock'
   }
-
-  const explicitSetStyle = all._setStyle && typeof all._setStyle.value === 'string' ? all._setStyle.value.trim().toLowerCase() : ''
 
   const urgentRows = []
   const overviewRows = []
@@ -693,6 +908,62 @@ export function buildProgram(snapshot, options = {}) {
     }
   })
 
+  const extraVars = []
+  if (archivedMeters.length > 0 || archivedSets.length > 0) {
+    const latestArchivedMeter = archivedMeters.reduce(
+      (best, m) => (!best || assetTimeMs(m) >= assetTimeMs(best) ? m : best),
+      null,
+    )
+    const archTitle = latestArchivedMeter
+      ? labelOf(latestArchivedMeter)
+      : labelOf(archivedSets[0])
+    const ratioInner = latestArchivedMeter && latestArchivedMeter.value
+      ? (Number(latestArchivedMeter.value.current) || 0) + ' / ' + (Number(latestArchivedMeter.value.total) || 0)
+      : ''
+    const archRatio = ratioInner
+      ? (locale === 'en' ? ' (' + ratioInner + ')' : '（' + ratioInner + '）')
+      : ''
+    const summaryLabel = tr('view.prevPhase.summary', { title: archTitle, ratio: archRatio })
+    const archItems = []
+    for (const s of archivedSets) {
+      if (Array.isArray(s.value)) {
+        for (const item of s.value) {
+          const parsedItem = parseTaskStatusItem(item)
+          if (parsedItem.text) archItems.push(parsedItem.text)
+        }
+      }
+    }
+    const bodyChildren = []
+    if (archivedFocus && typeof archivedFocus.value === 'string' && archivedFocus.value.trim()) {
+      bodyChildren.push('Caption(' + q(archivedFocus.value.trim()) + ')')
+    }
+    if (archItems.length > 0) {
+      const doneNodes = archItems
+        .slice(0, 8)
+        .map((txt) => 'ListItem(' + q(txt) + ', null, "status:done")')
+      bodyChildren.push('List([' + doneNodes.join(', ') + '], "none")')
+    } else if (latestArchivedMeter) {
+      bodyChildren.push('Caption(' + q(tr('view.prevPhase.completedFallback', { ratio: archRatio || '' })) + ')')
+    }
+    extraVars.push('$prevPhaseOpen = false')
+    const toggleHead =
+      'Pressable([Row([Row([Icon("check-circle", "sm", "muted"), Caption(' +
+      q(summaryLabel) +
+      ')], 1, "center"), Caption($prevPhaseOpen ? ' +
+      q(tr('view.prevPhase.collapse')) +
+      ' : ' +
+      q(tr('view.prevPhase.expand')) +
+      ')], 2, "center", "between")], @Set($prevPhaseOpen, !$prevPhaseOpen), false, 0)'
+    const archBody = 'Col([' + bodyChildren.join(', ') + '], 1)'
+    setRows.push(
+      'Col([Divider(), ' +
+        toggleHead +
+        ', $prevPhaseOpen ? ' +
+        archBody +
+        ' : Col([], 0)], 1)',
+    )
+  }
+
   deadlines.forEach((asset, index) => {
     const rawLabel = asset.label || ''
     const label = q(labelOf(asset))
@@ -829,10 +1100,9 @@ export function buildProgram(snapshot, options = {}) {
   if (setRows.length > 0) buckets.push({ id: setTabLabel, varName: 'tabSet', rows: setRows })
   if (seriesRows.length > 0) buckets.push({ id: tr('view.tab.series'), varName: 'tabSeries', rows: seriesRows })
 
-  const extraVars = []
   const detailItems = [...urgentRows]
 
-  if (visible.length > 5 && buckets.length >= 2) {
+  if (activeVisible.length > 5 && buckets.length >= 2) {
     extraVars.push('$tab = ' + q(buckets[0].id))
     for (const b of buckets) {
       extraVars.push(b.varName + ' = Col([' + b.rows.join(', ') + '], 2)')
@@ -875,7 +1145,12 @@ export function buildProgram(snapshot, options = {}) {
 export function inferHeading(assets, visible, localeArg) {
   const locale = normalizeLocale(localeArg || getLocale())
   const tr = (key, vars) => t(key, vars, locale)
-  const labelOf = (a) => humanizeSlugLabel(locText(a && a.label ? a.label : '', locale), locale)
+  const labelOf = (a) => {
+    if (a && a._key === 'dsh_live_progress') return tr('view.live.progressLabel')
+    if (a && a._key === 'dsh_live_tasks') return tr('view.live.tasksLabel')
+    if (a && a._key === 'dsh_live_goal') return tr('view.live.goalLabel')
+    return humanizeSlugLabel(locText(a && a.label ? a.label : '', locale), locale)
+  }
   const labels = visible.map((a) => a.label || '').join(' ')
   const has = (type) => visible.some((a) => a.type === type)
   const bounded = visible.filter((a) => a.type === 'number' && a.max !== undefined)

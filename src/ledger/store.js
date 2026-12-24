@@ -1092,6 +1092,7 @@ export function openLedger(path) {
         `INSERT INTO events (at, ledger_id, session_id, op_id, request_hash, key, op, before_json, after_json, result_json, note, binding_version, actor_role, actor_preset, source_intent_seq)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ),
+      updateEventResult: db.prepare('UPDATE events SET result_json = ? WHERE session_id = ? AND op_id = ?'),
       history: db.prepare('SELECT * FROM events WHERE ledger_id = ? ORDER BY seq DESC LIMIT ?'),
       intentByOp: db.prepare('SELECT * FROM intents WHERE op_id = ?'),
       insertIntent: db.prepare(
@@ -1227,15 +1228,16 @@ export function openLedger(path) {
   }
 
   function rowToAsset(row) {
-    return {
+    const out = {
       key: row.key,
       type: row.type,
       label: row.label,
       value: parse(row.value_json, null),
-      max: row.max === undefined || row.max === null ? undefined : row.max,
-      tone: row.tone === undefined || row.tone === null ? undefined : row.tone,
       updated: row.updated_at,
     }
+    if (row.max !== undefined && row.max !== null) out.max = row.max
+    if (row.tone !== undefined && row.tone !== null) out.tone = row.tone
+    return out
   }
 
   function snapshotOf(ledgerId) {
@@ -1257,13 +1259,21 @@ export function openLedger(path) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new LedgerError('no-session')
 
     return transaction(() => {
-      const binding = ensureBinding(
-        sessionId,
-        args.defaultLedgerId || 'session:' + sessionId,
-        args.defaultBindingSource || 'default',
-      )
-      const ledgerId = binding.ledgerId
-      const bindingVersion = binding.bindingVersion
+      let ledgerId
+      let bindingVersion
+      if (typeof args.targetLedgerId === 'string' && args.targetLedgerId.length > 0) {
+        ledgerId = args.targetLedgerId
+        stmt.insertLedger.run(ledgerId, now())
+        bindingVersion = getBinding(sessionId).bindingVersion
+      } else {
+        const binding = ensureBinding(
+          sessionId,
+          args.defaultLedgerId || 'session:' + sessionId,
+          args.defaultBindingSource || 'default',
+        )
+        ledgerId = binding.ledgerId
+        bindingVersion = binding.bindingVersion
+      }
 
       if (typeof args.expectedLedgerId === 'string' && args.expectedLedgerId !== ledgerId) {
         throw new LedgerError('binding-changed', {
@@ -1323,10 +1333,23 @@ export function openLedger(path) {
       const current = stmt.asset.get(ledgerId, args.key) || null
       const meta = stmt.ledger.get(ledgerId)
       const revision = meta === undefined ? 0 : meta.revision
+      if (args.skipExistingUnderscore === true && typeof args.key === 'string' && args.key.startsWith('_') && current !== null) {
+        return {
+          ok: true,
+          ledgerId,
+          bindingVersion,
+          revision,
+          changed: [],
+          skipped: true,
+          assets: snapshotOf(ledgerId).assets,
+        }
+      }
+
       const shared = isSharedLedger(ledgerId)
+      const allowOverwrite = args.allowOverwrite === true
       const isIncremental = INCREMENTAL_OPS.has(args.op)
 
-      if (shared && isIncremental && current !== null) {
+      if (shared && !allowOverwrite && isIncremental && current !== null) {
         const labelChanged = typeof args.label === 'string' && args.label.length > 0 && args.label !== current.label
         const maxChanged = finite(args.max) && args.max !== current.max
         const toneChanged = typeof args.tone === 'string' && args.tone.length > 0 && args.tone !== current.tone
@@ -1349,7 +1372,7 @@ export function openLedger(path) {
               ledgerId,
             })
           }
-        } else if (shared) {
+        } else if (shared && !allowOverwrite) {
           if (args.op === 'set' && current === null) {
             /* Atomic insert-if-not-exists inside BEGIN IMMEDIATE is allowed without expectedRevision. */
           } else if (args.op === 'set' && current !== null) {
@@ -1444,6 +1467,211 @@ export function openLedger(path) {
         Number.isInteger(args.sourceIntentSeq) ? args.sourceIntentSeq : null,
       )
 
+      return result
+    })
+  }
+
+  function applyBatch(args) {
+    const sessionId = args.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new LedgerError('no-session')
+    if (!Array.isArray(args.ops) || args.ops.length === 0 || args.ops.length > 20) {
+      throw new LedgerError('invalid-value', {
+        field: 'ops',
+        hint: 'batch ops must be a non-empty array of at most 20 operations',
+      })
+    }
+
+    return transaction(() => {
+      let ledgerId
+      let bindingVersion
+      if (typeof args.targetLedgerId === 'string' && args.targetLedgerId.length > 0) {
+        ledgerId = args.targetLedgerId
+        stmt.insertLedger.run(ledgerId, now())
+        bindingVersion = getBinding(sessionId).bindingVersion
+      } else {
+        const binding = ensureBinding(
+          sessionId,
+          args.defaultLedgerId || 'session:' + sessionId,
+          args.defaultBindingSource || 'default',
+        )
+        ledgerId = binding.ledgerId
+        bindingVersion = binding.bindingVersion
+      }
+
+      if (typeof args.expectedLedgerId === 'string' && args.expectedLedgerId !== ledgerId) {
+        throw new LedgerError('binding-changed', {
+          expectedLedgerId: args.expectedLedgerId,
+          actualLedgerId: ledgerId,
+          actualBindingVersion: bindingVersion,
+        })
+      }
+      if (Number.isInteger(args.expectedBindingVersion) && args.expectedBindingVersion !== bindingVersion) {
+        throw new LedgerError('binding-changed', {
+          expected: args.expectedBindingVersion,
+          actual: bindingVersion,
+          actualLedgerId: ledgerId,
+        })
+      }
+      if (args.readOnly === true) {
+        throw new LedgerError('scope-read-only', {
+          ledgerId,
+          reason: args.readOnlyReason || 'read-only',
+        })
+      }
+      for (const rawOp of args.ops) {
+        if (!rawOp || typeof rawOp !== 'object' || typeof rawOp.key !== 'string' || rawOp.key.length === 0) {
+          throw new LedgerError('invalid-value', { field: 'ops', hint: 'each batch op requires op and non-empty key' })
+        }
+        if (rawOp.op === 'batch') {
+          throw new LedgerError('invalid-value', { field: 'op', got: 'batch', hint: 'nested batch ops are not supported' })
+        }
+        if (args.lockUnderscoreKeys === true && rawOp.key.startsWith('_')) {
+          throw new LedgerError('underscore-locked', { key: rawOp.key, ledgerId })
+        }
+      }
+
+      const batchHash = hash({ batch: true, ledgerId, sessionId, ops: args.ops })
+      const seen = stmt.eventByOp.get(sessionId, args.opId)
+      if (seen) {
+        if (seen.ledger_id !== ledgerId) {
+          throw new LedgerError('binding-changed', {
+            opId: args.opId,
+            expectedLedgerId: seen.ledger_id,
+            actualLedgerId: ledgerId,
+          })
+        }
+        if (seen.request_hash !== batchHash) {
+          throw new LedgerError('opId-conflict', { opId: args.opId, hint: 'same opId with a different payload' })
+        }
+        const replay = parse(seen.result_json, null)
+        if (replay !== null) return Object.assign({}, replay, { replayed: true })
+        throw new LedgerError('opId-conflict', { opId: args.opId, hint: 'stored result unreadable' })
+      }
+
+      const meta = stmt.ledger.get(ledgerId)
+      let revision = meta === undefined ? 0 : meta.revision
+      const shared = isSharedLedger(ledgerId)
+      const allowOverwrite = args.allowOverwrite === true
+      const changed = []
+      const stamp = now()
+      let firstInsertedOpId = null
+
+      if (Number.isInteger(args.expectedRevision) && args.expectedRevision !== revision) {
+        throw new LedgerError('revision-conflict', {
+          expected: args.expectedRevision,
+          actual: revision,
+          ledgerId,
+        })
+      }
+
+      for (let idx = 0; idx < args.ops.length; idx += 1) {
+        const subOp = args.ops[idx]
+        const current = stmt.asset.get(ledgerId, subOp.key) || null
+        if (args.skipExistingUnderscore === true && subOp.key.startsWith('_') && current !== null) {
+          continue
+        }
+        if (subOp.op === 'remove' && current === null) {
+          continue
+        }
+        const isIncremental = INCREMENTAL_OPS.has(subOp.op)
+        if (shared && !allowOverwrite && !Number.isInteger(args.expectedRevision)) {
+          if (isIncremental && current !== null) {
+            const labelChanged = typeof subOp.label === 'string' && subOp.label.length > 0 && subOp.label !== current.label
+            const maxChanged = finite(subOp.max) && subOp.max !== current.max
+            const toneChanged = typeof subOp.tone === 'string' && subOp.tone.length > 0 && subOp.tone !== current.tone
+            if (labelChanged || maxChanged || toneChanged) {
+              throw new LedgerError('revision-required', {
+                key: subOp.key,
+                ledgerId,
+                actualRevision: revision,
+                hint: 'metadata changes on shared ledgers require set with expectedRevision',
+              })
+            }
+          } else if (subOp.op === 'set' && current !== null) {
+            throw new LedgerError(subOp.type !== undefined ? 'key-exists' : 'revision-required', {
+              key: subOp.key,
+              ledgerId,
+              actualRevision: revision,
+            })
+          } else if (subOp.op === 'remove') {
+            throw new LedgerError('revision-required', {
+              key: subOp.key,
+              ledgerId,
+              actualRevision: revision,
+            })
+          }
+        }
+
+        const after = computeAfter(current, subOp)
+        if (after === null) {
+          stmt.drop.run(ledgerId, subOp.key)
+        } else {
+          const type = current ? current.type : subOp.type
+          const label = isIncremental && current
+            ? current.label
+            : typeof subOp.label === 'string' && subOp.label.length > 0
+              ? subOp.label
+              : current
+                ? current.label
+                : subOp.key
+          const nextMax = isIncremental && current
+            ? (finite(current.max) ? current.max : null)
+            : finite(subOp.max)
+              ? subOp.max
+              : current && finite(current.max)
+                ? current.max
+                : null
+          const nextTone = isIncremental && current
+            ? (current.tone || null)
+            : subOp.tone || (current ? current.tone : null)
+          stmt.upsert.run(
+            ledgerId,
+            subOp.key,
+            type,
+            label,
+            JSON.stringify(after),
+            nextMax,
+            nextTone,
+            stamp,
+          )
+        }
+
+        stmt.bump.run(ledgerId)
+        revision += 1
+        if (!changed.includes(subOp.key)) changed.push(subOp.key)
+        const opRowId = firstInsertedOpId === null ? args.opId : args.opId + ':b' + idx
+        const opRowHash = firstInsertedOpId === null ? batchHash : hash({ ledgerId, sessionId, idx, subOp })
+        if (firstInsertedOpId === null) firstInsertedOpId = opRowId
+        stmt.insertEvent.run(
+          stamp,
+          ledgerId,
+          sessionId,
+          opRowId,
+          opRowHash,
+          subOp.key,
+          subOp.op,
+          current ? current.value_json : null,
+          after === null ? null : JSON.stringify(after),
+          '{}',
+          typeof (subOp.note || args.note) === 'string' ? String(subOp.note || args.note).slice(0, 500) : null,
+          bindingVersion,
+          typeof args.actorRole === 'string' ? args.actorRole : null,
+          typeof args.actorPreset === 'string' ? args.actorPreset : null,
+          Number.isInteger(args.sourceIntentSeq) ? args.sourceIntentSeq : null,
+        )
+      }
+
+      const result = {
+        ok: true,
+        ledgerId,
+        bindingVersion,
+        revision,
+        changed,
+        assets: snapshotOf(ledgerId).assets,
+      }
+      if (firstInsertedOpId !== null) {
+        stmt.updateEventResult.run(JSON.stringify(result), sessionId, firstInsertedOpId)
+      }
       return result
     })
   }
@@ -1973,6 +2201,7 @@ export function openLedger(path) {
     snapshot,
     snapshotOf,
     apply,
+    applyBatch,
     settleDeadline,
     history,
     historyOf,

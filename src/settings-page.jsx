@@ -201,6 +201,7 @@ export function SettingsPage(props) {
     globalPresetWhitelist: [],
     lockGlobalUnderscoreKeys: true,
     proactiveAssist: true,
+    autoSyncNativeTasks: true,
     uiDensity: 'balanced',
     devDiagnostics: false,
     memoryBoardEnabled: true,
@@ -907,6 +908,21 @@ export function SettingsPage(props) {
         h('div', null,
           h('div', { className: 'ic-cfg-toggle-title' }, t('settings.proactive.title', undefined, locale)),
           h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.proactive.desc', undefined, locale)))),
+
+      h('label', { className: 'ic-cfg-toggle' },
+        h('input', {
+          type: 'checkbox',
+          checked: settings.autoSyncNativeTasks !== false,
+          disabled: saving,
+          onChange: (e) =>
+            patchSettings(
+              { autoSyncNativeTasks: e.target.checked },
+              t(e.target.checked ? 'settings.autoSyncTasks.onNotice' : 'settings.autoSyncTasks.offNotice', undefined, localeRef.current),
+            ),
+        }),
+        h('div', null,
+          h('div', { className: 'ic-cfg-toggle-title' }, t('settings.autoSyncTasks.title', undefined, locale)),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.autoSyncTasks.desc', undefined, locale)))),
 
       h('div', {
         className: 'ic-cfg-density-group' + (settings.proactiveAssist === false ? ' is-disabled' : ''),

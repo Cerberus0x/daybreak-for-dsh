@@ -165,7 +165,22 @@ function deriveShellMeta(assets, isDark = true, locale = getLocale()) {
     .filter((k) => k.charAt(0) !== '_')
     .map((k) => all[k])
 
-  const prog = visible.find((a) => a && a.type === 'progress')
+  const allProgs = visible.filter((a) => a && a.type === 'progress' && a.value)
+  const prog = allProgs.length > 0
+    ? allProgs.slice().sort((a, b) => {
+        const aTot = Number(a.value.total) || 0
+        const bTot = Number(b.value.total) || 0
+        const aDone = aTot > 0 && (Number(a.value.current) || 0) >= aTot ? 1 : 0
+        const bDone = bTot > 0 && (Number(b.value.current) || 0) >= bTot ? 1 : 0
+        if (aDone !== bDone) return aDone - bDone
+        const aLive = a.key === 'dsh_live_progress' ? 1 : 0
+        const bLive = b.key === 'dsh_live_progress' ? 1 : 0
+        if (aLive !== bLive) return bLive - aLive
+        const aMs = Date.parse(a.updated || '') || 0
+        const bMs = Date.parse(b.updated || '') || 0
+        return bMs - aMs
+      })[0]
+    : null
   const num = visible.find((a) => a && a.type === 'number' && typeof a.max === 'number' && a.max > 0)
 
   let shortVal = visible.length > 0 ? t('panel.sentinel.items', { count: visible.length }, locale) : '—'
@@ -1766,6 +1781,7 @@ body[data-ds-dark-theme] .ic-root .ic-program.dsh-openui,
 .ic-program .iui-list-bullet:not(.iui-timeline):not(.iui-list-wide) > li{grid-template-columns:10px minmax(0,1fr);column-gap:7px;}
 .ic-program .iui-list-bullet .iui-list-marker:empty::before{width:4px;height:4px;background:color-mix(in oklab,var(--ic-accent,var(--iui-faint)) 55%,var(--iui-faint));}
 .ic-program .iui-code{padding:0 3px;border-radius:3px;background:color-mix(in oklab,var(--iui-ink) 5%,transparent);font-size:0.87em;overflow-wrap:anywhere;}
+.ic-program .iui-pressable:has(> .iui-row){padding:5px 8px;margin:0 -8px;border-radius:8px;}
 .ic-program .iui-divider{margin:6px 0;}
 .ic-program > *{max-width:100%}
 @media (forced-colors: active){.ic-panel{outline:1px solid CanvasText}}
