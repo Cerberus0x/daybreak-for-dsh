@@ -1048,7 +1048,7 @@ test('P2-2: uiDensity & devDiagnostics work end-to-end across settings.js, ledge
 
   // 6. v0.1.0 anti-regression & package version
   const pkg = JSON.parse(read('package.json'))
-  assert.match(pkg.version, /^0\.2\.\d+$/)
+  assert.match(pkg.version, /^0\.3\.\d+$/)
   const panelSrc = read('src/panel.jsx')
   assert.ok(panelSrc.includes('width:384px'), 'panel 384px width preserved')
   assert.ok(panelSrc.includes('.ic-launcher.is-vertical{width:38px'), '38px .ic-launcher preserved')
