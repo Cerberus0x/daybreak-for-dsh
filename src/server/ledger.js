@@ -1200,7 +1200,21 @@ export function registerLedger(ctx) {
                   reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'error' })
                 }
               } else {
-                rebuiltRecipientScopes.add(tgtScope)
+                ok = false
+                incompleteReasons.push('missing_source_log')
+                reverieRecent.enqueueDeletePropagation({
+                  scopeKey: tgtScope,
+                  sourceThreadId: bSid,
+                  sourceScopeKey: srcScope,
+                  targetScopeKey: tgtScope,
+                  targetSessionId: bSid,
+                  originSourceId: cur.sourceId,
+                  excludeRanges: mergedWindows,
+                  stage: 'reextract',
+                  lineage: bLineage,
+                  fingerprint: bFingerprint || {},
+                  lastError: 'missing_source_log',
+                })
                 reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'isolated_no_source_log' })
               }
             }
@@ -1296,6 +1310,12 @@ export function registerLedger(ctx) {
             let bHandle = null
             try {
               const bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
+              const effFp =
+                bFp &&
+                ((Array.isArray(bFp.terms) && bFp.terms.length > 0) ||
+                  (Array.isArray(bFp.sidecars) && bFp.sidecars.length > 0))
+                  ? bFp
+                  : r.fingerprint
               const bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
               const qRes = await mempipe.markTaintReextract(tgtScope, tgtSid, true, windows)
               if (!qRes || qRes.ok === false) { rowOk = false; continue }
@@ -1303,20 +1323,25 @@ export function registerLedger(ctx) {
                 bHandle = await sessionPersistence.open(tgtSid, 'read')
               }
               const srcObj = bSession || bHandle
-              if (srcObj) {
-                const resRe = await runCleanReextractToCompletion(srcObj, {
-                  scopeKey: tgtScope,
-                  excludeSeqRanges: windows,
-                })
-                if (!isCleanRebuildComplete(resRe)) { rowOk = false; continue }
+              if (!srcObj) {
+                rowOk = false
+                continue
               }
+              const resRe = await runCleanReextractToCompletion(srcObj, {
+                scopeKey: tgtScope,
+                excludeSeqRanges: windows,
+              })
+              if (!isCleanRebuildComplete(resRe)) { rowOk = false; continue }
               rebuiltAnyScopes.add(tgtScope)
               const bfs = await runDeletePropagationBfs({
                 initialItems: [{
                   sourceScopeKey: tgtScope,
                   sourceId: tgtSid,
-                  lineage: (bLin && bLin.lineage) || [],
-                  fingerprint: bFp,
+                  lineage:
+                    bLin && Array.isArray(bLin.lineage) && bLin.lineage.length > 0
+                      ? bLin.lineage
+                      : r.lineage || [],
+                  fingerprint: effFp,
                 }],
                 deniedSet,
               })
@@ -1357,6 +1382,12 @@ export function registerLedger(ctx) {
         let bHandle = null
         try {
           let bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
+          const effFp =
+            bFp &&
+            ((Array.isArray(bFp.terms) && bFp.terms.length > 0) ||
+              (Array.isArray(bFp.sidecars) && bFp.sidecars.length > 0))
+              ? bFp
+              : r.fingerprint
           let bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
           if (r.stage === 'quarantine') {
             const qRes = await mempipe.markTaintReextract(tgtScope, tgtSid, true, r.excludeRanges)
@@ -1366,20 +1397,24 @@ export function registerLedger(ctx) {
             bHandle = await sessionPersistence.open(tgtSid, 'read')
           }
           const srcObj = bSession || bHandle
-          if (srcObj) {
-            const resRe = await runCleanReextractToCompletion(srcObj, {
-              scopeKey: tgtScope,
-              excludeSeqRanges: r.excludeRanges,
-            })
-            if (!isCleanRebuildComplete(resRe)) continue
+          if (!srcObj) {
+            continue
           }
+          const resRe = await runCleanReextractToCompletion(srcObj, {
+            scopeKey: tgtScope,
+            excludeSeqRanges: r.excludeRanges,
+          })
+          if (!isCleanRebuildComplete(resRe)) continue
           rebuiltAnyScopes.add(tgtScope)
           const bfs = await runDeletePropagationBfs({
             initialItems: [{
               sourceScopeKey: tgtScope,
               sourceId: tgtSid,
-              lineage: (bLin && bLin.lineage) || r.lineage || [],
-              fingerprint: bFp || r.fingerprint,
+              lineage:
+                bLin && Array.isArray(bLin.lineage) && bLin.lineage.length > 0
+                  ? bLin.lineage
+                  : r.lineage || [],
+              fingerprint: effFp,
             }],
             deniedSet,
           })
@@ -3212,12 +3247,16 @@ export function registerLedger(ctx) {
                 if (curSettings.memoryScopeMode === 'session' && coldSid !== callerSid) {
                   return { ok: false, error: 'scope_forbidden', message: 'cold evidence session is outside current session scope' }
                 }
+                const hasAuthorizedScope = Boolean(
+                  effScope && isValidScopeKey(effScope) && effScope !== '_legacy_unassigned',
+                )
                 // #1: Require positive scope ownership before invoking global sessionPersistence.
                 const inScope =
-                  (callerSid && coldSid === callerSid) ||
-                  Boolean(evRes.session_in_scope) ||
-                  (effScope && reverieRecent.listSessionScopes(coldSid).includes(effScope)) ||
-                  (effScope && sessionMatchesScopeHint(coldSid, effScope))
+                  Boolean(callerSid && coldSid === callerSid) ||
+                  (hasAuthorizedScope &&
+                    (evRes.session_in_scope === true ||
+                      reverieRecent.listSessionScopes(coldSid).includes(effScope) ||
+                      sessionMatchesScopeHint(coldSid, effScope)))
                 if (!inScope) {
                   return { ok: false, error: 'scope_forbidden', message: 'cold evidence session is outside authorized scope' }
                 }
@@ -4518,6 +4557,22 @@ export function registerLedger(ctx) {
         try {
           const body = await readJson(req).catch(() => ({}))
           await retryPendingDeletePropagations()
+          const pendingTargetScopes = new Set()
+          for (const p of reverieRecent.listPendingDeletePropagations()) {
+            if (p && p.targetScopeKey && isValidScopeKey(p.targetScopeKey) && p.targetScopeKey !== '_legacy_unassigned') {
+              pendingTargetScopes.add(p.targetScopeKey)
+            }
+            if (
+              p &&
+              p.stage !== 'unresolved_scope' &&
+              p.stage !== 'unresolved_l2_scope' &&
+              p.scopeKey &&
+              isValidScopeKey(p.scopeKey) &&
+              p.scopeKey !== '_legacy_unassigned'
+            ) {
+              pendingTargetScopes.add(p.scopeKey)
+            }
+          }
           const requestedScope = typeof body.scopeKey === 'string' && isValidScopeKey(body.scopeKey.trim())
             ? body.scopeKey.trim()
             : ''
@@ -4543,6 +4598,15 @@ export function registerLedger(ctx) {
           let primaryResult = null
           let primaryScope = ''
           for (const [skey, grpSessions] of groups.entries()) {
+            if (skey && pendingTargetScopes.has(skey)) {
+              const subRes = { ok: false, status: 'skipped', reason: 'delete_propagation_pending', exitCode: 1 }
+              scopeResults[skey] = subRes
+              if (!primaryResult || (!subRes.ok && primaryResult.ok)) {
+                primaryResult = subRes
+                primaryScope = skey
+              }
+              continue
+            }
             const subRes = await mempipe.consolidateNow(grpSessions, { scopeKey: skey })
             scopeResults[skey || 'legacy'] = subRes
             if (!primaryResult || (!subRes.ok && primaryResult.ok)) {
