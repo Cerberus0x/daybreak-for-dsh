@@ -37,7 +37,17 @@ import { fileURLToPath } from 'node:url'
 import { validateCustomEndpointUrl as validateSettingsCustomEndpointUrl } from './settings.js'
 
 const APPROX_BYTES_PER_TOKEN = 4
+const DEFAULT_READ_MAX_TOKENS = 20_000
 const DEBOUNCE_CAPTURE_MS = 3_000
+
+function truncateUtf8SafeRuntime(text, maxBytes) {
+  const str = String(text || '')
+  const buf = Buffer.from(str, 'utf8')
+  if (buf.length <= maxBytes) return { content: str, truncated: false }
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1
+  return { content: buf.slice(0, end).toString('utf8'), truncated: true }
+}
 const MAX_CONTINUATION_WINDOWS = 32
 const MAX_FRAME_BYTES = 4 * 1024 * 1024
 const DEFAULT_READ_TIMEOUT_MS = 15_000
@@ -2764,10 +2774,18 @@ export function createMempipeRuntime({
     return writeWorker.call('rebuild_index', params, resolveLocalWriteConfig)
   }
 
-  async function readColdEvidenceFromPersistence(sessionPersistence, sessionId, targetSeq, { timeoutMs = 5000 } = {}) {
+  async function readColdEvidenceFromPersistence(
+    sessionPersistence,
+    sessionId,
+    targetSeq,
+    { timeoutMs = 5000, maxTokens = DEFAULT_READ_MAX_TOKENS } = {},
+  ) {
     if (!sessionPersistence || typeof sessionPersistence.open !== 'function' || !sessionId || !Number.isInteger(targetSeq)) {
       return { ok: false, provenance_level: 'summary_only', reason: 'persistence_unavailable' }
     }
+    const rawTokens = Number(maxTokens)
+    const effectiveTokens = Number.isFinite(rawTokens) && rawTokens > 0 ? Math.floor(rawTokens) : DEFAULT_READ_MAX_TOKENS
+    const budgetBytes = Math.max(1, effectiveTokens) * APPROX_BYTES_PER_TOKEN
     // RV-032: enforce ONE end-to-end deadline across open(), read(), and bounded close().
     const deadlineMs = Math.max(50, Number(timeoutMs) || 5000)
     const deadlineAt = Date.now() + deadlineMs
@@ -2834,12 +2852,14 @@ export function createMempipeRuntime({
           if (!text.trim()) {
             return { ok: false, provenance_level: 'summary_only', reason: 'empty_event' }
           }
+          const clipped = truncateUtf8SafeRuntime(text, budgetBytes)
           return {
             ok: true,
             session_id: sessionId,
             seq: targetSeq,
             role: (msg && msg.role) || (ev.type === 'user/message' ? 'user' : ev.type === 'tool/result' ? 'tool' : 'assistant'),
-            content: text,
+            content: clipped.content,
+            truncated: clipped.truncated,
             provenance_level: 'raw_event',
           }
         }
@@ -2931,6 +2951,16 @@ export function createMempipeRuntime({
     if (scopeKey) params.scope_key = scopeKey
     if (Array.isArray(excludeSeqRanges) && excludeSeqRanges.length > 0) params.exclude_seq_ranges = excludeSeqRanges
     return writeWorker.call('mark_taint_reextract', params, resolveLocalWriteConfig)
+  }
+
+  async function sealExcludeRanges(scopeKey, threadId, sealRanges = [], sealOpenAt = undefined) {
+    if (!available || !writeWorker || closed || pythonMissing) return { ok: false }
+    if (!threadId) return { ok: false }
+    const params = { thread_id: threadId }
+    if (scopeKey) params.scope_key = scopeKey
+    if (Array.isArray(sealRanges) && sealRanges.length > 0) params.seal_ranges = sealRanges
+    if (Number.isInteger(sealOpenAt)) params.seal_open_at = sealOpenAt
+    return writeWorker.call('seal_taint_exclude_ranges', params, resolveLocalWriteConfig)
   }
 
   async function deleteSession({
@@ -3283,6 +3313,7 @@ export function createMempipeRuntime({
     extractDeleteFingerprint,
     findL2TaintedSessions,
     markTaintReextract,
+    sealExcludeRanges,
     deleteSession,
     reextractClean,
     migrateV022,

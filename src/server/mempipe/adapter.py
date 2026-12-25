@@ -179,6 +179,7 @@ def from_dsh_v4_events(
     last_event_seq = 0
     items: list[dict[str, Any]] = []
     memory_call_ids: set[str] = set()
+    sealed_exclude_ranges: list[list[int]] = []
 
     for idx, ev in enumerate(events or []):
         if not isinstance(ev, dict):
@@ -212,9 +213,35 @@ def from_dsh_v4_events(
         real_seq: int | None = raw_seq if has_real_seq else None
         ev_seq = real_seq if real_seq is not None else (idx + 1)
 
+        if etype in ("user/message", "tool/result"):
+            msg_chk = data.get("message") if isinstance(data.get("message"), dict) else data
+            src_chk = data.get("source") if isinstance(data.get("source"), dict) else (
+                msg_chk.get("source") if isinstance(msg_chk.get("source"), dict) else {}
+            )
+            if src_chk.get("removed") is True and real_seq is not None:
+                src_seqs = ev.get("sourceEventSeqs")
+                if not isinstance(src_seqs, list):
+                    src_seqs = data.get("sourceEventSeqs") if isinstance(data.get("sourceEventSeqs"), list) else []
+                for old_s in src_seqs:
+                    if isinstance(old_s, int) and not isinstance(old_s, bool) and old_s <= real_seq:
+                        sealed_exclude_ranges.append([old_s, real_seq])
+                sop = ev.get("surfaceOp") if isinstance(ev.get("surfaceOp"), dict) else (
+                    data.get("surfaceOp") if isinstance(data.get("surfaceOp"), dict) else {}
+                )
+                sop_start = sop.get("startSeq")
+                if isinstance(sop_start, int) and not isinstance(sop_start, bool) and sop_start <= real_seq:
+                    sealed_exclude_ranges.append([sop_start, real_seq])
+                if ev_ms and ev_ms > last_ts_ms:
+                    last_ts_ms = ev_ms
+                if ev_seq > last_event_seq:
+                    last_event_seq = ev_seq
+                continue
+
         if etype == "user/message":
             msg = data.get("message") if isinstance(data.get("message"), dict) else data
-            source = msg.get("source") if isinstance(msg.get("source"), dict) else {}
+            source = data.get("source") if isinstance(data.get("source"), dict) else (
+                msg.get("source") if isinstance(msg.get("source"), dict) else {}
+            )
             kind = source.get("kind")
             if kind and kind != "user":
                 continue
@@ -338,7 +365,7 @@ def from_dsh_v4_events(
     last_ts = last_ts_ms // 1000
     if not resolved_tid:
         resolved_tid = "dsh-unknown"
-    return {
+    out_payload: dict[str, Any] = {
         "thread_id": resolved_tid,
         "cwd": resolved_cwd,
         "updated_at": last_ts,
@@ -346,6 +373,9 @@ def from_dsh_v4_events(
         "last_event_seq": last_event_seq,
         "items": items,
     }
+    if sealed_exclude_ranges:
+        out_payload["sealed_exclude_ranges"] = sealed_exclude_ranges
+    return out_payload
 
 
 def _decompress_zstd_bytes(p: Path) -> bytes:

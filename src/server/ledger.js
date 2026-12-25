@@ -30,9 +30,11 @@ import { buildCrossProjectProfile } from './reverie-profile.js'
 import {
   buildNoticeMessage,
   buildWorkspaceMappings,
+  createMigrationScheduler,
   createReverieRecent,
   detectUpgradeBaseline,
   extractUserMessageText,
+  findThreadScopesOnDisk,
   isEpochTainted,
   isHumanUserMessageEvent,
   isValidScopeKey,
@@ -499,9 +501,8 @@ export function registerLedger(ctx) {
   let llmService = null
   let toolsSub = null
   let memoryToolDisposers = []
-  let migrationState = 'idle' // 'idle' | 'running' | 'awaiting_workspace_registry' | 'completed' | 'failed_retryable'
-  let migrationNextRetryAt = 0
-  let migrationFallbackTimer = null
+  const reconstructedSessions = new WeakSet()
+  let retryPendingInFlight = false
   let cachedLegacyUnassignedCount = 0
   let cachedLegacyUnassignedAt = 0
   let legacyCountInFlight = null
@@ -700,6 +701,543 @@ export function registerLedger(ctx) {
     }
   }
 
+  async function resolveTaintedLineageByScope(scopeKeys = [], deniedSet = null) {
+    const map = new Map()
+    const unique = Array.from(new Set((scopeKeys || []).filter((k) => isValidScopeKey(k))))
+    for (const sk of unique) {
+      const lin = await resolveTaintedL2LineageForScope(sk, deniedSet)
+      map.set(sk, lin)
+    }
+    return map
+  }
+
+  async function sweepSessionTaintedDeliveries(
+    session,
+    {
+      sessionId = '',
+      scopeKey = '',
+      reason = 'memory_removed',
+      forceReconstruct = false,
+      decisionMessages = null,
+      extraDeniedIds = null,
+      overrideLineageByScope = null,
+    } = {},
+  ) {
+    const sid = sessionId || (session && (session.id || (session.header && session.header.id))) || ''
+    if (!sid || !reverieRecent.available) return { swept: 0, decisionMessages }
+    if (session && (forceReconstruct || !reconstructedSessions.has(session) || !reverieRecent.getTrackedL2State(sid))) {
+      await reverieRecent.reconstructSessionTracking(session, scopeKey)
+      reconstructedSessions.add(session)
+    }
+    if (!session || reverieRecent.isCompacting(sid)) {
+      return { swept: 0, decisionMessages }
+    }
+    const deniedIds = reverieRecent.listDeniedIds('session')
+    const deniedSet = new Set(deniedIds)
+    if (extraDeniedIds) {
+      for (const id of extraDeniedIds) deniedSet.add(id)
+    }
+    const activeScopes = reverieRecent.listActiveDeliveryScopesForSession(sid)
+    const allScopes = Array.from(new Set([...(isValidScopeKey(scopeKey) ? [scopeKey] : []), ...activeScopes]))
+    const taintedLineageByScope = await resolveTaintedLineageByScope(allScopes, deniedSet)
+    if (overrideLineageByScope instanceof Map) {
+      for (const [k, v] of overrideLineageByScope.entries()) {
+        if (!isValidScopeKey(k) || !Array.isArray(v)) continue
+        const cur = taintedLineageByScope.get(k) || []
+        taintedLineageByScope.set(k, [...cur, ...v])
+      }
+    }
+    const sweepSeqs = reverieRecent.getSeqsToSweepForSession(sid, {
+      deniedIds: deniedSet,
+      taintedLineageByScope,
+      scopeKey,
+    })
+    if (sweepSeqs.length === 0) return { swept: 0, decisionMessages }
+
+    const replacedOldEvs = []
+    const applied = await reverieRecent.applySurfaceReplacesAsync(session, sweepSeqs, {
+      sessionStore,
+      reason,
+      onReplaced({ oldSeq, newSeq, oldEv }) {
+        if (oldEv) replacedOldEvs.push(oldEv)
+        if (mempipe.available && isValidScopeKey(scopeKey) && Number.isInteger(oldSeq) && Number.isInteger(newSeq)) {
+          void mempipe.sealExcludeRanges(scopeKey, sid, [[oldSeq, newSeq]]).catch(() => {})
+        }
+      },
+    })
+
+    let nextMessages = decisionMessages
+    if (applied > 0 && Array.isArray(decisionMessages) && replacedOldEvs.length > 0) {
+      const sweptTexts = new Set(
+        replacedOldEvs
+          .map((ev) => extractTextFromMessageObject((ev && ev.data && ev.data.message) || (ev && ev.data)))
+          .map((t) => t.trim())
+          .filter(Boolean),
+      )
+      const sweptSrcs = new Set(
+        replacedOldEvs
+          .map((ev) => {
+            const s = (ev && ev.data && ev.data.source) || (ev && ev.data && ev.data.message && ev.data.message.source) || null
+            return s ? `${s.kind || ''}|${s.scopeKey || ''}|${s.l2Epoch || ''}|${s.pubDigest || ''}|${s.profileDigest || ''}|${s.digest || ''}` : ''
+          })
+          .filter(Boolean),
+      )
+      nextMessages = decisionMessages.map((msg) => {
+        if (!msg || typeof msg !== 'object') return msg
+        const src = msg.source || null
+        if (!src || src.removed === true) return msg
+        const srcSig = `${src.kind || ''}|${src.scopeKey || ''}|${src.l2Epoch || ''}|${src.pubDigest || ''}|${src.profileDigest || ''}|${src.digest || ''}`
+        const msgText = extractTextFromMessageObject(msg).trim()
+        const isMemoryKind =
+          src.kind === 'reverie-memory' ||
+          src.kind === 'reverie-profile' ||
+          src.kind === 'reverie-recent'
+        if ((isMemoryKind && sweptSrcs.has(srcSig)) || (msgText && sweptTexts.has(msgText))) {
+          return Object.assign({}, msg, {
+            content: [{ type: 'text', text: '[memory removed]' }],
+            source: Object.assign({}, src, { removed: true, removalReason: reason }),
+          })
+        }
+        return msg
+      })
+    }
+    return { swept: applied, decisionMessages: nextMessages }
+  }
+
+  async function resolveRecipientScopeKeysAsync(targetSid, recordedTargetScopes = []) {
+    const out = new Set()
+    for (const sk of recordedTargetScopes || []) {
+      if (isValidScopeKey(sk) && sk !== '_legacy_unassigned') out.add(sk)
+    }
+    const live = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(targetSid) : null
+    if (live) {
+      const liveInfo = resolveSessionScopeInfo(targetSid, live)
+      if (isValidScopeKey(liveInfo.scopeKey) && liveInfo.scopeKey !== '_legacy_unassigned') {
+        out.add(liveInfo.scopeKey)
+      }
+    }
+    for (const sk of reverieRecent.listSessionScopes(targetSid)) {
+      if (isValidScopeKey(sk) && sk !== '_legacy_unassigned') out.add(sk)
+    }
+    if (out.size === 0) {
+      for (const sk of findThreadScopesOnDisk(mempipe.nextRootDir(), targetSid)) {
+        if (isValidScopeKey(sk) && sk !== '_legacy_unassigned') out.add(sk)
+      }
+    }
+    if (out.size === 0 && sessionPersistence && typeof sessionPersistence.open === 'function') {
+      let handle = null
+      try {
+        handle = await sessionPersistence.open(targetSid, 'read').catch(() => null)
+        if (handle) {
+          let cwd = handle.header && typeof handle.header.cwd === 'string' ? handle.header.cwd.trim() : ''
+          if (!cwd && typeof handle.read === 'function') {
+            const first = await handle.read(0, 5).catch(() => null)
+            const evs = first && Array.isArray(first.events) ? first.events : []
+            for (const ev of evs) {
+              if (ev && ev.type === 'session' && typeof ev.cwd === 'string' && ev.cwd.trim()) {
+                cwd = ev.cwd.trim()
+                break
+              }
+              if (ev && ev.data && typeof ev.data.cwd === 'string' && ev.data.cwd.trim()) {
+                cwd = ev.data.cwd.trim()
+                break
+              }
+            }
+          }
+          if (cwd) {
+            const info = resolveScopeKey({ sessionId: targetSid, session: { header: { cwd } }, workspaceRegistry })
+            if (isValidScopeKey(info.scopeKey) && info.scopeKey !== '_legacy_unassigned') out.add(info.scopeKey)
+          }
+        }
+      } finally {
+        if (handle && typeof handle.close === 'function') {
+          await handle.close().catch(() => {})
+        }
+      }
+    }
+    return Array.from(out)
+  }
+
+  async function runDeletePropagationBfs({
+    initialItems = [],
+    rootDeniedId = '',
+    deniedSet,
+    allTainted = new Set(),
+    reextracted = [],
+    incompleteReasons = [],
+  }) {
+    let ok = true
+    const visitedPairs = new Set()
+    const queue = initialItems.slice()
+    while (queue.length > 0) {
+      const cur = queue.shift()
+      const srcScope = cur.sourceScopeKey
+      if (!isValidScopeKey(srcScope)) continue
+      const directPairs = reverieRecent.findDirectTaintedTargetsWithScopes(srcScope, cur.sourceId)
+      const l2Pairs = reverieRecent.findActiveL2RecipientsForLineageWithScopes(srcScope, cur.lineage)
+      const l2CandidateIds = Array.from(new Set(l2Pairs.map((p) => p.targetSessionId)))
+      let l2TaintedIds = new Set()
+      if (l2CandidateIds.length > 0) {
+        try {
+          const l2TaintedRes = await mempipe.findL2TaintedSessions(
+            srcScope,
+            cur.sourceId,
+            cur.fingerprint,
+            Array.from(new Set([cur.sourceId, ...directPairs.map((p) => p.targetSessionId)])),
+            l2CandidateIds,
+          )
+          l2TaintedIds = new Set(
+            l2TaintedRes && Array.isArray(l2TaintedRes.tainted_session_ids)
+              ? l2TaintedRes.tainted_session_ids
+              : [],
+          )
+        } catch (screenErr) {
+          ok = false
+          incompleteReasons.push('tier2_screening_failed')
+          reverieRecent.enqueueDeletePropagation({
+            scopeKey: srcScope,
+            sourceThreadId: cur.sourceId,
+            sourceScopeKey: srcScope,
+            targetScopeKey: '',
+            targetSessionId: '',
+            excludeRanges: [],
+            stage: 'propagate',
+            lineage: cur.lineage,
+            fingerprint: cur.fingerprint || {},
+            lastError: safeErrorCode(screenErr, 'tier2_screening_failed'),
+          })
+        }
+      }
+
+      // Sweep active sessions whose nodes reference this source or tainted L2 lineage.
+      for (const s of listActiveSessions()) {
+        if (!s || typeof s.id !== 'string') continue
+        const sScope = resolveSessionScopeInfo(s.id, s).scopeKey
+        await sweepSessionTaintedDeliveries(s, {
+          sessionId: s.id,
+          scopeKey: sScope,
+          reason: 'memory_deleted',
+          extraDeniedIds: new Set([...deniedSet, cur.sourceId]),
+          overrideLineageByScope: new Map([[srcScope, cur.lineage || []]]),
+        })
+        if (rootDeniedId && cur.sourceId === rootDeniedId) {
+          reverieRecent.setLastL1Digest(s.id, '')
+        }
+      }
+
+      const recordedByTarget = new Map()
+      const addRecorded = (sid, tgtScope) => {
+        if (!sid) return
+        if (!recordedByTarget.has(sid)) recordedByTarget.set(sid, new Set())
+        if (isValidScopeKey(tgtScope) && tgtScope !== '_legacy_unassigned') {
+          recordedByTarget.get(sid).add(tgtScope)
+        }
+      }
+      for (const p of directPairs) addRecorded(p.targetSessionId, p.targetScopeKey)
+      for (const p of l2Pairs) {
+        if (l2TaintedIds.has(p.targetSessionId)) addRecorded(p.targetSessionId, p.targetScopeKey)
+      }
+
+      for (const [bSid, recScopes] of recordedByTarget.entries()) {
+        if (deniedSet.has(bSid)) continue
+        const tgtScopes = await resolveRecipientScopeKeysAsync(bSid, Array.from(recScopes))
+        if (tgtScopes.length === 0) {
+          ok = false
+          incompleteReasons.push('unresolved_recipient_scope')
+          reverieRecent.enqueueDeletePropagation({
+            scopeKey: srcScope,
+            sourceThreadId: bSid,
+            sourceScopeKey: srcScope,
+            targetScopeKey: '',
+            targetSessionId: bSid,
+            excludeRanges: [],
+            stage: 'unresolved_scope',
+            lineage: cur.lineage || [],
+            fingerprint: cur.fingerprint || {},
+            lastError: 'unresolved_recipient_scope',
+          })
+          continue
+        }
+        allTainted.add(bSid)
+        const directWindows = reverieRecent.getTaintWindowsForTarget(bSid, cur.sourceId, srcScope)
+        const l2Windows = reverieRecent.getL2TaintWindowsForTarget(bSid, cur.lineage, srcScope)
+        const windows = [...directWindows, ...l2Windows]
+
+        for (const tgtScope of tgtScopes) {
+          const pairKey = tgtScope + '|' + bSid
+          if (visitedPairs.has(pairKey)) continue
+          visitedPairs.add(pairKey)
+
+          // Capture B's fingerprint & lineage strictly from recipient's own DB BEFORE quarantine.
+          let bFingerprint = null
+          let bLineage = []
+          try {
+            bFingerprint = await mempipe.extractDeleteFingerprint(tgtScope, bSid)
+            const bLinRes = await mempipe.queryAffectedL2Epochs(tgtScope, [bSid])
+            bLineage = bLinRes && Array.isArray(bLinRes.lineage) ? bLinRes.lineage : []
+          } catch {
+            /* continue with empty fingerprint */
+          }
+
+          try {
+            const qRes = await mempipe.markTaintReextract(tgtScope, bSid, true, windows)
+            if (!qRes || qRes.ok === false) {
+              ok = false
+              incompleteReasons.push('quarantine_failed')
+              reverieRecent.enqueueDeletePropagation({
+                scopeKey: tgtScope,
+                sourceThreadId: bSid,
+                sourceScopeKey: srcScope,
+                targetScopeKey: tgtScope,
+                targetSessionId: bSid,
+                excludeRanges: windows,
+                stage: 'quarantine',
+                lineage: bLineage,
+                fingerprint: bFingerprint || {},
+                lastError: (qRes && qRes.index_error) || 'quarantine_failed',
+              })
+              continue
+            }
+          } catch (qErr) {
+            ok = false
+            incompleteReasons.push('quarantine_failed')
+            reverieRecent.enqueueDeletePropagation({
+              scopeKey: tgtScope,
+              sourceThreadId: bSid,
+              sourceScopeKey: srcScope,
+              targetScopeKey: tgtScope,
+              targetSessionId: bSid,
+              excludeRanges: windows,
+              stage: 'quarantine',
+              lineage: bLineage,
+              fingerprint: bFingerprint || {},
+              lastError: safeErrorCode(qErr, 'quarantine_failed'),
+            })
+            continue
+          }
+
+          const bSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(bSid) : null
+          let bHandle = null
+          let openErr = null
+          try {
+            if (!bSession && sessionPersistence && typeof sessionPersistence.open === 'function') {
+              try {
+                bHandle = await sessionPersistence.open(bSid, 'read')
+              } catch (err) {
+                openErr = err
+              }
+            }
+            if (openErr) {
+              ok = false
+              incompleteReasons.push('source_open_failed')
+              reverieRecent.enqueueDeletePropagation({
+                scopeKey: tgtScope,
+                sourceThreadId: bSid,
+                sourceScopeKey: srcScope,
+                targetScopeKey: tgtScope,
+                targetSessionId: bSid,
+                excludeRanges: windows,
+                stage: 'reextract',
+                lineage: bLineage,
+                fingerprint: bFingerprint || {},
+                lastError: safeErrorCode(openErr, 'source_open_failed'),
+              })
+              reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'open_failed' })
+            } else {
+              const sourceObj = bSession || bHandle
+              if (sourceObj) {
+                try {
+                  const resRe = await mempipe.reextractClean(sourceObj, {
+                    scopeKey: tgtScope,
+                    excludeSeqRanges: windows,
+                  })
+                  const outcome = (resRe && resRe.outcome) || 'unknown'
+                  reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome })
+                  if (outcome === 'error' || outcome === 'skipped-unavailable') {
+                    ok = false
+                    incompleteReasons.push('reextract_failed')
+                    reverieRecent.enqueueDeletePropagation({
+                      scopeKey: tgtScope,
+                      sourceThreadId: bSid,
+                      sourceScopeKey: srcScope,
+                      targetScopeKey: tgtScope,
+                      targetSessionId: bSid,
+                      excludeRanges: windows,
+                      stage: 'reextract',
+                      lineage: bLineage,
+                      fingerprint: bFingerprint || {},
+                      lastError: outcome,
+                    })
+                  }
+                } catch (reErr) {
+                  ok = false
+                  incompleteReasons.push('reextract_failed')
+                  reverieRecent.enqueueDeletePropagation({
+                    scopeKey: tgtScope,
+                    sourceThreadId: bSid,
+                    sourceScopeKey: srcScope,
+                    targetScopeKey: tgtScope,
+                    targetSessionId: bSid,
+                    excludeRanges: windows,
+                    stage: 'reextract',
+                    lineage: bLineage,
+                    fingerprint: bFingerprint || {},
+                    lastError: safeErrorCode(reErr, 'reextract_failed'),
+                  })
+                  reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'error' })
+                }
+              } else {
+                reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'isolated_no_source_log' })
+              }
+            }
+          } finally {
+            if (bHandle && typeof bHandle.close === 'function') {
+              await bHandle.close().catch(() => {})
+            }
+          }
+
+          queue.push({
+            sourceScopeKey: tgtScope,
+            sourceId: bSid,
+            lineage: bLineage,
+            fingerprint: bFingerprint,
+          })
+        }
+      }
+    }
+    return { ok }
+  }
+
+  async function retryPendingDeletePropagations({ sessionId = '' } = {}) {
+    if (retryPendingInFlight || !mempipe.available || !reverieRecent.available) {
+      return { ok: true, retried: 0, remaining: 0 }
+    }
+    const allPending = reverieRecent.listPendingDeletePropagations()
+    if (allPending.length === 0) return { ok: true, retried: 0, remaining: 0 }
+    const rows = sessionId
+      ? allPending.filter(
+          (r) =>
+            r.targetSessionId === sessionId ||
+            r.sourceThreadId === sessionId ||
+            r.stage === 'unresolved_scope',
+        )
+      : allPending
+    if (rows.length === 0) return { ok: true, retried: 0, remaining: allPending.length }
+
+    retryPendingInFlight = true
+    let retried = 0
+    const deniedSet = new Set(reverieRecent.listDeniedIds('session'))
+    try {
+      for (const r of rows) {
+        if (r.stage === 'unresolved_scope') {
+          const tgtSid = r.targetSessionId || r.sourceThreadId
+          const scopes = await resolveRecipientScopeKeysAsync(tgtSid, r.targetScopeKey ? [r.targetScopeKey] : [])
+          if (scopes.length === 0) continue
+          retried += 1
+          let rowOk = true
+          for (const tgtScope of scopes) {
+            const windows = [
+              ...reverieRecent.getTaintWindowsForTarget(tgtSid, r.sourceThreadId, r.sourceScopeKey),
+              ...reverieRecent.getL2TaintWindowsForTarget(tgtSid, r.lineage, r.sourceScopeKey),
+              ...(Array.isArray(r.excludeRanges) ? r.excludeRanges : []),
+            ]
+            const bSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(tgtSid) : null
+            let bHandle = null
+            try {
+              const qRes = await mempipe.markTaintReextract(tgtScope, tgtSid, true, windows)
+              if (!qRes || qRes.ok === false) { rowOk = false; continue }
+              if (!bSession && sessionPersistence && typeof sessionPersistence.open === 'function') {
+                bHandle = await sessionPersistence.open(tgtSid, 'read')
+              }
+              const srcObj = bSession || bHandle
+              if (srcObj) {
+                const resRe = await mempipe.reextractClean(srcObj, { scopeKey: tgtScope, excludeSeqRanges: windows })
+                if (!resRe || resRe.outcome === 'error' || resRe.outcome === 'skipped-unavailable') { rowOk = false; continue }
+              }
+              const bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
+              const bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
+              const bfs = await runDeletePropagationBfs({
+                initialItems: [{
+                  sourceScopeKey: tgtScope,
+                  sourceId: tgtSid,
+                  lineage: (bLin && bLin.lineage) || [],
+                  fingerprint: bFp,
+                }],
+                deniedSet,
+              })
+              if (!bfs.ok) rowOk = false
+            } catch {
+              rowOk = false
+            } finally {
+              if (bHandle && typeof bHandle.close === 'function') await bHandle.close().catch(() => {})
+            }
+          }
+          if (rowOk) reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
+          continue
+        }
+
+        if (r.stage === 'propagate') {
+          retried += 1
+          const bfs = await runDeletePropagationBfs({
+            initialItems: [{
+              sourceScopeKey: r.sourceScopeKey || r.scopeKey,
+              sourceId: r.sourceThreadId,
+              lineage: r.lineage,
+              fingerprint: r.fingerprint,
+            }],
+            deniedSet,
+          })
+          if (bfs.ok) reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
+          continue
+        }
+
+        // stage === 'quarantine' | 'reextract'
+        const tgtScope = r.targetScopeKey || r.scopeKey
+        const tgtSid = r.targetSessionId || r.sourceThreadId
+        if (!isValidScopeKey(tgtScope) || tgtScope === '_legacy_unassigned' || !tgtSid) continue
+        retried += 1
+        const bSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(tgtSid) : null
+        let bHandle = null
+        try {
+          if (r.stage === 'quarantine') {
+            const qRes = await mempipe.markTaintReextract(tgtScope, tgtSid, true, r.excludeRanges)
+            if (!qRes || qRes.ok === false) continue
+          }
+          if (!bSession && sessionPersistence && typeof sessionPersistence.open === 'function') {
+            bHandle = await sessionPersistence.open(tgtSid, 'read')
+          }
+          const srcObj = bSession || bHandle
+          if (srcObj) {
+            const resRe = await mempipe.reextractClean(srcObj, {
+              scopeKey: tgtScope,
+              excludeSeqRanges: r.excludeRanges,
+            })
+            if (!resRe || resRe.outcome === 'error' || resRe.outcome === 'skipped-unavailable') continue
+          }
+          const bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
+          const bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
+          const bfs = await runDeletePropagationBfs({
+            initialItems: [{
+              sourceScopeKey: tgtScope,
+              sourceId: tgtSid,
+              lineage: (bLin && bLin.lineage) || r.lineage || [],
+              fingerprint: bFp || r.fingerprint,
+            }],
+            deniedSet,
+          })
+          if (bfs.ok) reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
+        } catch {
+          /* keep pending for subsequent retry */
+        } finally {
+          if (bHandle && typeof bHandle.close === 'function') await bHandle.close().catch(() => {})
+        }
+      }
+      return { ok: true, retried, remaining: reverieRecent.listPendingDeletePropagations().length }
+    } finally {
+      retryPendingInFlight = false
+    }
+  }
+
   async function handleFactEffectsInvalidation(scopeKey, factEffects) {
     if (!factEffects || !reverieRecent.available || !mempipe.available) return
     const retracted = Array.isArray(factEffects.retracted) ? factEffects.retracted : []
@@ -723,86 +1261,56 @@ export function registerLedger(ctx) {
     void mempipe.triggerConsolidate({ scopeKey })
   }
 
-  function scheduleBackgroundMigration({ allowWithoutRegistry = false } = {}) {
-    if (!mempipe.available || !reverieRecent.available) return
-    if (migrationState === 'running' || migrationState === 'completed') return
-    if (migrationState === 'awaiting_workspace_registry' && workspaceRegistry === null) return
-    if (migrationState === 'failed_retryable' && Date.now() < migrationNextRetryAt) return
-    const legacyDb = join(memoryHomePath(), 'memories_v2_1.sqlite')
-    const legacyUnassignedDb = join(mempipe.nextRootDir(), 'scopes', '_legacy_unassigned', 'memories_v2_1.sqlite')
-    if (!existsSync(legacyDb) && !existsSync(legacyUnassignedDb)) {
-      if (workspaceRegistry !== null) migrationState = 'completed'
-      return
-    }
-    const settings = loadPluginSettings()
-    if (settings.memoryBoardEnabled === false) return
-    if (workspaceRegistry === null && !allowWithoutRegistry) {
-      if (migrationFallbackTimer === null && migrationState === 'idle') {
-        migrationFallbackTimer = setTimeout(() => {
-          migrationFallbackTimer = null
-          if (workspaceRegistry === null) {
-            scheduleBackgroundMigration({ allowWithoutRegistry: true })
-          }
-        }, 8_000)
-        if (typeof migrationFallbackTimer.unref === 'function') migrationFallbackTimer.unref()
+  const migrationScheduler = createMigrationScheduler({
+    isAvailable: () => Boolean(mempipe.available && reverieRecent.available),
+    isEnabled: () => loadPluginSettings().memoryBoardEnabled !== false,
+    hasMigrationWork: () => {
+      const legacyDb = join(memoryHomePath(), 'memories_v2_1.sqlite')
+      const legacyUnassignedDb = join(mempipe.nextRootDir(), 'scopes', '_legacy_unassigned', 'memories_v2_1.sqlite')
+      return existsSync(legacyDb) || existsSync(legacyUnassignedDb)
+    },
+    getRegistry: () => workspaceRegistry,
+    buildInputs: async (activeReg) => {
+      const workspaceMappings = buildWorkspaceMappings(activeReg)
+      const sessionCwds = {}
+      for (const s of listActiveSessions()) {
+        if (!s || typeof s.id !== 'string') continue
+        const tracked = await hydrateSessionWorkspaceRoot(s)
+        const cwd = tracked || (s.header && typeof s.header.cwd === 'string' ? s.header.cwd : '')
+        if (cwd) sessionCwds[s.id] = cwd
       }
-      return
-    }
-    if (migrationFallbackTimer !== null) {
-      clearTimeout(migrationFallbackTimer)
-      migrationFallbackTimer = null
-    }
-    const hadRegistry = workspaceRegistry !== null
-    // RV-037: retryable state machine; never latch completion before succeeding with workspaceRegistry.
-    migrationState = 'running'
-    queueMicrotask(async () => {
-      try {
-        const freshSettings = loadPluginSettings()
-        if (freshSettings.memoryBoardEnabled === false) {
-          migrationState = 'idle'
-          return
-        }
-        const workspaceMappings = buildWorkspaceMappings(workspaceRegistry)
-        const sessionCwds = {}
-        for (const s of listActiveSessions()) {
-          if (!s || typeof s.id !== 'string') continue
-          const tracked = await hydrateSessionWorkspaceRoot(s)
-          const cwd = tracked || (s.header && typeof s.header.cwd === 'string' ? s.header.cwd : '')
-          if (cwd) sessionCwds[s.id] = cwd
-        }
-        const rawRb = reverieRecent.getMeta('last_rollback_at_ms', '')
-        const lastRollbackAtMs = rawRb && /^\d+$/.test(rawRb) ? Number(rawRb) : null
-        const claimedMap = reverieRecent.getLegacyClaimMap()
-        const res = await mempipe.migrateV022({
-          workspaceMappings,
-          sessionCwds,
-          deniedIds: reverieRecent.listDeniedIds('session'),
-          claimedMap,
-          lastRollbackAtMs,
-        })
-        if (res && res.ok) {
-          migrationState = hadRegistry ? 'completed' : 'awaiting_workspace_registry'
-          invalidateLegacyUnassignedCache()
-          if (Array.isArray(res.pre_v030_thread_ids) && res.pre_v030_thread_ids.length > 0) {
-            reverieRecent.addPreV030ThreadIds(res.pre_v030_thread_ids)
-          }
-          if (res.scopes && typeof res.scopes === 'object') {
-            for (const skey of Object.keys(res.scopes)) {
-              if (skey && skey !== '_legacy_unassigned') {
-                void mempipe.triggerConsolidate({ scopeKey: skey })
-              }
-            }
-          }
-        } else {
-          migrationState = 'failed_retryable'
-          migrationNextRetryAt = Date.now() + 15_000
-        }
-      } catch (err) {
-        migrationState = 'failed_retryable'
-        migrationNextRetryAt = Date.now() + 15_000
-        noteLine('migrate_v022 background warning: ' + safeErrorCode(err, 'migrate_error'))
+      const rawRb = reverieRecent.getMeta('last_rollback_at_ms', '')
+      const lastRollbackAtMs = rawRb && /^\d+$/.test(rawRb) ? Number(rawRb) : null
+      const claimedMap = reverieRecent.getLegacyClaimMap()
+      return {
+        workspaceMappings,
+        sessionCwds,
+        deniedIds: reverieRecent.listDeniedIds('session'),
+        claimedMap,
+        lastRollbackAtMs,
       }
-    })
+    },
+    runMigrate: (inputs) => mempipe.migrateV022(inputs),
+    onSuccess: (res) => {
+      invalidateLegacyUnassignedCache()
+      if (Array.isArray(res.pre_v030_thread_ids) && res.pre_v030_thread_ids.length > 0) {
+        reverieRecent.addPreV030ThreadIds(res.pre_v030_thread_ids)
+      }
+      if (res.scopes && typeof res.scopes === 'object') {
+        for (const skey of Object.keys(res.scopes)) {
+          if (skey && skey !== '_legacy_unassigned') {
+            void mempipe.triggerConsolidate({ scopeKey: skey })
+          }
+        }
+      }
+    },
+    onError: (err) => {
+      noteLine('migrate_v022 background warning: ' + safeErrorCode(err, 'migrate_error'))
+    },
+  })
+
+  function scheduleBackgroundMigration(opts) {
+    migrationScheduler.schedule(opts)
   }
 
   initUpgradeConsentBaseline()
@@ -811,10 +1319,7 @@ export function registerLedger(ctx) {
     try {
       ctx.effect(
         () => async () => {
-          if (migrationFallbackTimer !== null) {
-            clearTimeout(migrationFallbackTimer)
-            migrationFallbackTimer = null
-          }
+          migrationScheduler.dispose()
           try {
             const closeRes = await mempipe.close()
             if (closeRes && closeRes.timedOut) {
@@ -1339,15 +1844,8 @@ export function registerLedger(ctx) {
 
   ctx.inject(['workspaceRegistry'], (sub) => {
     workspaceRegistry = sub.workspaceRegistry || null
-    if (migrationFallbackTimer !== null) {
-      clearTimeout(migrationFallbackTimer)
-      migrationFallbackTimer = null
-    }
-    if (migrationState === 'awaiting_workspace_registry') {
-      migrationState = 'idle'
-    }
     noteLine('attached workspaceRegistry')
-    scheduleBackgroundMigration()
+    migrationScheduler.notifyRegistryAttached()
   })
 
   try {
@@ -1452,20 +1950,14 @@ export function registerLedger(ctx) {
             // RV-033: hydrate workspace-root/change history before scope resolution.
             await hydrateSessionWorkspaceRoot(session)
             const scopeInfo = resolveSessionScopeInfo(session.id, session)
-            // RV-012: reconstruct L2/L1 tracking from visible surface nodes on restore.
-            await reverieRecent.reconstructSessionTracking(session, scopeInfo.scopeKey)
-            // RV-004: fetch cumulative L2 deletion lineage on cold restore.
-            const deniedIds = reverieRecent.listDeniedIds('session')
-            const deniedSet = new Set(deniedIds)
-            const taintedL2Lineage = await resolveTaintedL2LineageForScope(scopeInfo.scopeKey, deniedSet)
-            const sweepSeqs = reverieRecent.getSeqsToSweepForSession(session.id, {
-              deniedIds: deniedSet,
-              taintedL2Lineage,
+            // RV-012 + PR2-4: reconstruct tracking and sweep denied / cross-scope tainted nodes on cold restore.
+            await sweepSessionTaintedDeliveries(session, {
+              sessionId: session.id,
               scopeKey: scopeInfo.scopeKey,
+              reason: 'memory_removed',
+              forceReconstruct: true,
             })
-            if (sweepSeqs.length > 0) {
-              await reverieRecent.applySurfaceReplacesAsync(session, sweepSeqs, { sessionStore })
-            }
+            void retryPendingDeletePropagations({ sessionId: session.id })
           } catch {
             /* never break session creation */
           }
@@ -1502,8 +1994,10 @@ export function registerLedger(ctx) {
           const scopeInfo = resolveSessionScopeInfo(session.id, session)
           void (async () => {
             const deniedSet = new Set(reverieRecent.listDeniedIds('session'))
-            const lineage = await resolveTaintedL2LineageForScope(scopeInfo.scopeKey, deniedSet)
-            reverieRecent.onCompactionEnd(session.id, session, { sessionStore, taintedL2Lineage: lineage })
+            const activeScopes = reverieRecent.listActiveDeliveryScopesForSession(session.id)
+            const allScopes = Array.from(new Set([scopeInfo.scopeKey, ...activeScopes]))
+            const taintedLineageByScope = await resolveTaintedLineageByScope(allScopes, deniedSet)
+            reverieRecent.onCompactionEnd(session.id, session, { sessionStore, taintedLineageByScope })
           })()
           return
         }
@@ -1538,6 +2032,7 @@ export function registerLedger(ctx) {
               })
               reverieRecent.recordDelivery({
                 scopeKey: skey,
+                targetScopeKey: resolveSessionScopeInfo(session.id, session).scopeKey,
                 targetSessionId: session.id,
                 deliveryKind: 'l2',
                 sourceRef: 'l2:' + epoch,
@@ -1556,6 +2051,7 @@ export function registerLedger(ctx) {
                 const ep = Number.isInteger(c.pubEpoch) && c.pubEpoch > 0 ? c.pubEpoch : 1
                 reverieRecent.recordDelivery({
                   scopeKey: String(c.scopeKey),
+                  targetScopeKey: skey,
                   targetSessionId: session.id,
                   deliveryKind: 'profile',
                   sourceRef: 'l2:' + ep,
@@ -1571,6 +2067,7 @@ export function registerLedger(ctx) {
               for (const srcId of srcIds) {
                 reverieRecent.recordDelivery({
                   scopeKey: skey,
+                  targetScopeKey: skey,
                   targetSessionId: session.id,
                   deliveryKind: 'l1',
                   sourceRef: String(srcId),
@@ -1636,6 +2133,7 @@ export function registerLedger(ctx) {
                   if (!srcTid) continue
                   reverieRecent.recordDelivery({
                     scopeKey: srcScope,
+                    targetScopeKey: resolveSessionScopeInfo(session.id, session).scopeKey,
                     targetSessionId: session.id,
                     deliveryKind: 'tool',
                     sourceRef: String(srcTid),
@@ -1764,24 +2262,17 @@ export function registerLedger(ctx) {
         const scopeInfo = resolveSessionScopeInfo(sid, session || (actor.header ? { header: actor.header } : null))
         const scopeKey = scopeInfo.scopeKey
 
-        // RV-004 + RV-012: reconstruct tracking if needed and sweep denied / tainted-L2 nodes BEFORE admitting next request.
+        // RV-004 + RV-012 + PR2-4: reconstruct tracking, sweep cross-scope tainted nodes, and sanitize current decision.messages copy.
+        let effectiveMessages = decision.messages
         if (session) {
-          if (!reverieRecent.getTrackedL2State(sid)) {
-            await reverieRecent.reconstructSessionTracking(session, scopeKey)
-          }
-          if (!reverieRecent.isCompacting(sid)) {
-            const deniedIds = reverieRecent.listDeniedIds('session')
-            const deniedSet = new Set(deniedIds)
-            const taintedL2Lineage = await resolveTaintedL2LineageForScope(scopeKey, deniedSet)
-            const sweepSeqs = reverieRecent.getSeqsToSweepForSession(sid, {
-              deniedIds: deniedSet,
-              taintedL2Lineage,
-              scopeKey,
-            })
-            if (sweepSeqs.length > 0) {
-              await reverieRecent.applySurfaceReplacesAsync(session, sweepSeqs, { sessionStore })
-            }
-          }
+          const sw = await sweepSessionTaintedDeliveries(session, {
+            sessionId: sid,
+            scopeKey,
+            reason: 'memory_removed',
+            decisionMessages: effectiveMessages,
+          })
+          if (sw && Array.isArray(sw.decisionMessages)) effectiveMessages = sw.decisionMessages
+          void retryPendingDeletePropagations({ sessionId: sid })
         }
 
         const injected = []
@@ -1880,10 +2371,14 @@ export function registerLedger(ctx) {
           }
         }
 
-        if (injected.length === 0) return decision
+        if (injected.length === 0) {
+          return effectiveMessages === decision.messages
+            ? decision
+            : Object.assign({}, decision, { messages: effectiveMessages })
+        }
         // D23: splice strictly AFTER the last human user message to keep one clean ProcessGroup.
         return Object.assign({}, decision, {
-          messages: decision.messages.toSpliced(lastHumanIdx + 1, 0, ...injected),
+          messages: effectiveMessages.toSpliced(lastHumanIdx + 1, 0, ...injected),
         })
       })
       if (typeof disposePreStep === 'function' && typeof ctx.effect === 'function') {
@@ -2320,6 +2815,42 @@ export function registerLedger(ctx) {
     }
   }
 
+  function formatDocRef(scopeKey, docId) {
+    if (!isValidScopeKey(scopeKey) || !Number.isInteger(Number(docId)) || Number(docId) <= 0) return ''
+    return scopeKey + '#doc:' + Number(docId)
+  }
+
+  function parseDocRef(raw) {
+    if (typeof raw !== 'string') return null
+    const trimmed = raw.trim()
+    const m = /^([^#]+)#doc:([1-9]\d*)$/.exec(trimmed)
+    if (!m) return null
+    const sKey = m[1]
+    const docId = Number(m[2])
+    if (!isValidScopeKey(sKey) || !Number.isSafeInteger(docId) || docId <= 0) return null
+    return { scopeKey: sKey, docId }
+  }
+
+  function computeAuthorizedReadScopes({ callerSid = '', actor = { role: 'main' }, scopeKey = '', requestedScope = 'current', settings = null } = {}) {
+    const cfg = settings || loadPluginSettings()
+    if (cfg.memoryScopeMode === 'session') {
+      if (!callerSid) {
+        return { ok: false, error: 'scope_forbidden', message: 'session id required in session memory scope mode', scopes: [] }
+      }
+      return { ok: true, scopes: [scopeKeyForSessionId(callerSid)], sessionOnly: true }
+    }
+    if (requestedScope === 'all_authorized') {
+      if (actor && actor.role === 'subagent') {
+        return { ok: false, error: 'subagent_forbidden', message: 'subagent cannot run cross-project memory_search', scopes: [] }
+      }
+      const list = Array.from(
+        new Set([...(isValidScopeKey(scopeKey) ? [scopeKey] : []), ...reverieRecent.listScopes()]),
+      ).filter((k) => isValidScopeKey(k))
+      return { ok: true, scopes: list.length > 0 ? list : (scopeKey ? [scopeKey] : []), sessionOnly: false }
+    }
+    return { ok: true, scopes: scopeKey ? [scopeKey] : [], sessionOnly: false }
+  }
+
   function buildMemoryTools() {
     const jsonRender = (args, value) => [{ type: 'text', text: JSON.stringify(value) }]
     const resolveToolScope = (exec) => {
@@ -2348,15 +2879,19 @@ export function registerLedger(ctx) {
         async execute(args, exec) {
           try {
             const { callerSid, callId, scopeKey } = resolveToolScope(exec)
+            const actor = callerSid ? inspectActor(callerSid, exec) : { role: 'main' }
+            const auth = computeAuthorizedReadScopes({ callerSid, actor, scopeKey, requestedScope: 'current' })
+            if (!auth.ok) return { ok: false, error: auth.error, message: auth.message }
+            const effScope = auth.scopes[0] || ''
             const params = Object.assign({}, args || {})
-            if (scopeKey) params.scope_key = scopeKey
+            if (effScope) params.scope_key = effScope
             const res = await mempipe.list(params)
-            if (scopeKey && callerSid && res && Array.isArray(res.source_refs) && res.source_refs.length > 0) {
+            if (effScope && callerSid && res && Array.isArray(res.source_refs) && res.source_refs.length > 0) {
               reverieRecent.registerPendingToolSources(
                 callerSid,
                 callId,
-                res.source_refs.map((r) => ({ sourceId: r.source_id, scopeKey: r.scope_key || scopeKey })),
-                scopeKey,
+                res.source_refs.map((r) => ({ sourceId: r.source_id, scopeKey: r.scope_key || effScope })),
+                effScope,
                 'tool_list',
               )
             }
@@ -2369,11 +2904,12 @@ export function registerLedger(ctx) {
       {
         name: TOOL_MEMORY_READ,
         description:
-          'Read a long-term memory file, rollout summary sidecar, or raw evidence reference (`evidence_ref` or `doc_id`).',
+          'Read a long-term memory file, rollout summary sidecar, or raw evidence reference (`doc_ref`, `evidence_ref`, or `doc_id`).',
         parameters: {
           type: 'object',
           properties: {
-            path: { type: 'string', description: 'Relative path inside memory root (optional when doc_id or evidence_ref is provided).' },
+            path: { type: 'string', description: 'Relative path inside memory root (optional when doc_ref, doc_id, or evidence_ref is provided).' },
+            doc_ref: { type: 'string', description: 'Scoped document reference `<scope_key>#doc:<doc_id>` returned by memory_search.' },
             doc_id: { type: 'integer', description: 'Document ID returned by memory_search.' },
             evidence_ref: { type: 'string', description: 'Evidence pointer (`span:<id>` or `<session_id>:<seq>`).' },
             line_offset: { type: 'integer', description: '1-based starting line number.' },
@@ -2387,7 +2923,43 @@ export function registerLedger(ctx) {
             const { callerSid, callId, scopeKey } = resolveToolScope(exec)
             const actor = callerSid ? inspectActor(callerSid, exec) : { role: 'main' }
             const params = Object.assign({}, args || {})
-            if (scopeKey) params.scope_key = scopeKey
+
+            let effScope = scopeKey
+            let boundDocRef = ''
+            const hasDocRef = params.doc_ref !== undefined && params.doc_ref !== null && String(params.doc_ref).trim() !== ''
+            if (hasDocRef) {
+              const parsed = parseDocRef(params.doc_ref)
+              if (!parsed) {
+                return { ok: false, error: 'invalid_doc_ref', message: 'invalid doc_ref format' }
+              }
+              if (params.doc_id !== undefined && params.doc_id !== null && Number(params.doc_id) !== parsed.docId) {
+                return { ok: false, error: 'doc_ref_conflict', message: 'doc_ref does not match doc_id' }
+              }
+              const refAuth = computeAuthorizedReadScopes({
+                callerSid,
+                actor,
+                scopeKey,
+                requestedScope: actor.role === 'subagent' ? 'current' : 'all_authorized',
+              })
+              if (!refAuth.ok) {
+                return { ok: false, error: refAuth.error, message: refAuth.message }
+              }
+              if (actor.role === 'subagent' && parsed.scopeKey !== scopeKey) {
+                return { ok: false, error: 'scope_forbidden', message: 'subagent cannot access cross-project evidence' }
+              }
+              if (!refAuth.scopes.includes(parsed.scopeKey)) {
+                return { ok: false, error: 'scope_forbidden', message: 'doc_ref scope is not authorized' }
+              }
+              effScope = parsed.scopeKey
+              params.doc_id = parsed.docId
+              delete params.doc_ref
+              boundDocRef = formatDocRef(parsed.scopeKey, parsed.docId)
+            } else {
+              const curAuth = computeAuthorizedReadScopes({ callerSid, actor, scopeKey, requestedScope: 'current' })
+              if (!curAuth.ok) return { ok: false, error: curAuth.error, message: curAuth.message }
+              effScope = curAuth.scopes[0] || ''
+            }
+            if (effScope) params.scope_key = effScope
 
             // v0.4.0 raw evidence lookup branch
             if ((params.doc_id !== undefined && params.doc_id !== null) || (typeof params.evidence_ref === 'string' && params.evidence_ref.trim())) {
@@ -2404,7 +2976,7 @@ export function registerLedger(ctx) {
                   sessionPersistence,
                   evRes.session_id,
                   evRes.seq,
-                  { timeoutMs: 5000 },
+                  { timeoutMs: 5000, maxTokens: params.max_tokens },
                 )
                 if (cold && cold.ok) {
                   finalRes = Object.assign({}, evRes, cold, { needs_cold_lookup: undefined, summary_fallback: undefined })
@@ -2419,29 +2991,38 @@ export function registerLedger(ctx) {
                   })
                 }
               }
-              if (scopeKey && callerSid && finalRes && finalRes.session_id) {
-                // RV-030: register authoritative source_ref; usage/delivery recorded on persisted tool/result only.
+              const resScope = (finalRes && finalRes.scope_key) || effScope
+              const outDocRef = boundDocRef || (finalRes && Number.isInteger(Number(finalRes.doc_id)) ? formatDocRef(resScope, finalRes.doc_id) : '')
+              if (resScope && callerSid && finalRes && finalRes.session_id) {
+                // RV-030: register authoritative source_ref under true source scope; usage/delivery recorded on persisted tool/result only.
                 reverieRecent.registerPendingToolSources(
                   callerSid,
                   callId,
-                  [{ sourceId: finalRes.session_id, scopeKey: finalRes.scope_key || scopeKey }],
-                  scopeKey,
+                  [{ sourceId: finalRes.session_id, scopeKey: resScope }],
+                  resScope,
                   'tool_read',
                 )
               }
-              return stripUndefinedDeep({ ok: true, ...finalRes })
+              return stripUndefinedDeep(
+                Object.assign(
+                  { ok: true },
+                  finalRes,
+                  resScope ? { scope_key: resScope } : {},
+                  outDocRef ? { doc_ref: outDocRef } : {},
+                ),
+              )
             }
 
             if (!params.path) {
-              return { ok: false, error: 'retrieval_error', message: 'path, doc_id, or evidence_ref is required' }
+              return { ok: false, error: 'retrieval_error', message: 'path, doc_ref, doc_id, or evidence_ref is required' }
             }
             const res = await mempipe.read(params)
-            if (scopeKey && callerSid && res && typeof res.content === 'string' && res.content.trim()) {
+            if (effScope && callerSid && res && typeof res.content === 'string' && res.content.trim()) {
               const authRefs = Array.isArray(res.source_refs) && res.source_refs.length > 0
-                ? res.source_refs.map((r) => ({ sourceId: r.source_id, scopeKey: r.scope_key || scopeKey }))
-                : extractThreadIdsFromReadResult(res, params.path).map((tid) => ({ sourceId: tid, scopeKey }))
+                ? res.source_refs.map((r) => ({ sourceId: r.source_id, scopeKey: r.scope_key || effScope }))
+                : extractThreadIdsFromReadResult(res, params.path).map((tid) => ({ sourceId: tid, scopeKey: effScope }))
               if (authRefs.length > 0) {
-                reverieRecent.registerPendingToolSources(callerSid, callId, authRefs, scopeKey, 'tool_read')
+                reverieRecent.registerPendingToolSources(callerSid, callId, authRefs, effScope, 'tool_read')
               }
             }
             return stripUndefinedDeep({ ok: true, provenance_level: 'summary_only', ...res })
@@ -2482,9 +3063,11 @@ export function registerLedger(ctx) {
             const actor = callerSid ? inspectActor(callerSid, exec) : { role: 'main' }
             const params = Object.assign({}, args || {})
             const requestedScope = params.scope === 'all_authorized' ? 'all_authorized' : 'current'
-            if (requestedScope === 'all_authorized' && actor.role === 'subagent') {
-              return { ok: false, error: 'subagent_forbidden', message: 'subagent cannot run cross-project memory_search' }
+            const auth = computeAuthorizedReadScopes({ callerSid, actor, scopeKey, requestedScope })
+            if (!auth.ok) {
+              return { ok: false, error: auth.error, message: auth.message }
             }
+            const targetScopes = auth.scopes
 
             const explicitMode = params.mode === 'literal' || params.mode === 'ranked' ? params.mode : null
             const useRanked =
@@ -2502,10 +3085,6 @@ export function registerLedger(ctx) {
               if (!qStr) {
                 return { ok: false, error: 'retrieval_error', message: 'query must not be empty' }
               }
-              const targetScopes =
-                requestedScope === 'all_authorized'
-                  ? Array.from(new Set([...(scopeKey ? [scopeKey] : []), ...reverieRecent.listScopes()]))
-                  : [scopeKey || '']
               const combinedMatches = []
               const combinedFacts = []
               let degraded = false
@@ -2524,7 +3103,16 @@ export function registerLedger(ctx) {
                 if (skey) subParams.scope_key = skey
                 const part = await mempipe.searchRanked(subParams)
                 if (part && Array.isArray(part.matches)) {
-                  for (const m of part.matches) combinedMatches.push(skey ? Object.assign({ scope_key: skey }, m) : m)
+                  for (const m of part.matches) {
+                    const docRef = skey && m && Number.isInteger(Number(m.doc_id)) ? formatDocRef(skey, m.doc_id) : ''
+                    combinedMatches.push(
+                      Object.assign(
+                        skey ? { scope_key: skey } : {},
+                        docRef ? { doc_ref: docRef } : {},
+                        m,
+                      ),
+                    )
+                  }
                 }
                 if (part && Array.isArray(part.facts)) {
                   for (const f of part.facts) combinedFacts.push(skey ? Object.assign({ scope_key: skey }, f) : f)
@@ -2545,9 +3133,50 @@ export function registerLedger(ctx) {
                 degraded_reason: degradedReason,
                 index_stats: lastIndexStats,
               }
+            } else if (targetScopes.length > 1) {
+              const combinedMatches = []
+              const combinedRefs = []
+              const limit = Math.max(1, Math.min(Number(params.max_results) || 20, 200))
+              let lastPart = null
+              for (const skey of targetScopes) {
+                const subParams = Object.assign({}, params)
+                if (skey) subParams.scope_key = skey
+                const part = await mempipe.search(subParams)
+                lastPart = part
+                if (part && Array.isArray(part.matches)) {
+                  for (const m of part.matches) {
+                    const docRef = skey && m && Number.isInteger(Number(m.doc_id)) ? formatDocRef(skey, m.doc_id) : ''
+                    combinedMatches.push(
+                      Object.assign(
+                        skey ? { scope_key: skey } : {},
+                        docRef ? { doc_ref: docRef } : {},
+                        m,
+                      ),
+                    )
+                  }
+                }
+                if (part && Array.isArray(part.source_refs)) {
+                  for (const r of part.source_refs) {
+                    combinedRefs.push(Object.assign(skey ? { scope_key: skey } : {}, r))
+                  }
+                }
+              }
+              res = Object.assign({}, lastPart || {}, {
+                mode: 'literal',
+                matches: combinedMatches.slice(0, limit),
+                source_refs: combinedRefs,
+              })
             } else {
-              if (scopeKey) params.scope_key = scopeKey
-              res = await mempipe.search(params)
+              const onlyScope = targetScopes[0] || ''
+              if (onlyScope) params.scope_key = onlyScope
+              const part = await mempipe.search(params)
+              const matches = part && Array.isArray(part.matches)
+                ? part.matches.map((m) => {
+                    const docRef = onlyScope && m && Number.isInteger(Number(m.doc_id)) ? formatDocRef(onlyScope, m.doc_id) : ''
+                    return Object.assign(onlyScope ? { scope_key: onlyScope } : {}, docRef ? { doc_ref: docRef } : {}, m)
+                  })
+                : []
+              res = Object.assign({}, part, { matches })
             }
 
             // RV-030: track authoritative source_refs across matches, facts-only hits, and multi-scope results.
@@ -3396,143 +4025,24 @@ export function registerLedger(ctx) {
               rootLineage.push({ thread_id: targetSid, first_pub_epoch: 1, removed_pub_epoch: delRes.clean_epoch })
             }
 
-            // RV-015: persistent multi-hop BFS work-queue with visited set (handles A -> B -> C and cycles like B -> A).
+            // RV-015 + PR2-2: cross-scope persistent multi-hop BFS work-queue strictly targeting each recipient's own DB.
             const deniedSet = new Set([targetSid, ...reverieRecent.listDeniedIds('session')])
-            const visited = new Set([targetSid])
-            const queue = [
-              {
-                sourceId: targetSid,
-                lineage: rootLineage,
-                fingerprint: (delRes && delRes.fingerprint) || null,
-              },
-            ]
-
-            while (queue.length > 0) {
-              const cur = queue.shift()
-              const directTargets = reverieRecent.findDirectTaintedTargets(scopeKey, cur.sourceId)
-              const l2Candidates = reverieRecent.findActiveL2RecipientsForLineage(scopeKey, cur.lineage)
-              let l2Tainted = []
-              if (l2Candidates.length > 0) {
-                try {
-                  const l2TaintedRes = await mempipe.findL2TaintedSessions(
-                    scopeKey,
-                    cur.sourceId,
-                    cur.fingerprint,
-                    Array.from(new Set([...directTargets, ...visited])),
-                    l2Candidates,
-                  )
-                  l2Tainted =
-                    l2TaintedRes && Array.isArray(l2TaintedRes.tainted_session_ids)
-                      ? l2TaintedRes.tainted_session_ids
-                      : []
-                } catch (screenErr) {
-                  overallOk = false
-                  incompleteReasons.push('tier2_screening_failed')
-                  reverieRecent.enqueueDeletePropagation({
-                    scopeKey,
-                    sourceThreadId: cur.sourceId,
-                    lineage: cur.lineage,
-                    fingerprint: cur.fingerprint || {},
-                    lastError: safeErrorCode(screenErr, 'tier2_screening_failed'),
-                  })
-                }
-              }
-
-              // Sweep active sessions whose nodes reference this source or tainted L2 lineage.
-              for (const s of listActiveSessions()) {
-                if (!s || typeof s.id !== 'string') continue
-                const sweepSeqs = reverieRecent.getSeqsToSweepForSession(s.id, {
-                  deniedIds: new Set([...deniedSet, cur.sourceId]),
-                  taintedL2Lineage: cur.lineage,
-                  scopeKey,
-                })
-                if (sweepSeqs.length > 0) {
-                  await reverieRecent.applySurfaceReplacesAsync(s, sweepSeqs, {
-                    sessionStore,
-                    reason: 'memory_deleted',
-                  })
-                }
-                if (cur.sourceId === targetSid) {
-                  reverieRecent.setLastL1Digest(s.id, '')
-                }
-              }
-
-              const nextTargets = Array.from(new Set([...directTargets, ...l2Tainted]))
-              for (const bSid of nextTargets) {
-                if (visited.has(bSid) || deniedSet.has(bSid)) continue
-                visited.add(bSid)
-                allTainted.add(bSid)
-
-                const directWindows = reverieRecent.getTaintWindowsForTarget(bSid, cur.sourceId, scopeKey)
-                const l2Windows = reverieRecent.getL2TaintWindowsForTarget(bSid, cur.lineage, scopeKey)
-                const windows = [...directWindows, ...l2Windows]
-
-                // Capture B's fingerprint & lineage BEFORE quarantine clears B's row so B -> C propagates cleanly.
-                let bFingerprint = null
-                let bLineage = []
-                try {
-                  bFingerprint = await mempipe.extractDeleteFingerprint(scopeKey, bSid)
-                  const bLinRes = await mempipe.queryAffectedL2Epochs(scopeKey, [bSid])
-                  bLineage = bLinRes && Array.isArray(bLinRes.lineage) ? bLinRes.lineage : []
-                } catch {
-                  /* continue with empty fingerprint */
-                }
-
-                try {
-                  const qRes = await mempipe.markTaintReextract(scopeKey, bSid, true, windows)
-                  if (!qRes || qRes.ok === false) {
-                    overallOk = false
-                    incompleteReasons.push('quarantine_failed')
-                    reverieRecent.enqueueDeletePropagation({
-                      scopeKey,
-                      sourceThreadId: bSid,
-                      lineage: bLineage,
-                      fingerprint: bFingerprint || {},
-                      lastError: (qRes && qRes.index_error) || 'quarantine_failed',
-                    })
-                  }
-                } catch (qErr) {
-                  overallOk = false
-                  incompleteReasons.push('quarantine_failed')
-                  reverieRecent.enqueueDeletePropagation({
-                    scopeKey,
-                    sourceThreadId: bSid,
-                    lineage: bLineage,
-                    fingerprint: bFingerprint || {},
-                    lastError: safeErrorCode(qErr, 'quarantine_failed'),
-                  })
-                  continue
-                }
-
-                let bSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(bSid) : null
-                let bHandle = null
-                try {
-                  if (!bSession && sessionPersistence && typeof sessionPersistence.open === 'function') {
-                    bHandle = await sessionPersistence.open(bSid, 'read').catch(() => null)
-                  }
-                  const sourceObj = bSession || bHandle
-                  if (sourceObj) {
-                    const resRe = await mempipe.reextractClean(sourceObj, {
-                      scopeKey,
-                      excludeSeqRanges: windows,
-                    })
-                    reextracted.push({ sessionId: bSid, outcome: (resRe && resRe.outcome) || 'unknown' })
-                  } else {
-                    reextracted.push({ sessionId: bSid, outcome: 'isolated_no_source_log' })
-                  }
-                } finally {
-                  if (bHandle && typeof bHandle.close === 'function') {
-                    await bHandle.close().catch(() => {})
-                  }
-                }
-
-                queue.push({
-                  sourceId: bSid,
-                  lineage: bLineage,
-                  fingerprint: bFingerprint,
-                })
-              }
-            }
+            const bfs = await runDeletePropagationBfs({
+              initialItems: [
+                {
+                  sourceScopeKey: scopeKey,
+                  sourceId: targetSid,
+                  lineage: rootLineage,
+                  fingerprint: (delRes && delRes.fingerprint) || null,
+                },
+              ],
+              rootDeniedId: targetSid,
+              deniedSet,
+              allTainted,
+              reextracted,
+              incompleteReasons,
+            })
+            if (!bfs.ok) overallOk = false
 
             if (lastRemaining > 0 && overallOk) {
               void mempipe.triggerConsolidate({ scopeKey })
@@ -3690,6 +4200,7 @@ export function registerLedger(ctx) {
         }
         try {
           const body = await readJson(req).catch(() => ({}))
+          await retryPendingDeletePropagations()
           const requestedScope = typeof body.scopeKey === 'string' && isValidScopeKey(body.scopeKey.trim())
             ? body.scopeKey.trim()
             : ''

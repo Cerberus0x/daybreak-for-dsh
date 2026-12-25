@@ -306,6 +306,8 @@ def main() -> int:
                     cwd=params.get("cwd"),
                     exclude_seq_ranges=params.get("exclude_seq_ranges"),
                 )
+                if params.get("exclude_seq_ranges"):
+                    payload["exclude_seq_ranges"] = params.get("exclude_seq_ranges")
                 if not payload.get("items"):
                     _reply(
                         req_id,
@@ -326,13 +328,16 @@ def main() -> int:
                 if eng.read_only:
                     raise ConfigError("record_dsh_events_file is forbidden in read_only mode")
                 file_data = _read_and_unlink_ipc_file(str(params.get("file_path") or ""))
+                eff_excl = file_data.get("exclude_seq_ranges") or params.get("exclude_seq_ranges")
                 payload = adapter.from_dsh_v4_events(
                     file_data.get("events") or [],
                     header=file_data.get("header"),
                     thread_id=file_data.get("thread_id") or params.get("thread_id"),
                     cwd=file_data.get("cwd") or params.get("cwd"),
-                    exclude_seq_ranges=file_data.get("exclude_seq_ranges") or params.get("exclude_seq_ranges"),
+                    exclude_seq_ranges=eff_excl,
                 )
+                if eff_excl:
+                    payload["exclude_seq_ranges"] = eff_excl
                 if not payload.get("items"):
                     _reply(
                         req_id,
@@ -434,6 +439,20 @@ def main() -> int:
                         str(params["thread_id"]),
                         pending=bool(params.get("pending", True)),
                         exclude_seq_ranges=params.get("exclude_seq_ranges"),
+                    ),
+                )
+            elif method == "seal_taint_exclude_ranges":
+                _require_writable_role("seal_taint_exclude_ranges")
+                eng = ensure_engine(params)
+                if eng.read_only:
+                    raise ConfigError("seal_taint_exclude_ranges is forbidden in read_only mode")
+                _reply(
+                    req_id,
+                    True,
+                    result=eng.seal_taint_exclude_ranges(
+                        str(params["thread_id"]),
+                        seal_ranges=params.get("seal_ranges"),
+                        seal_open_at=params.get("seal_open_at"),
                     ),
                 )
             elif method == "migrate_v022":

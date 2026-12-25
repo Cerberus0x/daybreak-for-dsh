@@ -568,6 +568,298 @@ class ReverieV04Tests(unittest.TestCase):
             finally:
                 eng.close()
 
+    def test_pr2_6_clean_rebuild_recovers_verified_quarantined_evidence_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = engine.MemoryEngine(
+                home=Path(tmp) / "scope_pr2_6",
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key="ws_6666000066660000",
+            )
+            try:
+                evs_full = [
+                    {"type": "user/message", "seq": 1, "time": "2026-12-01T00:00:01Z", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "KEEP_EVIDENCE_ALPHA"}]}},
+                    {"type": "assistant/message", "seq": 2, "time": "2026-12-01T00:00:02Z", "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_EVIDENCE_OMEGA"}]}}},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "initial", "rollout_slug": "init", "fact_claims": []}),
+                ):
+                    eng.record(adapter.from_dsh_v4_events(evs_full, thread_id="t-pr2-6", cwd="/ws"))
+
+                # Pre-check both searchable.
+                self.assertTrue(any("KEEP_EVIDENCE_ALPHA" in m["snippet"] for m in eng.search_ranked("KEEP_EVIDENCE_ALPHA")["matches"]))
+                self.assertTrue(any("OLD_EVIDENCE_OMEGA" in m["snippet"] for m in eng.search_ranked("OLD_EVIDENCE_OMEGA")["matches"]))
+
+                # Quarantine session and replay only KEEP (matching original dedupe_key) across 2 windows.
+                eng.mark_taint_reextract("t-pr2-6", True, exclude_seq_ranges=[[2, 2]])
+                eng.cfg.rollout_token_limit = 60
+                evs_keep_2w = [
+                    {"type": "user/message", "seq": 1, "time": "2026-12-01T00:00:01Z", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "KEEP_EVIDENCE_ALPHA"}]}},
+                    {"type": "assistant/message", "seq": 2, "time": "2026-12-01T00:00:02Z", "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_EVIDENCE_OMEGA"}]}}},
+                    {"type": "user/message", "seq": 3, "time": "2026-12-01T00:00:03Z", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "SECOND_WINDOW_FILLER_" * 15}]}},
+                ]
+                payload_2w = adapter.from_dsh_v4_events(evs_keep_2w, thread_id="t-pr2-6", cwd="/ws")
+
+                call_n = {"n": 0}
+
+                def fail_on_second(cfg, model, dev, user, schema=None, schema_name="mempipe"):
+                    call_n["n"] += 1
+                    if call_n["n"] == 2:
+                        raise RuntimeError("simulated_mid_rebuild_failure")
+                    return json.dumps({"rollout_summary": "w1", "rollout_slug": "w1", "fact_claims": []})
+
+                with mock.patch.object(mempipe, "call_model", side_effect=fail_on_second):
+                    r_w1 = eng.record(payload_2w)
+                    self.assertEqual(r_w1["outcome"], "Claimed")
+                    self.assertTrue(r_w1["has_more"])
+                    r_w2_fail = eng.record(payload_2w)
+                    self.assertEqual(r_w2_fail["outcome"], "error")
+
+                # Mid-rebuild failure: NEITHER KEEP nor OLD is searchable yet!
+                self.assertFalse(any(m["source_id"] == "t-pr2-6" for m in eng.search_ranked("KEEP_EVIDENCE_ALPHA")["matches"]))
+                self.assertFalse(any(m["source_id"] == "t-pr2-6" for m in eng.search_ranked("OLD_EVIDENCE_OMEGA")["matches"]))
+
+                # Expire retry backoff and complete remaining windows cleanly.
+                with mempipe.tx(eng.conn):
+                    eng.conn.execute("UPDATE jobs SET retry_at=NULL WHERE kind=? AND job_key='t-pr2-6'", (mempipe.STAGE1,))
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "w_done", "rollout_slug": "w-done", "fact_claims": []}),
+                ):
+                    r_fin = eng.record(payload_2w)
+                    for _ in range(10):
+                        if not r_fin.get("has_more"):
+                            break
+                        r_fin = eng.record(payload_2w)
+                    self.assertEqual(r_fin["outcome"], "Claimed")
+                    self.assertFalse(r_fin["has_more"])
+
+                # KEEP has exactly 1 active row and is searchable; OLD remains quarantined and unsearchable.
+                keep_rows = eng.conn.execute(
+                    "SELECT state FROM evidence_spans WHERE session_id='t-pr2-6' AND text LIKE '%KEEP_EVIDENCE_ALPHA%'"
+                ).fetchall()
+                old_rows = eng.conn.execute(
+                    "SELECT state FROM evidence_spans WHERE session_id='t-pr2-6' AND text LIKE '%OLD_EVIDENCE_OMEGA%'"
+                ).fetchall()
+                self.assertEqual([r[0] for r in keep_rows], ["active"])
+                self.assertEqual([r[0] for r in old_rows], ["quarantined"])
+                self.assertTrue(any("KEEP_EVIDENCE_ALPHA" in m["snippet"] for m in eng.search_ranked("KEEP_EVIDENCE_ALPHA")["matches"]))
+                self.assertFalse(any("OLD_EVIDENCE_OMEGA" in m["snippet"] for m in eng.search_ranked("OLD_EVIDENCE_OMEGA")["matches"]))
+
+                # Second clean rebuild produces no duplicate rows.
+                eng.mark_taint_reextract("t-pr2-6", True, exclude_seq_ranges=[[2, 2]])
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "w_again", "rollout_slug": "w-again", "fact_claims": []}),
+                ):
+                    r_ag = eng.record(payload_2w)
+                    for _ in range(10):
+                        if not r_ag.get("has_more"):
+                            break
+                        r_ag = eng.record(payload_2w)
+                keep_rows_2 = eng.conn.execute(
+                    "SELECT state FROM evidence_spans WHERE session_id='t-pr2-6' AND text LIKE '%KEEP_EVIDENCE_ALPHA%'"
+                ).fetchall()
+                self.assertEqual([r[0] for r in keep_rows_2], ["active"])
+            finally:
+                eng.close()
+
+    def test_pr2_5_fact_retraction_and_correction_force_phase2_republish_and_survive_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_pr2_5"
+            scope = "ws_5555000055550000"
+            eng = engine.MemoryEngine(
+                home=home,
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key=scope,
+            )
+            try:
+                it_init = [
+                    _msg(1, "user", "svc keep_flag is KEEP."),
+                    _msg(2, "user", "svc old_flag is OLD."),
+                ]
+                claims_init = [
+                    {"subject": "svc", "attribute": "keep_flag", "value": "KEEP", "quote": "svc keep_flag is KEEP.", "source_seq": 1, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                    {"subject": "svc", "attribute": "old_flag", "value": "OLD", "quote": "svc old_flag is OLD.", "source_seq": 2, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "svc has KEEP and OLD", "rollout_slug": "s1", "fact_claims": claims_init}),
+                ):
+                    eng.record({"thread_id": "t-p5", "cwd": "/ws", "updated_at": 100, "items": it_init})
+
+                def make_fake_agent(summary_body: str, calls: list[str], *, fail: bool = False):
+                    def _run(cfg, stage_root, developer, goal, model):
+                        calls.append(goal)
+                        if fail:
+                            raise RuntimeError("simulated_publish_failure")
+                        content = (
+                            "v1\n\n## User Profile\n"
+                            + summary_body
+                            + "\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n"
+                        )
+                        (stage_root / "memory_summary.md").write_text(content, encoding="utf-8")
+                        return mock.Mock(actions=[{"action": "write"}])
+                    return _run
+
+                # Publish initial summary with KEEP and OLD.
+                c0: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_fake_agent("- KEEP\n- OLD", c0)):
+                    res0 = eng.consolidate_detailed()
+                self.assertEqual(res0["status"], "completed")
+                ep0 = eng.get_l2_meta()["pub_epoch"]
+                self.assertEqual(len(c0), 1)
+
+                # Path A: retract OLD without modifying any rollout files -> Phase 2 MUST run and drop OLD while keeping KEEP!
+                it_retract = it_init + [_msg(3, "user", "retract svc old_flag OLD.")]
+                claims_retract = [
+                    {"subject": "svc", "attribute": "old_flag", "value": "OLD", "quote": "retract svc old_flag OLD.", "source_seq": 3, "authority": "user_explicit", "operation": "retract", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "svc has KEEP and OLD", "rollout_slug": "s1", "fact_claims": claims_retract}),
+                ):
+                    eng.record({"thread_id": "t-p5", "cwd": "/ws", "updated_at": 101, "items": it_retract})
+
+                # Simulate no file diff remaining (only verified_facts retraction drives Phase 2!).
+                mempipe.baseline_mod.reset_baseline(eng.cfg.root)
+                c_ret: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_fake_agent("- KEEP", c_ret)):
+                    res_ret = eng.consolidate_detailed()
+                self.assertEqual(res_ret["status"], "completed", f"expected completed, got {res_ret}")
+                self.assertEqual(len(c_ret), 1, "retraction must invoke consolidation model")
+                self.assertGreater(eng.get_l2_meta()["pub_epoch"], ep0)
+                ep1 = eng.get_l2_meta()["pub_epoch"]
+                sum1 = (eng.cfg.root / "memory_summary.md").read_text(encoding="utf-8")
+                self.assertIn("KEEP", sum1)
+                self.assertNotIn("OLD", sum1)
+
+                # Path B: correct old_flag to NEW -> Phase 2 MUST run and publish NEW (no OLD, keeps KEEP)!
+                it_corr = it_retract + [
+                    _msg(4, "user", "svc old_flag is OLD again."),
+                    _msg(5, "user", "use NEW instead of OLD for svc old_flag."),
+                ]
+                claims_corr = [
+                    {"subject": "svc", "attribute": "old_flag", "value": "OLD", "quote": "svc old_flag is OLD again.", "source_seq": 4, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                    {"subject": "svc", "attribute": "old_flag", "value": "NEW", "quote": "use NEW instead of OLD for svc old_flag.", "source_seq": 5, "authority": "user_explicit", "operation": "supersede", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "svc has KEEP and OLD", "rollout_slug": "s1", "fact_claims": claims_corr}),
+                ):
+                    eng.record({"thread_id": "t-p5", "cwd": "/ws", "updated_at": 102, "items": it_corr})
+                mempipe.baseline_mod.reset_baseline(eng.cfg.root)
+                c_cor: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_fake_agent("- KEEP\n- NEW", c_cor)):
+                    res_cor = eng.consolidate_detailed()
+                self.assertEqual(res_cor["status"], "completed")
+                self.assertEqual(len(c_cor), 1, "correction must invoke consolidation model")
+                self.assertGreater(eng.get_l2_meta()["pub_epoch"], ep1)
+                sum2 = (eng.cfg.root / "memory_summary.md").read_text(encoding="utf-8")
+                self.assertIn("KEEP", sum2)
+                self.assertIn("NEW", sum2)
+                self.assertNotIn("OLD", sum2)
+
+                # Path C: publish failure preserves rebuild version across restart; retry succeeds; next run skips!
+                it_fail = it_corr + [_msg(6, "user", "retract svc old_flag NEW.")]
+                claims_fail = [
+                    {"subject": "svc", "attribute": "old_flag", "value": "NEW", "quote": "retract svc old_flag NEW.", "source_seq": 6, "authority": "user_explicit", "operation": "retract", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "svc has KEEP and OLD", "rollout_slug": "s1", "fact_claims": claims_fail}),
+                ):
+                    eng.record({"thread_id": "t-p5", "cwd": "/ws", "updated_at": 103, "items": it_fail})
+                mempipe.baseline_mod.reset_baseline(eng.cfg.root)
+                c_fail: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_fake_agent("- KEEP", c_fail, fail=True)):
+                    res_fail = eng.consolidate_detailed()
+                self.assertEqual(res_fail["status"], "failed")
+            finally:
+                eng.close()
+
+            # Restart DB: before retry_at expires, retry_backoff MUST be honored!
+            eng2 = engine.MemoryEngine(
+                home=home,
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key=scope,
+            )
+            try:
+                res_backoff = eng2.consolidate_detailed()
+                self.assertEqual(res_backoff["status"], "skipped")
+                self.assertEqual(res_backoff["reason"], "retry_backoff")
+
+                with mempipe.tx(eng2.conn):
+                    eng2.conn.execute("UPDATE jobs SET retry_at=NULL WHERE kind=?", (mempipe.PHASE2,))
+
+                # Simulate a concurrent fact retraction bumping phase2_fact_rebuild_ver mid-run.
+                bumped = {"done": False}
+                base_agent = make_fake_agent("- KEEP", [])
+
+                def bump_once_agent(cfg, stage_root, developer, goal, model):
+                    if not bumped["done"]:
+                        bumped["done"] = True
+                        with mempipe.tx(eng2.conn):
+                            cur_v = int(
+                                (eng2.conn.execute(
+                                    "SELECT value FROM rv_meta WHERE key='phase2_fact_rebuild_ver'"
+                                ).fetchone() or ["0"])[0]
+                            )
+                            eng2.conn.execute(
+                                "INSERT OR REPLACE INTO rv_meta(key, value) VALUES('phase2_fact_rebuild_ver', ?)",
+                                (str(cur_v + 1),),
+                            )
+                    return base_agent(cfg, stage_root, developer, goal, model)
+
+                c_ok: list[str] = []
+                def run_bump_tracked(cfg, stage_root, developer, goal, model):
+                    c_ok.append(goal)
+                    return bump_once_agent(cfg, stage_root, developer, goal, model)
+
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=run_bump_tracked):
+                    res_ok = eng2.consolidate_detailed()
+                self.assertEqual(res_ok["status"], "completed")
+                self.assertEqual(len(c_ok), 1)
+                # Newer version bumped mid-run MUST NOT be cleared!
+                after_ver = int(
+                    (eng2.conn.execute(
+                        "SELECT value FROM rv_meta WHERE key='phase2_fact_rebuild_ver'"
+                    ).fetchone() or ["0"])[0]
+                )
+                self.assertGreater(after_ver, 0, "concurrent bump of phase2_fact_rebuild_ver must stay pending")
+
+                # Second retry drains the concurrent bump and clears version to 0.
+                c_ok2: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_fake_agent("- KEEP", c_ok2)):
+                    res_ok2 = eng2.consolidate_detailed()
+                self.assertEqual(res_ok2["status"], "completed")
+                self.assertEqual(len(c_ok2), 1)
+
+                # Next run with no changes must skip.
+                c_skip: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_fake_agent("- KEEP", c_skip)):
+                    res_skip = eng2.consolidate_detailed()
+                self.assertEqual(res_skip["status"], "skipped")
+                self.assertEqual(len(c_skip), 0)
+            finally:
+                eng2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

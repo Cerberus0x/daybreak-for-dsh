@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, join, resolve, sep } from 'node:path'
 
@@ -593,17 +593,214 @@ function initSchema(db) {
     );
 
     CREATE TABLE IF NOT EXISTS pending_delete_propagations (
-      prop_id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      scope_key        TEXT NOT NULL,
-      source_thread_id TEXT NOT NULL,
-      lineage_json     TEXT NOT NULL DEFAULT '[]',
-      fingerprint_json TEXT NOT NULL DEFAULT '{}',
-      status           TEXT NOT NULL DEFAULT 'pending',
-      last_error       TEXT,
-      updated_at_ms    INTEGER NOT NULL,
+      prop_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope_key           TEXT NOT NULL,
+      source_thread_id    TEXT NOT NULL,
+      source_scope_key    TEXT NOT NULL DEFAULT '',
+      target_scope_key    TEXT NOT NULL DEFAULT '',
+      target_session_id   TEXT NOT NULL DEFAULT '',
+      exclude_ranges_json TEXT NOT NULL DEFAULT '[]',
+      stage               TEXT NOT NULL DEFAULT 'propagate',
+      lineage_json        TEXT NOT NULL DEFAULT '[]',
+      fingerprint_json    TEXT NOT NULL DEFAULT '{}',
+      status              TEXT NOT NULL DEFAULT 'pending',
+      last_error          TEXT,
+      updated_at_ms       INTEGER NOT NULL,
       UNIQUE(scope_key, source_thread_id)
     );
   `)
+  // Additive schema upgrades for existing control.sqlite DBs (#2, #3).
+  const tdCols = new Set(db.prepare('PRAGMA table_info(turn_deliveries)').all().map((r) => String(r.name)))
+  if (!tdCols.has('target_scope_key')) {
+    db.exec('ALTER TABLE turn_deliveries ADD COLUMN target_scope_key TEXT')
+  }
+  const pdCols = new Set(db.prepare('PRAGMA table_info(pending_delete_propagations)').all().map((r) => String(r.name)))
+  if (!pdCols.has('source_scope_key')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN source_scope_key TEXT NOT NULL DEFAULT ''")
+  }
+  if (!pdCols.has('target_scope_key')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN target_scope_key TEXT NOT NULL DEFAULT ''")
+  }
+  if (!pdCols.has('target_session_id')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN target_session_id TEXT NOT NULL DEFAULT ''")
+  }
+  if (!pdCols.has('exclude_ranges_json')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN exclude_ranges_json TEXT NOT NULL DEFAULT '[]'")
+  }
+  if (!pdCols.has('stage')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN stage TEXT NOT NULL DEFAULT 'propagate'")
+  }
+}
+
+/**
+ * Read-only scan of `<nextRootDir>/scopes/<scopeKey>/memories_v2_1.sqlite`
+ * to discover historical scope(s) containing `threadId` when control.sqlite
+ * and live sessions have no scope mapping (#2). Never opens writable or
+ * inspects `_legacy_unassigned`.
+ */
+export function findThreadScopesOnDisk(nextRootDir, threadId) {
+  const tid = typeof threadId === 'string' ? threadId.trim() : ''
+  if (!nextRootDir || !tid) return []
+  const sqliteMod = loadNodeSqlite()
+  if (!sqliteMod) return []
+  const scopesDir = join(nextRootDir, 'scopes')
+  if (!existsSync(scopesDir)) return []
+  let entries = []
+  try {
+    entries = readdirSync(scopesDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const found = []
+  for (const ent of entries) {
+    if (!ent || !ent.isDirectory()) continue
+    const skey = ent.name
+    if (!isValidScopeKey(skey) || skey === LEGACY_UNASSIGNED_SCOPE) continue
+    const dbPath = join(scopesDir, skey, 'memories_v2_1.sqlite')
+    if (!existsSync(dbPath)) continue
+    let db = null
+    try {
+      db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true })
+      const row = db
+        .prepare('SELECT 1 FROM stage1_outputs WHERE thread_id = ? LIMIT 1')
+        .get(tid)
+      if (row) found.push(skey)
+    } catch {
+      /* skip unreadable or uninitialized scope DB */
+    } finally {
+      if (db) {
+        try { db.close() } catch { /* ignore */ }
+      }
+    }
+  }
+  return found
+}
+
+/**
+ * Serialized background migration scheduler that safely handles late
+ * `workspaceRegistry` attachment during an in-flight fallback run (#8).
+ */
+export function createMigrationScheduler({
+  isAvailable,
+  isEnabled,
+  hasMigrationWork,
+  getRegistry,
+  buildInputs,
+  runMigrate,
+  onSuccess = () => {},
+  onError = () => {},
+  fallbackDelayMs = 8_000,
+  retryDelayMs = 15_000,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+  now = Date.now,
+} = {}) {
+  let state = 'idle' // 'idle' | 'running' | 'awaiting_workspace_registry' | 'completed' | 'failed_retryable'
+  let nextRetryAt = 0
+  let fallbackTimer = null
+  let needsRegistryRerun = false
+
+  function cancelTimer() {
+    if (fallbackTimer !== null) {
+      clearTimer(fallbackTimer)
+      fallbackTimer = null
+    }
+  }
+
+  function schedule({ allowWithoutRegistry = false } = {}) {
+    if (!isAvailable()) return
+    const reg = getRegistry()
+    if (state === 'running') {
+      if (reg !== null) needsRegistryRerun = true
+      return
+    }
+    if (state === 'completed') return
+    if (state === 'awaiting_workspace_registry' && reg === null) return
+    if (state === 'failed_retryable' && now() < nextRetryAt) return
+    if (!hasMigrationWork()) {
+      if (reg !== null) state = 'completed'
+      return
+    }
+    if (!isEnabled()) return
+    if (reg === null && !allowWithoutRegistry) {
+      if (fallbackTimer === null && state === 'idle') {
+        fallbackTimer = setTimer(() => {
+          fallbackTimer = null
+          if (getRegistry() === null) {
+            schedule({ allowWithoutRegistry: true })
+          } else {
+            schedule()
+          }
+        }, fallbackDelayMs)
+        if (fallbackTimer && typeof fallbackTimer.unref === 'function') fallbackTimer.unref()
+      }
+      return
+    }
+    cancelTimer()
+    state = 'running'
+    queueMicrotask(async () => {
+      let usedValidRegistry = false
+      try {
+        if (!isEnabled()) {
+          state = 'idle'
+          return
+        }
+        const activeReg = getRegistry()
+        usedValidRegistry = activeReg !== null
+        const inputs = await buildInputs(activeReg)
+        const res = await runMigrate(inputs, { usedValidRegistry })
+        if (res && res.ok) {
+          onSuccess(res, { usedValidRegistry })
+          if (usedValidRegistry) {
+            state = 'completed'
+            needsRegistryRerun = false
+          } else if (getRegistry() !== null || needsRegistryRerun) {
+            needsRegistryRerun = false
+            state = 'idle'
+            schedule()
+          } else {
+            state = 'awaiting_workspace_registry'
+          }
+        } else {
+          if (!usedValidRegistry && (getRegistry() !== null || needsRegistryRerun)) {
+            needsRegistryRerun = false
+            state = 'idle'
+            schedule()
+          } else {
+            state = 'failed_retryable'
+            nextRetryAt = now() + retryDelayMs
+          }
+        }
+      } catch (err) {
+        onError(err)
+        if (!usedValidRegistry && (getRegistry() !== null || needsRegistryRerun)) {
+          needsRegistryRerun = false
+          state = 'idle'
+          schedule()
+        } else {
+          state = 'failed_retryable'
+          nextRetryAt = now() + retryDelayMs
+        }
+      }
+    })
+  }
+
+  function notifyRegistryAttached() {
+    cancelTimer()
+    if (state === 'awaiting_workspace_registry') {
+      state = 'idle'
+    } else if (state === 'running' && getRegistry() !== null) {
+      needsRegistryRerun = true
+    }
+    schedule()
+  }
+
+  return {
+    schedule,
+    notifyRegistryAttached,
+    dispose: cancelTimer,
+    getState: () => state,
+  }
 }
 
 export function createReverieRecent({ nextRootDir, noteLine } = {}) {
@@ -787,20 +984,46 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     return out
   }
 
-  function enqueueDeletePropagation({ scopeKey, sourceThreadId, lineage = [], fingerprint = {}, lastError = null }) {
+  function enqueueDeletePropagation({
+    scopeKey,
+    sourceThreadId,
+    sourceScopeKey = '',
+    targetScopeKey = '',
+    targetSessionId = '',
+    excludeRanges = [],
+    stage = 'propagate',
+    lineage = [],
+    fingerprint = {},
+    lastError = null,
+  }) {
     const conn = ensureDb()
     if (!conn || !isValidScopeKey(scopeKey) || !sourceThreadId) return
+    const effSourceScope = isValidScopeKey(sourceScopeKey) ? sourceScopeKey : scopeKey
+    const effTargetScope = isValidScopeKey(targetScopeKey) ? targetScopeKey : ''
     conn
       .prepare(
-        'INSERT INTO pending_delete_propagations(scope_key, source_thread_id, lineage_json, fingerprint_json, status, last_error, updated_at_ms) ' +
-          "VALUES(?, ?, ?, ?, 'pending', ?, ?) " +
+        'INSERT INTO pending_delete_propagations(' +
+          '  scope_key, source_thread_id, source_scope_key, target_scope_key, target_session_id, ' +
+          '  exclude_ranges_json, stage, lineage_json, fingerprint_json, status, last_error, updated_at_ms' +
+          ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending\', ?, ?) ' +
           'ON CONFLICT(scope_key, source_thread_id) DO UPDATE SET ' +
-          'lineage_json = excluded.lineage_json, fingerprint_json = excluded.fingerprint_json, ' +
+          'source_scope_key = excluded.source_scope_key, ' +
+          'target_scope_key = excluded.target_scope_key, ' +
+          'target_session_id = excluded.target_session_id, ' +
+          'exclude_ranges_json = excluded.exclude_ranges_json, ' +
+          'stage = excluded.stage, ' +
+          'lineage_json = excluded.lineage_json, ' +
+          'fingerprint_json = excluded.fingerprint_json, ' +
           "status = 'pending', last_error = excluded.last_error, updated_at_ms = excluded.updated_at_ms",
       )
       .run(
         scopeKey,
         String(sourceThreadId),
+        effSourceScope,
+        effTargetScope,
+        String(targetSessionId || sourceThreadId),
+        JSON.stringify(Array.isArray(excludeRanges) ? excludeRanges : []),
+        String(stage || 'propagate'),
         JSON.stringify(Array.isArray(lineage) ? lineage : []),
         JSON.stringify(fingerprint && typeof fingerprint === 'object' ? fingerprint : {}),
         lastError ? String(lastError).slice(0, 200) : null,
@@ -820,24 +1043,27 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     const conn = ensureDb()
     if (!conn) return []
     return conn
-      .prepare("SELECT scope_key, source_thread_id, lineage_json, fingerprint_json, last_error FROM pending_delete_propagations WHERE status = 'pending' ORDER BY updated_at_ms ASC")
+      .prepare(
+        'SELECT scope_key, source_thread_id, source_scope_key, target_scope_key, target_session_id, ' +
+          '       exclude_ranges_json, stage, lineage_json, fingerprint_json, last_error ' +
+          "FROM pending_delete_propagations WHERE status = 'pending' ORDER BY updated_at_ms ASC",
+      )
       .all()
       .map((r) => {
         let lineage = []
         let fingerprint = {}
-        try {
-          lineage = JSON.parse(r.lineage_json || '[]')
-        } catch {
-          lineage = []
-        }
-        try {
-          fingerprint = JSON.parse(r.fingerprint_json || '{}')
-        } catch {
-          fingerprint = {}
-        }
+        let excludeRanges = []
+        try { lineage = JSON.parse(r.lineage_json || '[]') } catch { lineage = [] }
+        try { fingerprint = JSON.parse(r.fingerprint_json || '{}') } catch { fingerprint = {} }
+        try { excludeRanges = JSON.parse(r.exclude_ranges_json || '[]') } catch { excludeRanges = [] }
         return {
           scopeKey: String(r.scope_key),
           sourceThreadId: String(r.source_thread_id),
+          sourceScopeKey: String(r.source_scope_key || r.scope_key || ''),
+          targetScopeKey: String(r.target_scope_key || ''),
+          targetSessionId: String(r.target_session_id || r.source_thread_id || ''),
+          excludeRanges: Array.isArray(excludeRanges) ? excludeRanges : [],
+          stage: String(r.stage || 'propagate'),
           lineage,
           fingerprint,
           lastError: r.last_error || null,
@@ -1082,15 +1308,16 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     }
   }
 
-  function recordDelivery({ scopeKey, targetSessionId, deliveryKind, sourceRef, injectSeq }) {
+  function recordDelivery({ scopeKey, targetScopeKey = '', targetSessionId, deliveryKind, sourceRef, injectSeq }) {
     const conn = ensureDb()
     if (!conn || !Number.isInteger(injectSeq)) return
+    const tgtScope = isValidScopeKey(targetScopeKey) ? targetScopeKey : null
     conn
       .prepare(
-        'INSERT INTO turn_deliveries(scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) ' +
-          'VALUES(?, ?, ?, ?, ?, NULL)',
+        'INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) ' +
+          'VALUES(?, ?, ?, ?, ?, ?, NULL)',
       )
-      .run(String(scopeKey || ''), String(targetSessionId), String(deliveryKind), String(sourceRef), injectSeq)
+      .run(String(scopeKey || ''), tgtScope, String(targetSessionId), String(deliveryKind), String(sourceRef), injectSeq)
   }
 
   function evictDeliverySeqs(targetSessionId, seqs, evictSeq) {
@@ -1098,7 +1325,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (!conn || !Array.isArray(seqs) || seqs.length === 0) return []
     const affected = []
     const selectStmt = conn.prepare(
-      'SELECT delivery_id, delivery_kind, source_ref FROM turn_deliveries ' +
+      'SELECT delivery_id, scope_key, target_scope_key, delivery_kind, source_ref FROM turn_deliveries ' +
         'WHERE target_session_id = ? AND inject_seq = ? AND evict_seq IS NULL',
     )
     const updateStmt = conn.prepare('UPDATE turn_deliveries SET evict_seq = ? WHERE delivery_id = ?')
@@ -1118,7 +1345,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (!conn) return []
     return conn
       .prepare(
-        'SELECT delivery_id, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq ' +
+        'SELECT delivery_id, target_session_id, target_scope_key, delivery_kind, source_ref, inject_seq, evict_seq ' +
           'FROM turn_deliveries WHERE scope_key = ? AND source_ref = ? ORDER BY delivery_id ASC',
       )
       .all(String(scopeKey || ''), String(sourceRef))
@@ -1129,30 +1356,49 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (!conn) return []
     return conn
       .prepare(
-        'SELECT delivery_id, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq ' +
-          "FROM turn_deliveries WHERE scope_key = ? AND delivery_kind IN ('l2', 'compact_inherited_l2') AND evict_seq IS NULL",
+        'SELECT delivery_id, target_session_id, target_scope_key, delivery_kind, source_ref, inject_seq, evict_seq ' +
+          "FROM turn_deliveries WHERE scope_key = ? AND delivery_kind IN ('l2', 'compact_inherited_l2', 'profile', 'compact_inherited_profile') AND evict_seq IS NULL",
       )
       .all(String(scopeKey || ''))
   }
 
-  function findActiveL2RecipientsForLineage(scopeKey, lineageRows = []) {
+  function findActiveL2RecipientsForLineageWithScopes(scopeKey, lineageRows = []) {
     const conn = ensureDb()
     if (!conn || !Array.isArray(lineageRows) || lineageRows.length === 0) return []
     const rows = conn
       .prepare(
-        'SELECT DISTINCT target_session_id, source_ref FROM turn_deliveries ' +
-          "WHERE scope_key = ? AND delivery_kind IN ('l2', 'compact_inherited_l2')",
+        'SELECT DISTINCT target_session_id, target_scope_key, source_ref FROM turn_deliveries ' +
+          "WHERE scope_key = ? AND delivery_kind IN ('l2', 'compact_inherited_l2', 'profile', 'compact_inherited_profile')",
       )
       .all(String(scopeKey || ''))
-    const out = new Set()
+    const byTarget = new Map()
     for (const r of rows) {
       const ref = String(r.source_ref || '')
       const epoch = ref.startsWith('l2:') ? Number(ref.slice(3)) : 0
-      if (isEpochTainted(epoch, lineageRows)) {
-        out.add(String(r.target_session_id))
-      }
+      if (!isEpochTainted(epoch, lineageRows)) continue
+      const sid = String(r.target_session_id)
+      const tgtScope = r.target_scope_key ? String(r.target_scope_key) : ''
+      const key = sid + '|' + tgtScope
+      if (!byTarget.has(key)) byTarget.set(key, { targetSessionId: sid, targetScopeKey: tgtScope })
     }
-    return Array.from(out)
+    return Array.from(byTarget.values())
+  }
+
+  function findActiveL2RecipientsForLineage(scopeKey, lineageRows = []) {
+    const pairs = findActiveL2RecipientsForLineageWithScopes(scopeKey, lineageRows)
+    return Array.from(new Set(pairs.map((p) => p.targetSessionId)))
+  }
+
+  function listActiveDeliveryScopesForSession(targetSessionId) {
+    const conn = ensureDb()
+    if (!conn || !targetSessionId) return []
+    const rows = conn
+      .prepare(
+        'SELECT DISTINCT scope_key FROM turn_deliveries ' +
+          'WHERE target_session_id = ? AND evict_seq IS NULL',
+      )
+      .all(String(targetSessionId))
+    return rows.map((r) => String(r.scope_key || '')).filter((k) => isValidScopeKey(k))
   }
 
   function getActiveDeliveryRefsForSeqs(targetSessionId, seqs = []) {
@@ -1180,7 +1426,15 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     return out
   }
 
-  function resolveActiveSeqsForRefs(targetSessionId, refs = [], { deniedIds = null, taintedL2Lineage = null } = {}) {
+  function _lookupLineageForScope(taintedLineageByScope, rowScope, fallbackLineage) {
+    if (taintedLineageByScope instanceof Map) return taintedLineageByScope.get(rowScope) || null
+    if (taintedLineageByScope && typeof taintedLineageByScope === 'object') {
+      return taintedLineageByScope[rowScope] || null
+    }
+    return fallbackLineage
+  }
+
+  function resolveActiveSeqsForRefs(targetSessionId, refs = [], { deniedIds = null, taintedL2Lineage = null, taintedLineageByScope = null } = {}) {
     const conn = ensureDb()
     if (!conn || !targetSessionId || !Array.isArray(refs) || refs.length === 0) return []
     const denied = deniedIds instanceof Set ? deniedIds : new Set(listDeniedIds('session'))
@@ -1194,14 +1448,16 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     const refSet = new Set(refs.map((x) => x.sourceRef))
     const seqs = []
     for (const r of rows) {
-      const k = String(r.scope_key || '') + '|' + String(r.source_ref || '')
+      const rScope = String(r.scope_key || '')
+      const k = rScope + '|' + String(r.source_ref || '')
       if (refKeys.has(k) || refSet.has(String(r.source_ref || ''))) {
         seqs.push(Number(r.inject_seq))
         continue
       }
       if (r.delivery_kind === 'l2' || r.delivery_kind === 'compact_inherited_l2' || r.delivery_kind === 'profile' || r.delivery_kind === 'compact_inherited_profile') {
         const rawEpoch = String(r.source_ref || '').startsWith('l2:') ? Number(String(r.source_ref).slice(3)) : 0
-        if (Array.isArray(taintedL2Lineage) && isEpochTainted(rawEpoch, taintedL2Lineage)) {
+        const lineage = _lookupLineageForScope(taintedLineageByScope, rScope, taintedL2Lineage)
+        if (Array.isArray(lineage) && isEpochTainted(rawEpoch, lineage)) {
           seqs.push(Number(r.inject_seq))
         }
       } else if (denied.has(String(r.source_ref))) {
@@ -1272,13 +1528,13 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
       ? conn
           .prepare(
             'SELECT source_ref, inject_seq, evict_seq FROM turn_deliveries ' +
-              "WHERE target_session_id = ? AND scope_key = ? AND delivery_kind IN ('l2', 'compact_inherited_l2')",
+              "WHERE target_session_id = ? AND scope_key = ? AND delivery_kind IN ('l2', 'compact_inherited_l2', 'profile', 'compact_inherited_profile')",
           )
           .all(String(targetSessionId), String(scopeKey))
       : conn
           .prepare(
             'SELECT source_ref, inject_seq, evict_seq FROM turn_deliveries ' +
-              "WHERE target_session_id = ? AND delivery_kind IN ('l2', 'compact_inherited_l2')",
+              "WHERE target_session_id = ? AND delivery_kind IN ('l2', 'compact_inherited_l2', 'profile', 'compact_inherited_profile')",
           )
           .all(String(targetSessionId))
     const out = []
@@ -1295,16 +1551,28 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     return out
   }
 
-  function findDirectTaintedTargets(scopeKey, sourceSessionId) {
+  function findDirectTaintedTargetsWithScopes(scopeKey, sourceSessionId) {
     const conn = ensureDb()
     if (!conn) return []
     const rows = conn
       .prepare(
-        'SELECT DISTINCT target_session_id FROM turn_deliveries ' +
+        'SELECT DISTINCT target_session_id, target_scope_key FROM turn_deliveries ' +
           "WHERE scope_key = ? AND source_ref = ? AND delivery_kind IN ('l1', 'tool', 'compact_inherited')",
       )
       .all(String(scopeKey || ''), String(sourceSessionId))
-    return rows.map((r) => String(r.target_session_id)).filter((sid) => sid && sid !== sourceSessionId)
+    const byTarget = new Map()
+    for (const r of rows) {
+      const sid = String(r.target_session_id || '')
+      if (!sid || sid === sourceSessionId) continue
+      const tgtScope = r.target_scope_key ? String(r.target_scope_key) : ''
+      const key = sid + '|' + tgtScope
+      if (!byTarget.has(key)) byTarget.set(key, { targetSessionId: sid, targetScopeKey: tgtScope })
+    }
+    return Array.from(byTarget.values())
+  }
+
+  function findDirectTaintedTargets(scopeKey, sourceSessionId) {
+    return Array.from(new Set(findDirectTaintedTargetsWithScopes(scopeKey, sourceSessionId).map((x) => x.targetSessionId)))
   }
 
   function spoolUsageEvent({ scopeKey, callerSessionId, threadId, eventKind, tsSec = Math.floor(Date.now() / 1000) }) {
@@ -1414,6 +1682,27 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (sessionId) activeCompactions.add(sessionId)
   }
 
+  function _inheritEvictedDeliveries(sessionId, fallbackScopeKey, checkpointSeq, rows) {
+    if (!Array.isArray(rows) || rows.length === 0) return
+    const seenRefs = new Set()
+    for (const row of rows) {
+      const dKind = _inheritedDeliveryKind(row.delivery_kind, row.source_ref)
+      const refScope = (row.scope_key && String(row.scope_key)) || fallbackScopeKey || ''
+      const refTargetScope = (row.target_scope_key && String(row.target_scope_key)) || fallbackScopeKey || ''
+      const refKey = refScope + '|' + dKind + '|' + String(row.source_ref || '')
+      if (seenRefs.has(refKey)) continue
+      seenRefs.add(refKey)
+      recordDelivery({
+        scopeKey: refScope,
+        targetScopeKey: refTargetScope,
+        targetSessionId: sessionId,
+        deliveryKind: dKind,
+        sourceRef: row.source_ref,
+        injectSeq: checkpointSeq,
+      })
+    }
+  }
+
   function onCompactionSummary({ sessionId, scopeKey, shadowedSeqs = [], summarySeq = null, checkpointSeq = null }) {
     if (!sessionId) return
     const l2State = lastInjectedL2BySession.get(sessionId)
@@ -1424,25 +1713,10 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (profState && Number.isInteger(profState.seq) && shadowedSeqs.includes(profState.seq)) {
       lastInjectedProfileBySession.delete(sessionId)
     }
-    // Single-event callers (legacy tests passing explicit checkpointSeq) bind immediately.
+    // Single-event callers (legacy tests passing explicit checkpointSeq) bind immediately using shared inheritance helper (#3).
     if (Number.isInteger(checkpointSeq)) {
       const evicted = evictDeliverySeqs(sessionId, shadowedSeqs, checkpointSeq)
-      if (evicted.length > 0) {
-        const seenRefs = new Set()
-        for (const row of evicted) {
-          const dKind = _inheritedDeliveryKind(row.delivery_kind, row.source_ref)
-          const refKey = dKind + '|' + row.source_ref
-          if (seenRefs.has(refKey)) continue
-          seenRefs.add(refKey)
-          recordDelivery({
-            scopeKey,
-            targetSessionId: sessionId,
-            deliveryKind: dKind,
-            sourceRef: row.source_ref,
-            injectSeq: checkpointSeq,
-          })
-        }
-      }
+      _inheritEvictedDeliveries(sessionId, scopeKey || '', checkpointSeq, evicted)
       return
     }
     // Real DSH 2-event compaction: stash shadowed refs at compaction/summary and bind on the
@@ -1451,7 +1725,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     const evictedRows = []
     if (conn && Array.isArray(shadowedSeqs) && shadowedSeqs.length > 0) {
       const sel = conn.prepare(
-        'SELECT delivery_id, delivery_kind, source_ref, scope_key FROM turn_deliveries ' +
+        'SELECT delivery_id, delivery_kind, source_ref, scope_key, target_scope_key FROM turn_deliveries ' +
           'WHERE target_session_id = ? AND inject_seq = ? AND evict_seq IS NULL',
       )
       for (const seq of shadowedSeqs) {
@@ -1491,23 +1765,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (profState && Number.isInteger(profState.seq) && pending.shadowedSeqs.includes(profState.seq)) {
       lastInjectedProfileBySession.delete(sessionId)
     }
-    if (rowsToInherit.length > 0) {
-      const seenRefs = new Set()
-      for (const row of rowsToInherit) {
-        const dKind = _inheritedDeliveryKind(row.delivery_kind, row.source_ref)
-        const refScope = row.scope_key || effectiveScope
-        const refKey = refScope + '|' + dKind + '|' + row.source_ref
-        if (seenRefs.has(refKey)) continue
-        seenRefs.add(refKey)
-        recordDelivery({
-          scopeKey: refScope,
-          targetSessionId: sessionId,
-          deliveryKind: dKind,
-          sourceRef: row.source_ref,
-          injectSeq: checkpointSeq,
-        })
-      }
-    }
+    _inheritEvictedDeliveries(sessionId, effectiveScope, checkpointSeq, rowsToInherit)
     return true
   }
 
@@ -1584,7 +1842,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     return applied
   }
 
-  async function applySurfaceReplacesAsync(session, seqs, { sessionStore = null, reason = 'memory_removed' } = {}) {
+  async function applySurfaceReplacesAsync(session, seqs, { sessionStore = null, reason = 'memory_removed', onReplaced = null } = {}) {
     if (!session || typeof session.append !== 'function' || !Array.isArray(seqs) || seqs.length === 0) return 0
     const sid = session.id || (session.header && session.header.id) || ''
     if (sessionStore && typeof sessionStore.get === 'function' && sessionStore.get(sid) !== session) {
@@ -1650,7 +1908,12 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
       if (!repl) continue
       try {
         const appended = _appendReplacementAndVerify(session, sid, oldSeq, repl)
-        if (appended) applied += 1
+        if (appended) {
+          applied += 1
+          if (typeof onReplaced === 'function') {
+            try { onReplaced({ oldSeq, newSeq: appended.seq, oldEv }) } catch { /* ignore */ }
+          }
+        }
       } catch {
         // Keep delivery open and retain source ref for retry if session is still active.
         const refs = getActiveDeliveryRefsForSeqs(sid, [oldSeq])
@@ -1686,7 +1949,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     })
   }
 
-  function onCompactionEnd(sessionId, session = null, { sessionStore = null, taintedL2Lineage = null } = {}) {
+  function onCompactionEnd(sessionId, session = null, { sessionStore = null, taintedL2Lineage = null, taintedLineageByScope = null } = {}) {
     if (!sessionId) return
     activeCompactions.delete(sessionId)
     pendingCompactionShadow.delete(sessionId)
@@ -1698,7 +1961,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     const rawSeqs = queued.filter((x) => x && x.kind !== 'ref' && Number.isInteger(x.seq)).map((x) => x.seq)
     const resolvedSeqs =
       refItems.length > 0
-        ? resolveActiveSeqsForRefs(sessionId, refItems, { taintedL2Lineage })
+        ? resolveActiveSeqsForRefs(sessionId, refItems, { taintedL2Lineage, taintedLineageByScope })
         : []
     const allSeqs = Array.from(new Set([...resolvedSeqs, ...rawSeqs]))
     if (allSeqs.length > 0) {
@@ -1709,7 +1972,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     }
   }
 
-  function getSeqsToSweepForSession(sessionId, { deniedIds = null, taintedL2Lineage = null, scopeKey = '' } = {}) {
+  function getSeqsToSweepForSession(sessionId, { deniedIds = null, taintedL2Lineage = null, taintedLineageByScope = null, scopeKey = '' } = {}) {
     const conn = ensureDb()
     if (!conn || !sessionId) return []
     const denied = deniedIds instanceof Set ? deniedIds : new Set(listDeniedIds('session'))
@@ -1721,7 +1984,8 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
       .all(String(sessionId))
     const seqs = []
     for (const r of rows) {
-      if (scopeKey && r.scope_key && r.scope_key !== scopeKey) continue
+      const rScope = String(r.scope_key || '')
+      if (!taintedLineageByScope && scopeKey && rScope && rScope !== scopeKey) continue
       if (
         r.delivery_kind === 'l2' ||
         r.delivery_kind === 'compact_inherited_l2' ||
@@ -1731,7 +1995,8 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
         const rawEpoch = String(r.source_ref || '').startsWith('l2:')
           ? Number(String(r.source_ref).slice(3))
           : 0
-        if (Array.isArray(taintedL2Lineage) && isEpochTainted(rawEpoch, taintedL2Lineage)) {
+        const lineage = _lookupLineageForScope(taintedLineageByScope, rScope, taintedL2Lineage)
+        if (Array.isArray(lineage) && isEpochTainted(rawEpoch, lineage)) {
           seqs.push(Number(r.inject_seq))
         }
       } else if (denied.has(String(r.source_ref))) {
@@ -1889,6 +2154,8 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     findActiveDeliveriesForSource,
     findActiveL2Deliveries,
     findActiveL2RecipientsForLineage,
+    findActiveL2RecipientsForLineageWithScopes,
+    listActiveDeliveryScopesForSession,
     getActiveDeliveryRefsForSeqs,
     resolveActiveSeqsForRefs,
     hasActiveL2Delivery,
@@ -1896,6 +2163,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     getTaintWindowsForTarget,
     getL2TaintWindowsForTarget,
     findDirectTaintedTargets,
+    findDirectTaintedTargetsWithScopes,
     spoolUsageEvent,
     getUnflushedUsage,
     markUsageFlushed,

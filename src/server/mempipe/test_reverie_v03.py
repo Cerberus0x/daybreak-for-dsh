@@ -635,6 +635,244 @@ class ReverieV03KernelTests(unittest.TestCase):
             finally:
                 eng.close()
 
+    def test_pr2_1_deleted_exclusion_persists_after_rebuild_restart_open_seal_and_second_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_pr2_1"
+            prompts: list[str] = []
+
+            def fake_call_model(cfg, model, dev, user, schema=None, schema_name="mempipe"):
+                prompts.append(user)
+                return json.dumps({
+                    "rollout_summary": f"summary_turn_{len(prompts)}",
+                    "rollout_slug": "pr2-1",
+                    "fact_claims": [],
+                })
+
+            with mock.patch.object(mempipe, "call_model", side_effect=fake_call_model):
+                eng = engine.MemoryEngine(
+                    home=home,
+                    base_url="http://127.0.0.1:1/v1",
+                    api_key="k",
+                    extract_model="m",
+                    consolidation_model="m",
+                    scope_key="ws_1111000011110000",
+                )
+                try:
+                    evs_1 = [
+                        _make_user_ev(1, "KEEP_MSG_1"),
+                        _make_assistant_ev(2, "OLD_REPLY_2"),
+                    ]
+                    r0 = eng.record(adapter.from_dsh_v4_events(evs_1, thread_id="t-pr2-1", cwd="/ws"))
+                    self.assertEqual(r0["outcome"], "Claimed")
+                    self.assertIn("OLD_REPLY_2", prompts[-1])
+
+                    # Exclude seq=2 and complete clean rebuild.
+                    eng.mark_taint_reextract("t-pr2-1", True, exclude_seq_ranges=[[2, 2]])
+                    r1 = eng.record(adapter.from_dsh_v4_events(evs_1, thread_id="t-pr2-1", cwd="/ws"))
+                    self.assertEqual(r1["outcome"], "Claimed")
+                    self.assertNotIn("OLD_REPLY_2", prompts[-1])
+                    self.assertIn("KEEP_MSG_1", prompts[-1])
+                finally:
+                    eng.close()
+
+                # Simulate process restart, append NEW_USER & NEW_REPLY, capture TWICE.
+                prompts.clear()
+                eng2 = engine.MemoryEngine(
+                    home=home,
+                    base_url="http://127.0.0.1:1/v1",
+                    api_key="k",
+                    extract_model="m",
+                    consolidation_model="m",
+                    scope_key="ws_1111000011110000",
+                )
+                try:
+                    evs_2 = [
+                        _make_user_ev(1, "KEEP_MSG_1", ts="2026-12-01T00:00:00Z"),
+                        _make_assistant_ev(2, "OLD_REPLY_2"),
+                        _make_user_ev(3, "NEW_USER_3", ts="2026-12-01T00:00:03Z"),
+                        _make_assistant_ev(4, "NEW_REPLY_4"),
+                    ]
+                    payload_2 = adapter.from_dsh_v4_events(evs_2, thread_id="t-pr2-1", cwd="/ws")
+                    r2a = eng2.record(payload_2)
+                    self.assertEqual(r2a["outcome"], "Claimed")
+                    r2b = eng2.record(payload_2)
+                    self.assertEqual(r2b["outcome"], "SkippedUpToDate")
+
+                    joined = "\n".join(prompts)
+                    self.assertNotIn("OLD_REPLY_2", joined, "excluded OLD_REPLY_2 must not re-enter extraction after restart")
+                    self.assertEqual(joined.count("NEW_USER_3"), 1, "NEW_USER_3 must be processed exactly once")
+                    self.assertEqual(joined.count("NEW_REPLY_4"), 1, "NEW_REPLY_4 must be processed exactly once")
+
+                    active_texts = [
+                        r[0]
+                        for r in eng2.conn.execute(
+                            "SELECT text FROM evidence_spans WHERE session_id='t-pr2-1' AND state='active'"
+                        ).fetchall()
+                    ]
+                    self.assertFalse(any("OLD_REPLY_2" in t for t in active_texts))
+                    self.assertTrue(any("NEW_USER_3" in t for t in active_texts))
+                    self.assertTrue(any("NEW_REPLY_4" in t for t in active_texts))
+                    out_row = eng2.conn.execute(
+                        "SELECT rollout_summary FROM stage1_outputs WHERE thread_id='t-pr2-1'"
+                    ).fetchone()
+                    self.assertNotIn("OLD_REPLY_2", out_row[0])
+
+                    # Open range [5, None]: reply seq=6 excluded, then sealed at replacement seq=7, reply seq=8 captured!
+                    prompts.clear()
+                    eng2.mark_taint_reextract("t-pr2-1", True, exclude_seq_ranges=[[5, None]])
+                    evs_3 = evs_2 + [
+                        {"type": "user/message", "seq": 5, "time": "2026-12-01T00:00:05Z", "data": {"source": {"kind": "reverie-profile"}, "content": [{"type": "text", "text": "OLD_INJECTED_5"}]}},
+                        _make_assistant_ev(6, "PRE_SWEEP_OLD_6"),
+                    ]
+                    eng2.record(adapter.from_dsh_v4_events(evs_3, thread_id="t-pr2-1", cwd="/ws"))
+                    self.assertNotIn("PRE_SWEEP_OLD_6", "\n".join(prompts))
+                    self.assertNotIn("OLD_REPLY_2", "\n".join(prompts))
+
+                    # Seal open range via confirmed removal replacement event at seq=7, append new reply seq=8.
+                    prompts.clear()
+                    evs_4 = evs_3 + [
+                        {
+                            "type": "user/message",
+                            "seq": 7,
+                            "time": "2026-12-01T00:00:07Z",
+                            "sourceEventSeqs": [5],
+                            "data": {"source": {"kind": "reverie-profile", "removed": True}, "content": [{"type": "text", "text": "[memory removed]"}]},
+                        },
+                        _make_assistant_ev(8, "POST_SWEEP_NEW_8"),
+                    ]
+                    r4 = eng2.record(adapter.from_dsh_v4_events(evs_4, thread_id="t-pr2-1", cwd="/ws"))
+                    self.assertEqual(r4["outcome"], "Claimed")
+                    self.assertIn("POST_SWEEP_NEW_8", "\n".join(prompts), "post-sweep reply must not be swallowed")
+                    self.assertNotIn("PRE_SWEEP_OLD_6", "\n".join(prompts))
+
+                    # Second deletion adds [4, 4]; prior ranges [2, 2] and [5, 7] must stay persisted!
+                    prompts.clear()
+                    eng2.mark_taint_reextract("t-pr2-1", True, exclude_seq_ranges=[[4, 4]])
+                    r5 = eng2.record(adapter.from_dsh_v4_events(evs_4, thread_id="t-pr2-1", cwd="/ws"))
+                    self.assertEqual(r5["outcome"], "Claimed")
+                    p5 = "\n".join(prompts)
+                    self.assertNotIn("OLD_REPLY_2", p5)
+                    self.assertNotIn("NEW_REPLY_4", p5)
+                    self.assertNotIn("PRE_SWEEP_OLD_6", p5)
+                    self.assertIn("POST_SWEEP_NEW_8", p5)
+                finally:
+                    eng2.close()
+
+    def test_pr2_7_legacy_cursor_migration_with_memory_tools_nonzero_offset_and_has_more(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "proj-cur"
+            ws_dir.mkdir()
+            ws_key = migrator.scope_key_for_workspace(str(ws_dir))
+            legacy_home = root / "legacy"
+            next_root = root / "next"
+
+            # Seed legacy v0.2.2 DB with cursor count=4 for [U1, memory_search call, memory_search result, A1].
+            leg_cfg = mempipe.Config(home=legacy_home, version="v2")
+            leg_conn = mempipe.db(leg_cfg)
+            try:
+                tok = mempipe.claim_stage1(leg_conn, "t-cur-1", 100)[1]
+                mempipe.mark_stage1_succeeded(leg_conn, "t-cur-1", tok, 100, "", "legacy summary", "cur-1", sync_cwd=str(ws_dir))
+                with mempipe.tx(leg_conn):
+                    leg_conn.execute(
+                        "UPDATE stage1_outputs SET sync_cwd=? WHERE thread_id='t-cur-1'",
+                        (str(ws_dir),),
+                    )
+                    leg_conn.execute(
+                        "UPDATE stage1_cursors SET processed_item_count=4, processed_item_offset=0, has_more=0, "
+                        "cursor_schema_v=2 WHERE thread_id='t-cur-1'"
+                    )
+                tok2 = mempipe.claim_stage1(leg_conn, "t-cur-off", 100)[1]
+                mempipe.mark_stage1_succeeded(leg_conn, "t-cur-off", tok2, 100, "", "legacy off", "cur-off", sync_cwd=str(ws_dir))
+                with mempipe.tx(leg_conn):
+                    leg_conn.execute(
+                        "UPDATE stage1_outputs SET sync_cwd=? WHERE thread_id='t-cur-off'",
+                        (str(ws_dir),),
+                    )
+                    leg_conn.execute(
+                        "UPDATE stage1_cursors SET processed_item_count=0, processed_item_offset=12, has_more=1, "
+                        "cursor_schema_v=2 WHERE thread_id='t-cur-off'"
+                    )
+            finally:
+                leg_conn.close()
+
+            migrator.migrate_v022_to_next(legacy_home, next_root, workspace_mappings={str(ws_dir): ws_key})
+            sc_home = next_root / "scopes" / ws_key
+
+            prompts: list[str] = []
+
+            def fake_call_model(cfg, model, dev, user, schema=None, schema_name="mempipe"):
+                prompts.append(user)
+                return json.dumps({
+                    "rollout_summary": f"migrated_summary_{len(prompts)}",
+                    "rollout_slug": "migrated",
+                    "fact_claims": [],
+                })
+
+            with mock.patch.object(mempipe, "call_model", side_effect=fake_call_model):
+                eng = engine.MemoryEngine(
+                    home=sc_home,
+                    base_url="http://127.0.0.1:1/v1",
+                    api_key="k",
+                    extract_model="m",
+                    consolidation_model="m",
+                    scope_key=ws_key,
+                )
+                try:
+                    # After appending U2, A2, filtered item count is STILL 4 ([U1, A1, U2, A2])!
+                    evs = [
+                        _make_user_ev(1, "U1_OLD", ts="2026-12-01T00:00:01Z"),
+                        {"type": "tool/call", "seq": 2, "time": "2026-12-01T00:00:02Z", "data": {"name": "memory_search", "callId": "mc-1", "arguments": {"query": "x"}}},
+                        _make_tool_result_ev(3, "mc-1", "SECRET_TOOL_RESULT_XYZ"),
+                        _make_assistant_ev(4, "A1_OLD"),
+                        _make_user_ev(5, "U2_NEW_MUST_SEE", ts="2026-12-01T00:00:05Z"),
+                        _make_assistant_ev(6, "A2_NEW_MUST_SEE"),
+                    ]
+                    payload = adapter.from_dsh_v4_events(evs, thread_id="t-cur-1", cwd=str(ws_dir))
+                    self.assertEqual(len(payload["items"]), 4)
+                    r1 = eng.record(payload)
+                    self.assertEqual(r1["outcome"], "Claimed")
+                    self.assertEqual(r1["cursor_schema_v"], 2)
+                    joined = "\n".join(prompts)
+                    self.assertEqual(joined.count("U2_NEW_MUST_SEE"), 1, "U2 must enter extraction once")
+                    self.assertEqual(joined.count("A2_NEW_MUST_SEE"), 1, "A2 must enter extraction once")
+                    self.assertNotIn("SECRET_TOOL_RESULT_XYZ", joined, "memory_search tool output must not enter extraction")
+
+                    # Non-zero legacy offset + has_more=1 must replay cleanly without dropping long message tail.
+                    prompts.clear()
+                    eng.cfg.rollout_token_limit = 60
+                    long_msg = ("HEAD_LONG_" * 20) + "LONG_TAIL_TOKEN_99"
+                    evs_off = [_make_user_ev(1, long_msg, ts="2026-12-01T00:00:10Z")]
+                    p_off = adapter.from_dsh_v4_events(evs_off, thread_id="t-cur-off", cwd=str(ws_dir))
+                    res_off = eng.record(p_off)
+                    self.assertEqual(res_off["outcome"], "Claimed")
+                    for _ in range(10):
+                        if not res_off["has_more"]:
+                            break
+                        res_off = eng.record(p_off)
+                    self.assertFalse(res_off["has_more"])
+                    self.assertIn("LONG_TAIL_TOKEN_99", "\n".join(prompts))
+                finally:
+                    eng.close()
+
+                # Restart and re-run -> SkippedUpToDate, zero duplicate spans.
+                eng2 = engine.MemoryEngine(
+                    home=sc_home,
+                    base_url="http://127.0.0.1:1/v1",
+                    api_key="k",
+                    extract_model="m",
+                    consolidation_model="m",
+                    scope_key=ws_key,
+                )
+                try:
+                    self.assertEqual(eng2.record(payload)["outcome"], "SkippedUpToDate")
+                    dup_rows = eng2.conn.execute(
+                        "SELECT dedupe_key, COUNT(*) AS c FROM evidence_spans WHERE session_id='t-cur-1' GROUP BY dedupe_key HAVING c > 1"
+                    ).fetchall()
+                    self.assertEqual(dup_rows, [])
+                finally:
+                    eng2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
