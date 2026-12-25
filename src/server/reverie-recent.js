@@ -493,6 +493,49 @@ export function buildReplacementEvent(oldEvent, { reason = 'memory_removed' } = 
   }
 }
 
+export function unionSeqRangesJs(a = [], b = []) {
+  const closed = []
+  const openStarts = new Set()
+  for (const entry of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+    if (!Array.isArray(entry) || entry.length < 1) continue
+    const lo = entry[0]
+    const hi = entry.length > 1 ? entry[1] : null
+    if (!Number.isInteger(lo) || lo < 0) continue
+    if (hi === null || hi === undefined) {
+      openStarts.add(lo)
+    } else if (Number.isInteger(hi) && hi >= lo) {
+      closed.push([lo, hi])
+    }
+  }
+  const mergedClosed = []
+  if (closed.length > 0) {
+    closed.sort((x, y) => x[0] - y[0] || x[1] - y[1])
+    mergedClosed.push([closed[0][0], closed[0][1]])
+    for (let i = 1; i < closed.length; i += 1) {
+      const [lo, hi] = closed[i]
+      const cur = mergedClosed[mergedClosed.length - 1]
+      if (lo <= cur[1] + 1) {
+        if (hi > cur[1]) cur[1] = hi
+      } else {
+        mergedClosed.push([lo, hi])
+      }
+    }
+  }
+  const out = [...mergedClosed, ...Array.from(openStarts).sort((x, y) => x - y).map((lo) => [lo, null])]
+  out.sort((x, y) => x[0] - y[0] || (x[1] === null ? 1 : 0) - (y[1] === null ? 1 : 0) || (x[1] || 0) - (y[1] || 0))
+  return out
+}
+
+export function seqRangesEqualJs(a = [], b = []) {
+  const na = unionSeqRangesJs(a, [])
+  const nb = unionSeqRangesJs(b, [])
+  if (na.length !== nb.length) return false
+  for (let i = 0; i < na.length; i += 1) {
+    if (na[i][0] !== nb[i][0] || na[i][1] !== nb[i][1]) return false
+  }
+  return true
+}
+
 export function isEpochTainted(epoch, lineageRows = []) {
   if (!Number.isInteger(epoch) || epoch <= 0) return false
   for (const row of lineageRows) {
@@ -593,19 +636,21 @@ function initSchema(db) {
     );
 
     CREATE TABLE IF NOT EXISTS pending_delete_propagations (
-      prop_id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      scope_key           TEXT NOT NULL,
-      source_thread_id    TEXT NOT NULL,
-      source_scope_key    TEXT NOT NULL DEFAULT '',
-      target_scope_key    TEXT NOT NULL DEFAULT '',
-      target_session_id   TEXT NOT NULL DEFAULT '',
-      exclude_ranges_json TEXT NOT NULL DEFAULT '[]',
-      stage               TEXT NOT NULL DEFAULT 'propagate',
-      lineage_json        TEXT NOT NULL DEFAULT '[]',
-      fingerprint_json    TEXT NOT NULL DEFAULT '{}',
-      status              TEXT NOT NULL DEFAULT 'pending',
-      last_error          TEXT,
-      updated_at_ms       INTEGER NOT NULL,
+      prop_id                INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope_key              TEXT NOT NULL,
+      source_thread_id       TEXT NOT NULL,
+      source_scope_key       TEXT NOT NULL DEFAULT '',
+      target_scope_key       TEXT NOT NULL DEFAULT '',
+      target_session_id      TEXT NOT NULL DEFAULT '',
+      origin_source_id       TEXT NOT NULL DEFAULT '',
+      origin_source_ids_json TEXT NOT NULL DEFAULT '[]',
+      exclude_ranges_json    TEXT NOT NULL DEFAULT '[]',
+      stage                  TEXT NOT NULL DEFAULT 'propagate',
+      lineage_json           TEXT NOT NULL DEFAULT '[]',
+      fingerprint_json       TEXT NOT NULL DEFAULT '{}',
+      status                 TEXT NOT NULL DEFAULT 'pending',
+      last_error             TEXT,
+      updated_at_ms          INTEGER NOT NULL,
       UNIQUE(scope_key, source_thread_id)
     );
   `)
@@ -629,6 +674,12 @@ function initSchema(db) {
   }
   if (!pdCols.has('stage')) {
     db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN stage TEXT NOT NULL DEFAULT 'propagate'")
+  }
+  if (!pdCols.has('origin_source_id')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN origin_source_id TEXT NOT NULL DEFAULT ''")
+  }
+  if (!pdCols.has('origin_source_ids_json')) {
+    db.exec("ALTER TABLE pending_delete_propagations ADD COLUMN origin_source_ids_json TEXT NOT NULL DEFAULT '[]'")
   }
 }
 
@@ -990,6 +1041,8 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     sourceScopeKey = '',
     targetScopeKey = '',
     targetSessionId = '',
+    originSourceId = '',
+    originSourceIds = [],
     excludeRanges = [],
     stage = 'propagate',
     lineage = [],
@@ -1000,16 +1053,77 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     if (!conn || !isValidScopeKey(scopeKey) || !sourceThreadId) return
     const effSourceScope = isValidScopeKey(sourceScopeKey) ? sourceScopeKey : scopeKey
     const effTargetScope = isValidScopeKey(targetScopeKey) ? targetScopeKey : ''
+    const incomingOrigins = Array.from(
+      new Set([
+        ...(originSourceId ? [String(originSourceId)] : []),
+        ...(Array.isArray(originSourceIds) ? originSourceIds.filter(Boolean).map(String) : []),
+      ]),
+    )
+    const incomingRanges = unionSeqRangesJs(Array.isArray(excludeRanges) ? excludeRanges : [], [])
+    const incomingLineage = Array.isArray(lineage) ? lineage : []
+    const stageRank = (st) => {
+      if (st === 'unresolved_scope' || st === 'unresolved_l2_scope') return 4
+      if (st === 'quarantine') return 3
+      if (st === 'propagate') return 2
+      return 1
+    }
+    const existing = conn
+      .prepare(
+        'SELECT status, source_scope_key, target_scope_key, target_session_id, origin_source_id, origin_source_ids_json, ' +
+          'exclude_ranges_json, stage, lineage_json, fingerprint_json ' +
+          'FROM pending_delete_propagations WHERE scope_key = ? AND source_thread_id = ?',
+      )
+      .get(scopeKey, String(sourceThreadId))
+    let effOrigins = incomingOrigins
+    let effRanges = incomingRanges
+    let effLineage = incomingLineage
+    let effStage = String(stage || 'propagate')
+    let effFingerprint = fingerprint && typeof fingerprint === 'object' ? fingerprint : {}
+    let effOriginSingle = incomingOrigins[0] || ''
+    if (existing && existing.status === 'pending') {
+      let prevRanges = []
+      let prevLineage = []
+      let prevOrigins = []
+      let prevFp = {}
+      try { prevRanges = JSON.parse(existing.exclude_ranges_json || '[]') } catch { prevRanges = [] }
+      try { prevLineage = JSON.parse(existing.lineage_json || '[]') } catch { prevLineage = [] }
+      try { prevOrigins = JSON.parse(existing.origin_source_ids_json || '[]') } catch { prevOrigins = [] }
+      try { prevFp = JSON.parse(existing.fingerprint_json || '{}') } catch { prevFp = {} }
+      effRanges = unionSeqRangesJs(prevRanges, incomingRanges)
+      effOrigins = Array.from(
+        new Set([
+          ...(existing.origin_source_id ? [String(existing.origin_source_id)] : []),
+          ...(Array.isArray(prevOrigins) ? prevOrigins.filter(Boolean).map(String) : []),
+          ...incomingOrigins,
+        ]),
+      )
+      effOriginSingle = effOrigins[0] || String(existing.origin_source_id || '')
+      const linMap = new Map()
+      for (const lr of [...(Array.isArray(prevLineage) ? prevLineage : []), ...incomingLineage]) {
+        if (!lr || typeof lr !== 'object') continue
+        const lk = `${lr.thread_id || ''}|${lr.first_pub_epoch ?? ''}|${lr.removed_pub_epoch ?? ''}`
+        if (!linMap.has(lk)) linMap.set(lk, lr)
+      }
+      effLineage = Array.from(linMap.values())
+      if (Object.keys(effFingerprint).length === 0 && prevFp && typeof prevFp === 'object') {
+        effFingerprint = prevFp
+      }
+      if (stageRank(String(existing.stage || 'propagate')) > stageRank(effStage)) {
+        effStage = String(existing.stage)
+      }
+    }
     conn
       .prepare(
         'INSERT INTO pending_delete_propagations(' +
           '  scope_key, source_thread_id, source_scope_key, target_scope_key, target_session_id, ' +
-          '  exclude_ranges_json, stage, lineage_json, fingerprint_json, status, last_error, updated_at_ms' +
-          ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending\', ?, ?) ' +
+          '  origin_source_id, origin_source_ids_json, exclude_ranges_json, stage, lineage_json, fingerprint_json, status, last_error, updated_at_ms' +
+          ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending\', ?, ?) ' +
           'ON CONFLICT(scope_key, source_thread_id) DO UPDATE SET ' +
           'source_scope_key = excluded.source_scope_key, ' +
           'target_scope_key = excluded.target_scope_key, ' +
           'target_session_id = excluded.target_session_id, ' +
+          'origin_source_id = excluded.origin_source_id, ' +
+          'origin_source_ids_json = excluded.origin_source_ids_json, ' +
           'exclude_ranges_json = excluded.exclude_ranges_json, ' +
           'stage = excluded.stage, ' +
           'lineage_json = excluded.lineage_json, ' +
@@ -1022,10 +1136,12 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
         effSourceScope,
         effTargetScope,
         String(targetSessionId || sourceThreadId),
-        JSON.stringify(Array.isArray(excludeRanges) ? excludeRanges : []),
-        String(stage || 'propagate'),
-        JSON.stringify(Array.isArray(lineage) ? lineage : []),
-        JSON.stringify(fingerprint && typeof fingerprint === 'object' ? fingerprint : {}),
+        effOriginSingle,
+        JSON.stringify(effOrigins),
+        JSON.stringify(effRanges),
+        effStage,
+        JSON.stringify(effLineage),
+        JSON.stringify(effFingerprint),
         lastError ? String(lastError).slice(0, 200) : null,
         Date.now(),
       )
@@ -1045,7 +1161,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     return conn
       .prepare(
         'SELECT scope_key, source_thread_id, source_scope_key, target_scope_key, target_session_id, ' +
-          '       exclude_ranges_json, stage, lineage_json, fingerprint_json, last_error ' +
+          '       origin_source_id, origin_source_ids_json, exclude_ranges_json, stage, lineage_json, fingerprint_json, last_error ' +
           "FROM pending_delete_propagations WHERE status = 'pending' ORDER BY updated_at_ms ASC",
       )
       .all()
@@ -1053,15 +1169,26 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
         let lineage = []
         let fingerprint = {}
         let excludeRanges = []
+        let originSourceIds = []
         try { lineage = JSON.parse(r.lineage_json || '[]') } catch { lineage = [] }
         try { fingerprint = JSON.parse(r.fingerprint_json || '{}') } catch { fingerprint = {} }
         try { excludeRanges = JSON.parse(r.exclude_ranges_json || '[]') } catch { excludeRanges = [] }
+        try { originSourceIds = JSON.parse(r.origin_source_ids_json || '[]') } catch { originSourceIds = [] }
+        const originSingle = String(r.origin_source_id || '')
+        const origins = Array.from(
+          new Set([
+            ...(originSingle ? [originSingle] : []),
+            ...(Array.isArray(originSourceIds) ? originSourceIds.filter(Boolean).map(String) : []),
+          ]),
+        )
         return {
           scopeKey: String(r.scope_key),
           sourceThreadId: String(r.source_thread_id),
           sourceScopeKey: String(r.source_scope_key || r.scope_key || ''),
           targetScopeKey: String(r.target_scope_key || ''),
           targetSessionId: String(r.target_session_id || r.source_thread_id || ''),
+          originSourceId: originSingle || origins[0] || '',
+          originSourceIds: origins,
           excludeRanges: Array.isArray(excludeRanges) ? excludeRanges : [],
           stage: String(r.stage || 'propagate'),
           lineage,
@@ -1444,13 +1571,22 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
           'WHERE target_session_id = ? AND evict_seq IS NULL',
       )
       .all(String(targetSessionId))
-    const refKeys = new Set(refs.map((x) => (x.scopeKey || '') + '|' + x.sourceRef))
-    const refSet = new Set(refs.map((x) => x.sourceRef))
+    // #8: Only allow unscoped source_ref fallback when the queued ref itself lacks scopeKey.
+    const scopedRefKeys = new Set()
+    const unscopedRefSet = new Set()
+    for (const x of refs) {
+      if (!x || !x.sourceRef) continue
+      const sRef = String(x.sourceRef)
+      const xScope = x.scopeKey ? String(x.scopeKey) : ''
+      if (xScope) scopedRefKeys.add(xScope + '|' + sRef)
+      else unscopedRefSet.add(sRef)
+    }
     const seqs = []
     for (const r of rows) {
       const rScope = String(r.scope_key || '')
-      const k = rScope + '|' + String(r.source_ref || '')
-      if (refKeys.has(k) || refSet.has(String(r.source_ref || ''))) {
+      const rRef = String(r.source_ref || '')
+      const k = rScope + '|' + rRef
+      if (scopedRefKeys.has(k) || unscopedRefSet.has(rRef)) {
         seqs.push(Number(r.inject_seq))
         continue
       }

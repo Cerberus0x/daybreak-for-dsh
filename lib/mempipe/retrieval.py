@@ -415,6 +415,10 @@ def read_evidence(
             return raw, False
         return enc[:budget_bytes].decode("utf-8", "ignore"), True
 
+    # #1: Explicitly reject conflicting doc_id + evidence_ref combinations before any lookup.
+    if doc_id is not None and isinstance(evidence_ref, str) and evidence_ref.strip():
+        raise RetrievalError("conflicting doc_id and evidence_ref")
+
     # Support explicit `span:<id>` or `<session_id>:<seq>` evidence_ref formats.
     if isinstance(evidence_ref, str) and evidence_ref.strip():
         ref = evidence_ref.strip()
@@ -451,7 +455,30 @@ def read_evidence(
                 if _is_ineligible_session(conn, sid_part):
                     raise RetrievalError("evidence denied or unavailable")
                 seq_val = int(seq_part)
+                session_in_scope = False
+                if _table_exists(conn, "stage1_outputs"):
+                    s_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+                    if "scope_key" in s_cols:
+                        s_row = conn.execute(
+                            "SELECT scope_key FROM stage1_outputs WHERE thread_id=? LIMIT 1",
+                            (sid_part,),
+                        ).fetchone()
+                        if s_row is not None and (not scope_key or not s_row["scope_key"] or str(s_row["scope_key"]) == scope_key):
+                            session_in_scope = True
+                    else:
+                        s_row = conn.execute(
+                            "SELECT 1 FROM stage1_outputs WHERE thread_id=? LIMIT 1",
+                            (sid_part,),
+                        ).fetchone()
+                        if s_row is not None:
+                            session_in_scope = True
                 if _table_exists(conn, "evidence_spans"):
+                    q_row = conn.execute(
+                        "SELECT 1 FROM evidence_spans WHERE session_id=? AND seq=? AND state!='active' LIMIT 1",
+                        (sid_part, seq_val),
+                    ).fetchone()
+                    if q_row is not None:
+                        raise RetrievalError("evidence quarantined or unavailable")
                     row = conn.execute(
                         "SELECT span_id, scope_key, session_id, seq, role, ts_ms, text, state "
                         "FROM evidence_spans WHERE session_id=? AND seq=? AND state='active' LIMIT 1",
@@ -471,7 +498,27 @@ def read_evidence(
                             "truncated": trunc,
                             "provenance_level": "raw_event",
                         }
-                # Not present in evidence_spans: return summary_fallback + pointer for bounded cold lookup (RV-032).
+                    if not session_in_scope:
+                        act_row = conn.execute(
+                            "SELECT scope_key FROM evidence_spans WHERE session_id=? AND state='active' LIMIT 1",
+                            (sid_part,),
+                        ).fetchone()
+                        if act_row is not None and (not scope_key or not act_row["scope_key"] or str(act_row["scope_key"]) == scope_key):
+                            session_in_scope = True
+                excl_ranges: list = []
+                if _table_exists(conn, "rv_meta"):
+                    ex_row = conn.execute(
+                        "SELECT value FROM rv_meta WHERE key=?",
+                        (f"taint_exclude_ranges:{sid_part}",),
+                    ).fetchone()
+                    if ex_row is not None and ex_row["value"]:
+                        try:
+                            parsed_ex = _json.loads(ex_row["value"])
+                            if isinstance(parsed_ex, list):
+                                excl_ranges = parsed_ex
+                        except (TypeError, ValueError):
+                            excl_ranges = []
+                # Not present in evidence_spans: return summary_fallback + pointer for bounded cold lookup (RV-032/#1).
                 fallback_summary, fb_trunc = _clip(_eligible_summary_fallback(conn, sid_part))
                 return {
                     "evidence_ref": ref,
@@ -482,6 +529,8 @@ def read_evidence(
                     "truncated": fb_trunc,
                     "provenance_level": "summary_only",
                     "needs_cold_lookup": True,
+                    "session_in_scope": session_in_scope,
+                    "exclude_seq_ranges": excl_ranges,
                 }
 
     if doc_id is not None and cat_p.is_file():

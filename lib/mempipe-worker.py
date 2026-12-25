@@ -583,9 +583,13 @@ def main() -> int:
                 out_d = dataclasses.asdict(res)
                 import mempipe as _mp_core  # type: ignore
                 stem_map = {}
+                doc_id_by_tid: dict[str, int] = {}
                 if _mp_core._has_table(eng.conn, "stage1_outputs"):
                     for rr in eng.conn.execute("SELECT * FROM stage1_outputs").fetchall():
                         stem_map[f"{_mp_core.rollout_summary_stem(rr)}.md"] = str(rr["thread_id"])
+                if _mp_core._has_table(eng.conn, "catalog_doc_ids"):
+                    for dr in eng.conn.execute("SELECT source_key, doc_id FROM catalog_doc_ids WHERE kind='rollout'").fetchall():
+                        doc_id_by_tid[str(dr["source_key"])] = int(dr["doc_id"])
                 seen_r = set()
                 source_refs = []
                 for m in out_d.get("matches") or []:
@@ -594,6 +598,8 @@ def main() -> int:
                     if sid_m:
                         m["source_id"] = sid_m
                         m["scope_key"] = eng.scope_key
+                        if sid_m in doc_id_by_tid:
+                            m["doc_id"] = doc_id_by_tid[sid_m]
                         if sid_m not in seen_r:
                             seen_r.add(sid_m)
                             source_refs.append({"source_id": sid_m, "scope_key": eng.scope_key})

@@ -860,6 +860,164 @@ class ReverieV04Tests(unittest.TestCase):
             finally:
                 eng2.close()
 
+    def test_phase2_retraction_prompt_omits_revoked_fact_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_p2_omit"
+            scope = "ws_2222999922229999"
+            eng = engine.MemoryEngine(
+                home=home,
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key=scope,
+            )
+            try:
+                it1 = [
+                    _msg(1, "user", "svc secret_token is SENTINEL_REVOKED_8877."),
+                    _msg(2, "user", "svc active_mode is MODE_ALPHA."),
+                ]
+                claims1 = [
+                    {"subject": "svc", "attribute": "secret_token", "value": "SENTINEL_REVOKED_8877", "quote": "svc secret_token is SENTINEL_REVOKED_8877.", "source_seq": 1, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                    {"subject": "svc", "attribute": "active_mode", "value": "MODE_ALPHA", "quote": "svc active_mode is MODE_ALPHA.", "source_seq": 2, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "svc initialized", "rollout_slug": "s1", "fact_claims": claims1}),
+                ):
+                    eng.record({"thread_id": "t-omit", "cwd": "/ws", "updated_at": 100, "items": it1})
+
+                def make_agent(body: str, prompts_out: list[str]):
+                    def _run(cfg, stage_root, developer, goal, model):
+                        prompts_out.append(goal)
+                        (stage_root / "memory_summary.md").write_text(
+                            "v1\n\n## User Profile\n" + body + "\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n",
+                            encoding="utf-8",
+                        )
+                        return mock.Mock(actions=[{"action": "write"}])
+                    return _run
+
+                p0: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_agent("- MODE_ALPHA\n- SENTINEL_REVOKED_8877", p0)):
+                    self.assertEqual(eng.consolidate_detailed()["status"], "completed")
+
+                # Retract the secret fact, then supersede the OTHER fact (active_mode -> MODE_BETA).
+                it2 = it1 + [
+                    _msg(3, "user", "retract svc secret_token SENTINEL_REVOKED_8877."),
+                    _msg(4, "user", "use MODE_BETA instead of MODE_ALPHA for svc active_mode."),
+                ]
+                claims2 = [
+                    {"subject": "svc", "attribute": "secret_token", "value": "SENTINEL_REVOKED_8877", "quote": "retract svc secret_token SENTINEL_REVOKED_8877.", "source_seq": 3, "authority": "user_explicit", "operation": "retract", "confirmed_by_seq": None},
+                    {"subject": "svc", "attribute": "active_mode", "value": "MODE_BETA", "quote": "use MODE_BETA instead of MODE_ALPHA for svc active_mode.", "source_seq": 4, "authority": "user_explicit", "operation": "supersede", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "svc mode updated", "rollout_slug": "s1", "fact_claims": claims2}),
+                ):
+                    eng.record({"thread_id": "t-omit", "cwd": "/ws", "updated_at": 101, "items": it2})
+
+                p1: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_agent("- MODE_BETA", p1)):
+                    res = eng.consolidate_detailed()
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(len(p1), 1)
+                self.assertNotIn("SENTINEL_REVOKED_8877", p1[0], "revoked fact value must NEVER enter Phase 2 prompt")
+                self.assertIn("MODE_BETA", p1[0], "valid active fact must remain in Phase 2 prompt")
+                self.assertIn("secret_token", p1[0], "value-free tombstone should identify retracted attribute")
+                final_sum = (eng.cfg.root / "memory_summary.md").read_text(encoding="utf-8")
+                self.assertNotIn("SENTINEL_REVOKED_8877", final_sum)
+                self.assertIn("MODE_BETA", final_sum)
+                s_res = eng.search_ranked("SENTINEL_REVOKED_8877", kinds=["fact"])
+                self.assertEqual(s_res["facts"], [])
+            finally:
+                eng.close()
+
+    def test_fact_rebuild_marker_survives_post_commit_sync_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_sync_fail"
+            scope = "ws_5555111155551111"
+            eng = engine.MemoryEngine(
+                home=home,
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key=scope,
+            )
+            try:
+                it1 = [
+                    _msg(1, "user", "svc flag_keep is STAY_ON."),
+                    _msg(2, "user", "svc flag_drop is DROP_ME_6655."),
+                ]
+                claims1 = [
+                    {"subject": "svc", "attribute": "flag_keep", "value": "STAY_ON", "quote": "svc flag_keep is STAY_ON.", "source_seq": 1, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                    {"subject": "svc", "attribute": "flag_drop", "value": "DROP_ME_6655", "quote": "svc flag_drop is DROP_ME_6655.", "source_seq": 2, "authority": "user_explicit", "operation": "assert", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "init STAY_ON DROP_ME_6655", "rollout_slug": "sf1", "fact_claims": claims1}),
+                ):
+                    eng.record({"thread_id": "t-sf", "cwd": "/ws", "updated_at": 100, "items": it1})
+
+                def make_agent(body: str, calls: list[str]):
+                    def _run(cfg, stage_root, developer, goal, model):
+                        calls.append(goal)
+                        (stage_root / "memory_summary.md").write_text(
+                            "v1\n\n## User Profile\n" + body + "\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n",
+                            encoding="utf-8",
+                        )
+                        return mock.Mock(actions=[{"action": "write"}])
+                    return _run
+
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_agent("- STAY_ON\n- DROP_ME_6655", [])):
+                    self.assertEqual(eng.consolidate_detailed()["status"], "completed")
+
+                # Retract flag_drop and inject a post-commit sidecar sync failure!
+                it2 = it1 + [_msg(3, "user", "retract svc flag_drop DROP_ME_6655.")]
+                claims2 = [
+                    {"subject": "svc", "attribute": "flag_drop", "value": "DROP_ME_6655", "quote": "retract svc flag_drop DROP_ME_6655.", "source_seq": 3, "authority": "user_explicit", "operation": "retract", "confirmed_by_seq": None},
+                ]
+                with mock.patch.object(
+                    mempipe,
+                    "call_model",
+                    return_value=json.dumps({"rollout_summary": "after retract", "rollout_slug": "sf1", "fact_claims": claims2}),
+                ):
+                    with mock.patch.object(mempipe, "update_state_and_sync", side_effect=OSError("disk_sync_boom")):
+                        with self.assertRaises(OSError):
+                            eng.record({"thread_id": "t-sf", "cwd": "/ws", "updated_at": 101, "items": it2})
+                # Marker MUST already be committed in SQLite even though sidecar sync failed!
+                self.assertGreater(mempipe._get_fact_rebuild_ver(eng.conn), 0)
+                self.assertTrue(eng.get_l2_bundle().get("invalidated"))
+            finally:
+                eng.close()
+
+            # Restart engine -> marker persists, Phase 2 runs cleanly, old value disappears, marker clears!
+            eng2 = engine.MemoryEngine(
+                home=home,
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key=scope,
+            )
+            try:
+                self.assertGreater(mempipe._get_fact_rebuild_ver(eng2.conn), 0)
+                calls2: list[str] = []
+                with mock.patch.object(mempipe.agent_mod, "run_agent", side_effect=make_agent("- STAY_ON", calls2)):
+                    res2 = eng2.consolidate_detailed()
+                self.assertEqual(res2["status"], "completed")
+                self.assertEqual(len(calls2), 1)
+                self.assertEqual(mempipe._get_fact_rebuild_ver(eng2.conn), 0)
+                bundle = eng2.get_l2_bundle()
+                self.assertIn("STAY_ON", bundle["summary"])
+                self.assertNotIn("DROP_ME_6655", bundle["summary"])
+                self.assertTrue(bundle["digest_matches"])
+            finally:
+                eng2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

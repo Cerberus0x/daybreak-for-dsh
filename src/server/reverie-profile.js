@@ -77,19 +77,40 @@ function loadNodeSqlite() {
   return _sqliteMod
 }
 
-function readLatestPubEpoch(dbPath) {
+function readScopeL2State(dbPath) {
   const sqliteMod = loadNodeSqlite()
-  if (!sqliteMod || !existsSync(dbPath)) return 1
+  if (!sqliteMod || !existsSync(dbPath)) return { pubEpoch: 1, invalidated: false }
   let db = null
   try {
     db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true })
-    const row = db
-      .prepare('SELECT pub_epoch FROM l2_publications ORDER BY pub_epoch DESC LIMIT 1')
-      .get()
-    const ep = row ? Number(row.pub_epoch) : 0
-    return Number.isInteger(ep) && ep > 0 ? ep : 1
+    let invalidated = false
+    try {
+      const invalRows = db
+        .prepare("SELECT key, value FROM rv_meta WHERE key IN ('l2_invalidated_pending_publish', 'phase2_fact_rebuild_ver')")
+        .all()
+      for (const r of invalRows) {
+        const n = Number(r && r.value)
+        if (Number.isFinite(n) && n > 0) {
+          invalidated = true
+          break
+        }
+      }
+    } catch {
+      /* legacy DB without rv_meta */
+    }
+    let pubEpoch = 1
+    try {
+      const row = db
+        .prepare('SELECT pub_epoch FROM l2_publications ORDER BY pub_epoch DESC LIMIT 1')
+        .get()
+      const ep = row ? Number(row.pub_epoch) : 0
+      if (Number.isInteger(ep) && ep > 0) pubEpoch = ep
+    } catch {
+      /* legacy DB without l2_publications */
+    }
+    return { pubEpoch, invalidated }
   } catch {
-    return 1
+    return { pubEpoch: 1, invalidated: false }
   } finally {
     if (db) {
       try {
@@ -380,13 +401,14 @@ export function buildCrossProjectProfile({
     const parsed = parseSummarySections(raw)
     if (parsed.isSkeleton) continue
     const meta = metaMap.get(skey) || { scopeKey: skey, displayName: skey.slice(0, 10), rootPath: '', workspaceId: '' }
-    const pubEpoch = readLatestPubEpoch(join(scopesDir, skey, 'memories_v2_1.sqlite'))
+    const l2State = readScopeL2State(join(scopesDir, skey, 'memories_v2_1.sqlite'))
+    if (l2State.invalidated) continue
     workspaces.push({
       scopeKey: skey,
       displayName: meta.displayName || (meta.rootPath ? basename(meta.rootPath) : skey.slice(0, 10)),
       workspaceId: meta.workspaceId || '',
       mtimeMs,
-      pubEpoch,
+      pubEpoch: l2State.pubEpoch,
       parsed,
     })
   }

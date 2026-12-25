@@ -59,24 +59,33 @@ def _normalize_seq_ranges(ranges) -> list[list[int | None]]:
 def _union_seq_ranges(
     a: list[list[int | None]], b: list[list[int | None]]
 ) -> list[list[int | None]]:
-    combined = [r for r in (a or []) + (b or []) if isinstance(r, list) and len(r) == 2]
-    if not combined:
-        return []
-    combined.sort(key=lambda r: (int(r[0]), 0 if r[1] is not None else 1, int(r[1]) if r[1] is not None else 0))
-    merged: list[list[int | None]] = [[int(combined[0][0]), combined[0][1]]]
-    for lo_raw, hi_raw in combined[1:]:
-        lo = int(lo_raw)
-        cur_lo, cur_hi = merged[-1]
-        if cur_hi is None:
+    """Merge adjacent/overlapping closed ranges while preserving distinct open [lo, None] boundaries (#6)."""
+    closed: list[list[int]] = []
+    open_starts: set[int] = set()
+    for entry in (a or []) + (b or []):
+        if not isinstance(entry, list) or len(entry) != 2:
             continue
-        if lo <= int(cur_hi) + 1:
-            if hi_raw is None:
-                merged[-1][1] = None
-            elif int(hi_raw) > int(cur_hi):
-                merged[-1][1] = int(hi_raw)
-        else:
-            merged.append([lo, hi_raw])
-    return merged
+        lo_raw, hi_raw = entry[0], entry[1]
+        if not isinstance(lo_raw, int) or isinstance(lo_raw, bool) or lo_raw < 0:
+            continue
+        if hi_raw is None:
+            open_starts.add(int(lo_raw))
+        elif isinstance(hi_raw, int) and not isinstance(hi_raw, bool) and hi_raw >= lo_raw:
+            closed.append([int(lo_raw), int(hi_raw)])
+    merged_closed: list[list[int | None]] = []
+    if closed:
+        closed.sort(key=lambda r: (r[0], r[1]))
+        merged_closed.append([closed[0][0], closed[0][1]])
+        for lo, hi in closed[1:]:
+            cur_hi = int(merged_closed[-1][1])  # type: ignore[arg-type]
+            if lo <= cur_hi + 1:
+                if hi > cur_hi:
+                    merged_closed[-1][1] = hi
+            else:
+                merged_closed.append([lo, hi])
+    out: list[list[int | None]] = merged_closed + [[lo, None] for lo in sorted(open_starts)]
+    out.sort(key=lambda r: (int(r[0]), 0 if r[1] is not None else 1, int(r[1]) if r[1] is not None else 0))
+    return out
 
 
 def _seal_seq_ranges(
@@ -347,8 +356,19 @@ class MemoryEngine:
         cursor_schema_v = int(ext["cursor_schema_v"])
         output_gen = ext["output_gen"]
         fact_effects = ext.get("fact_effects") or {"retracted": [], "superseded": []}
+        fact_inval_marked = bool(ext.get("fact_inval_marked"))
         window_verified_spans = ext.get("verified_spans") or []
 
+        # #5: DB invalidation/rebuild markers were already committed inside _extract_ex's tx.
+        # Scrub stale summary & reset baseline BEFORE update_state_and_sync so a sync failure never leaves stale L2.
+        if fact_inval_marked:
+            summary_path = self.cfg.root / "memory_summary.md"
+            if summary_path.parent.is_dir():
+                core.atomic_write_text(summary_path, core.SUMMARY_SKELETON)
+            core.baseline_mod.remove_diff_file(self.cfg.root)
+            core.baseline_mod.reset_baseline(self.cfg.root)
+
+        still_quarantined = is_quarantined
         if outcome == "Claimed":
             core.update_state_and_sync(
                 self.cfg,
@@ -389,6 +409,7 @@ class MemoryEngine:
                                 )
                         if "taint_reextract_pending" in out_cols:
                             sets.append("taint_reextract_pending=0")
+                        still_quarantined = False
                         # Keep taint_exclude_ranges:{tid} permanently; clear only temporary rebuild state (#1).
                         self.conn.execute("DELETE FROM rv_meta WHERE key=?", (rebuild_started_key,))
                         self.conn.execute("DELETE FROM rv_meta WHERE key=?", (verified_spans_key,))
@@ -399,31 +420,6 @@ class MemoryEngine:
                     vals.append(tid)
                     self.conn.execute(f"UPDATE stage1_outputs SET {', '.join(sets)} WHERE thread_id=?", vals)
             core.rebuild_catalog(self.cfg, self.conn, self.scope_key)
-            # RV-028: on explicit fact retraction/correction, taint pre-retraction L2 epochs,
-            # reset summary to skeleton, and enqueue Phase 2 so cold restores also sweep stale L2.
-            has_fact_inval = bool(
-                fact_effects.get("retracted") or fact_effects.get("superseded")
-            )
-            if has_fact_inval and (self.get_l2_meta().get("pub_epoch", 0) > 0 or core.summary_has_content(self.cfg)):
-                with core.tx(self.conn):
-                    if core._has_table(self.conn, "l2_source_lineage"):
-                        self.conn.execute(
-                            "INSERT INTO l2_source_lineage(thread_id, first_pub_epoch, removed_pub_epoch) "
-                            "VALUES('__fact_retraction__', 1, NULL) "
-                            "ON CONFLICT(thread_id) DO UPDATE SET removed_pub_epoch=NULL"
-                        )
-                    raw_ver = core.get_rv_meta(self.conn, "phase2_fact_rebuild_ver", "0")
-                    try:
-                        next_ver = int(raw_ver) + 1
-                    except ValueError:
-                        next_ver = 1
-                    core.set_rv_meta(self.conn, "phase2_fact_rebuild_ver", str(next_ver))
-                    core.enqueue_phase2(self.conn, int(time.time()))
-                summary_path = self.cfg.root / "memory_summary.md"
-                if summary_path.parent.is_dir():
-                    core.atomic_write_text(summary_path, core.SUMMARY_SKELETON)
-                core.baseline_mod.remove_diff_file(self.cfg.root)
-                core.baseline_mod.reset_baseline(self.cfg.root)
         elif outcome in ("SkippedUpToDate", "SkippedRetryBackoff", "SkippedRetryExhausted"):
             pending_after = core.get_pending_sync(self.conn, tid)
             if pending_after is not None:
@@ -438,6 +434,12 @@ class MemoryEngine:
                 repaired_pending_sync = True
         if repaired_pending_sync and outcome != "Claimed":
             detail = f"{detail}; synced pending state"
+        if "taint_reextract_pending" in out_cols:
+            q_after = self.conn.execute(
+                "SELECT taint_reextract_pending FROM stage1_outputs WHERE thread_id=?",
+                (tid,),
+            ).fetchone()
+            still_quarantined = q_after is not None and int(q_after["taint_reextract_pending"] or 0) != 0
         return {
             "thread_id": tid,
             "outcome": outcome,
@@ -445,6 +447,7 @@ class MemoryEngine:
             "has_more": has_more,
             "cursor_schema_v": cursor_schema_v,
             "fact_effects": fact_effects,
+            "taint_reextract_pending": bool(still_quarantined),
         }
 
     def record_rollout(self, path: str | Path) -> dict:
@@ -512,9 +515,18 @@ class MemoryEngine:
         return {"committed_ack_ids": committed}
 
     def get_l2_bundle(self) -> dict:
-        """Return consistent summary text + pub_epoch + pub_digest verified in one RPC (RV-011)."""
+        """Return consistent summary text + pub_epoch + pub_digest verified in one RPC (RV-011/#3)."""
         self._refresh_readonly_conn()
         meta = self.get_l2_meta()
+        if core._get_l2_invalidation_ver(self.conn) > 0 or core._get_fact_rebuild_ver(self.conn) > 0:
+            return {
+                **meta,
+                "summary": "",
+                "actual_digest": "",
+                "digest_matches": False,
+                "is_skeleton": True,
+                "invalidated": True,
+            }
         summary_path = self.cfg.root / "memory_summary.md"
         if not summary_path.is_file():
             return {
@@ -703,6 +715,9 @@ class MemoryEngine:
         tid = str(thread_id or "").strip()
         out_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
         sidecar_errors: list[str] = []
+        has_l2 = (self.get_l2_meta().get("pub_epoch", 0) > 0) or core.summary_has_content(self.cfg)
+        pub_epoch_val = int(self.get_l2_meta().get("pub_epoch", 0) or 0)
+        now_ms = int(time.time() * 1000)
         if pending:
             _rm, sidecar_errors = core._remove_thread_sidecars_checked(self.cfg, tid, conn=self.conn)
         with core.tx(self.conn):
@@ -740,6 +755,25 @@ class MemoryEngine:
                         "UPDATE verified_facts SET status='quarantined' WHERE source_session_id=? AND status IN ('verified', 'conflicted')",
                         (tid,),
                     )
+                # #3: durably invalidate recipient scope's published L2 until a clean Phase 2 publish completes.
+                if has_l2:
+                    cur_inval = core._get_l2_invalidation_ver(self.conn)
+                    core.set_rv_meta(self.conn, "l2_invalidated_pending_publish", str(cur_inval + 1))
+                    existing_tids = core._get_delete_tombstone_threads(self.conn)
+                    merged_tids = sorted(set(existing_tids) | {tid})
+                    core.set_rv_meta(
+                        self.conn,
+                        "phase2_needs_rebuild_after_delete",
+                        json.dumps({"thread_ids": merged_tids, "ts_ms": now_ms}),
+                    )
+                    if pub_epoch_val > 0 and core._has_table(self.conn, "l2_source_lineage"):
+                        self.conn.execute(
+                            "INSERT INTO l2_source_lineage(thread_id, first_pub_epoch, removed_pub_epoch) "
+                            "VALUES(?, 1, NULL) "
+                            "ON CONFLICT(thread_id) DO UPDATE SET removed_pub_epoch=NULL",
+                            (tid,),
+                        )
+                    core.enqueue_phase2(self.conn, int(time.time()))
                 raw_epoch = core.get_rv_meta(self.conn, "source_epoch", "1")
                 try:
                     next_epoch = int(raw_epoch) + 1
@@ -747,6 +781,10 @@ class MemoryEngine:
                     next_epoch = 2
                 core.set_rv_meta(self.conn, "source_epoch", str(next_epoch))
         if pending:
+            if has_l2:
+                summary_path = self.cfg.root / "memory_summary.md"
+                if summary_path.parent.is_dir():
+                    core.atomic_write_text(summary_path, core.SUMMARY_SKELETON)
             core.baseline_mod.remove_diff_file(self.cfg.root)
             core.baseline_mod.reset_baseline(self.cfg.root)
         cat_info = core.rebuild_catalog_detailed(self.cfg, self.conn, self.scope_key)
@@ -879,6 +917,7 @@ class MemoryEngine:
                             (clean_epoch,),
                         )
                 self.conn.execute("DELETE FROM rv_meta WHERE key='phase2_needs_rebuild_after_delete'")
+                self.conn.execute("DELETE FROM rv_meta WHERE key='l2_invalidated_pending_publish'")
                 if core._has_table(self.conn, "consolidation_progress"):
                     self.conn.execute("UPDATE consolidation_progress SET max_thread_count=0 WHERE singleton=1")
                 if core._has_table(self.conn, "jobs"):
@@ -939,6 +978,9 @@ class MemoryEngine:
     # ---------------- 读取 / 注入 ----------------
 
     def summary(self, budget_tokens: int = 2_500) -> str:
+        self._refresh_readonly_conn()
+        if core._get_l2_invalidation_ver(self.conn) > 0 or core._get_fact_rebuild_ver(self.conn) > 0:
+            return ""
         return retrieval.summary_for_prompt(self.cfg.root, budget_tokens)
 
     def inject_block(self, budget_tokens: int = 2_500, header: str = "## Agent memory (long-term)") -> str:

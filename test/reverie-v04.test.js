@@ -103,6 +103,14 @@ test('D3: memory_search ranked/literal, subagent cross-project denial, memory_re
           },
         })
       }
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [{ id: 'wd3', title: 'proj-d3', path: join(tempHome, 'proj-d3'), sessionIds: ['main-1', 'ses-cold-ok'] }],
+            get: (id) => (id === 'wd3' ? { id: 'wd3', title: 'proj-d3', path: join(tempHome, 'proj-d3'), sessionIds: ['main-1', 'ses-cold-ok'] } : undefined),
+          },
+        })
+      }
     },
   })
 
@@ -170,7 +178,6 @@ test('D3: memory_search ranked/literal, subagent cross-project denial, memory_re
     rmSync(tempHome, { recursive: true, force: true })
   }
 })
-
 test('D5: bidirectional anti-resurrection rollback (D->C read+write+return to D & D->v0.2.2)', async () => {
   const work = mkdtempSync(join(tmpdir(), 'rv-v04-rb-'))
   try {
@@ -675,7 +682,6 @@ test('PR2-9: cross-project doc_ref reads true source scope and never falls back 
     rmSync(tempHome, { recursive: true, force: true })
   }
 })
-
 test('PR2-10: session memoryScopeMode blocks cross-session and workspace search, facts, deliveries, and pre-existing doc_ref', async () => {
   const prevHome = process.env.DSH_HOME
   const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-10-'))
@@ -792,7 +798,6 @@ test('PR2-10: session memoryScopeMode blocks cross-session and workspace search,
     rmSync(tempHome, { recursive: true, force: true })
   }
 })
-
 test('PR2-11: cold evidence read enforces max_tokens UTF-8 safe byte budget and truncated flag', async () => {
   const prevHome = process.env.DSH_HOME
   const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-11-'))
@@ -806,6 +811,7 @@ test('PR2-11: cold evidence read enforces max_tokens UTF-8 safe byte budget and 
   seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-short', summary: 'hi', slug: 'short' })
   seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-long', summary: 'LONG_SUMMARY_OVER_EIGHT_BYTES_123456', slug: 'long' })
   seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-long-timeout', summary: 'LONG_SUMMARY_TIMEOUT_BYTES_123456789', slug: 'long-timeout' })
+  seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-exact', summary: 'exact', slug: 'exact' })
 
   const coldTexts = {
     'ses-short': '中文🙂', // 3 + 3 + 4 = 10 bytes -> truncates to '中文' (6 bytes), truncated=true
@@ -903,6 +909,273 @@ test('PR2-11: cold evidence read enforces max_tokens UTF-8 safe byte budget and 
     } finally {
       await rt.close()
     }
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_memory_read_cold_ref_cannot_escape_scope_or_conflict', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-1-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  seedScopeWithIndex(nextRoot, wsA, { threadId: 'ses-a-own', summary: 'ALPHA_LOCAL_DOC', slug: 'a-own' })
+  seedScopeWithIndex(nextRoot, wsB, { threadId: 'ses-b-priv', summary: 'BETA_PRIV_DOC', slug: 'b-priv' })
+
+  const tools = {}
+  const routes = {}
+  const listeners = {}
+  const disposers = []
+  const openedIds = []
+  const sessA = {
+    id: 'ses-a-own',
+    header: { id: 'ses-a-own', cwd: wsADir },
+    surface: { nodes: [] },
+    log: [],
+    append(type, data) {
+      const seq = sessA.log.length
+      const ev = { type, seq, time: Date.now(), data }
+      sessA.log.push(ev)
+      if (listeners['session/event']) listeners['session/event'](sessA, ev)
+      return ev
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    on(name, fn) { listeners[name] = fn; return () => {} },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (spec) => { routes[spec.path] = spec.handler; return () => {} } } })
+      if (k === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (spec) => { tools[spec.name] = spec; return () => {} } } })
+      if (k === 'sessions') cb({ on: (name, fn) => { listeners[name] = fn }, sessions: { list: () => [sessA], get: (id) => (id === sessA.id ? sessA : null) } })
+      if (k === 'sessionPersistence') {
+        cb({
+          sessionPersistence: {
+            async open(id) {
+              openedIds.push(id)
+              if (id === 'ses-b-priv') {
+                return {
+                  inheritedEventCount: 0,
+                  async read() { return { events: [{ seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: 'BETA_COLD_SECRET_999' }] } }] } },
+                  async close() {},
+                }
+              }
+              if (id === 'ses-a-own') {
+                return {
+                  inheritedEventCount: 0,
+                  async read() { return { events: [{ seq: 3, type: 'user/message', data: { content: [{ type: 'text', text: 'ALPHA_LEGAL_COLD_333' }] } }] } },
+                  async close() {},
+                }
+              }
+              return null
+            },
+          },
+        })
+      }
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'alpha', path: wsADir, sessionIds: ['ses-a-own'] },
+              { id: 'wb', title: 'beta', path: wsBDir, sessionIds: ['ses-b-priv'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+
+    // 1. Project mode: reading unindexed B session:seq from A MUST be rejected and NOT open persistence or record delivery.
+    const projCross = await tools.memory_read.execute(
+      { evidence_ref: 'ses-b-priv:5' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'c-cross-proj' },
+    )
+    assert.equal(projCross.ok, false)
+    assert.equal(String(projCross.content || '').includes('BETA_COLD_SECRET_999'), false)
+    assert.equal(openedIds.includes('ses-b-priv'), false, 'must NOT call sessionPersistence.open for out-of-scope session')
+
+    // 2. Mixed conflicting refs (A doc_ref + B evidence_ref) MUST fail conflict and NOT return B content.
+    const mixed = await tools.memory_read.execute(
+      { doc_ref: `${wsA}#doc:1`, evidence_ref: 'ses-b-priv:5' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'c-mixed' },
+    )
+    assert.equal(mixed.ok, false)
+    assert.equal(mixed.error, 'reference_conflict')
+    assert.equal(String(mixed.content || '').includes('BETA_COLD_SECRET_999'), false)
+
+    // 3. Session mode: reading B session:seq MUST also be rejected.
+    await callRoute(routes['/plugins/immersive-companion/settings'], 'PUT', { memoryScopeMode: 'session' })
+    const sessCross = await tools.memory_read.execute(
+      { evidence_ref: 'ses-b-priv:5' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'c-cross-sess' },
+    )
+    assert.equal(sessCross.ok, false)
+    assert.equal(openedIds.includes('ses-b-priv'), false)
+
+    // Verify zero deliveries recorded for B.
+    const cdb = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      const cnt = cdb.prepare("SELECT COUNT(*) AS c FROM turn_deliveries WHERE source_ref='ses-b-priv'").get().c
+      assert.equal(cnt, 0)
+    } finally {
+      cdb.close()
+    }
+
+    // 4. Legal same-session cold read succeeds in both session and project modes.
+    const legalSess = await tools.memory_read.execute(
+      { evidence_ref: 'ses-a-own:3' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'c-legal-sess' },
+    )
+    assert.equal(legalSess.ok, true)
+    assert.equal(legalSess.content, 'ALPHA_LEGAL_COLD_333')
+    assert.equal(legalSess.provenance_level, 'raw_event')
+
+    await callRoute(routes['/plugins/immersive-companion/settings'], 'PUT', { memoryScopeMode: 'project' })
+    const legalProj = await tools.memory_read.execute(
+      { evidence_ref: 'ses-a-own:3' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'c-legal-proj' },
+    )
+    assert.equal(legalProj.ok, true)
+    assert.equal(legalProj.content, 'ALPHA_LEGAL_COLD_333')
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_all_authorized_literal_search_paginates_across_scope_vector', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-9-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  // Seed 3 unique lines per scope (6 total) > page limit 2.
+  seedScopeWithIndex(nextRoot, wsA, {
+    threadId: 'tid-la',
+    summary: 'PAGETOK A_ITEM_1\nPAGETOK A_ITEM_2\nPAGETOK A_ITEM_3',
+    slug: 'lit-a',
+  })
+  seedScopeWithIndex(nextRoot, wsB, {
+    threadId: 'tid-lb',
+    summary: 'PAGETOK B_ITEM_1\nPAGETOK B_ITEM_2\nPAGETOK B_ITEM_3',
+    slug: 'lit-b',
+  })
+
+  const tools = {}
+  const disposers = []
+  const sessA = { id: 'ses-lit-reader', header: { id: 'ses-lit-reader', cwd: wsADir }, surface: { nodes: [] }, log: [] }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (spec) => { tools[spec.name] = spec; return () => {} } } })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => [sessA], get: (id) => (id === sessA.id ? sessA : null) } })
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'alpha', path: wsADir, sessionIds: ['tid-la', sessA.id] },
+              { id: 'wb', title: 'beta', path: wsBDir, sessionIds: ['tid-lb'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO scopes(scope_key, kind, root_path, display_name, created_at_ms, updated_at_ms) VALUES(?, 'workspace', ?, 'alpha', ?, ?)").run(wsA, wsADir, Date.now(), Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO scopes(scope_key, kind, root_path, display_name, created_at_ms, updated_at_ms) VALUES(?, 'workspace', ?, 'beta', ?, ?)").run(wsB, wsBDir, Date.now(), Date.now())
+    } finally {
+      cdb.close()
+    }
+
+    const seen = []
+    let cursor = undefined
+    let pages = 0
+    while (true) {
+      pages += 1
+      assert.ok(pages <= 10, 'pagination must terminate cleanly')
+      const res = await tools.memory_search.execute(
+        { mode: 'literal', queries: ['PAGETOK'], scope: 'all_authorized', max_results: 2, cursor },
+        { agent: { id: sessA.id, session: sessA }, callId: `p-${pages}` },
+      )
+      assert.equal(res.ok, true)
+      assert.ok(res.matches.length > 0, 'must never emit empty trailing page')
+      for (const m of res.matches) {
+        assert.ok(m.scope_key === wsA || m.scope_key === wsB)
+        assert.ok(typeof m.doc_ref === 'string' && m.doc_ref.startsWith(m.scope_key + '#doc:'), `missing scoped doc_ref: ${JSON.stringify(m)}`)
+        const tok = /(A_ITEM_\d|B_ITEM_\d)/.exec(m.content || '')
+        assert.ok(tok, `expected item token in ${m.content}`)
+        seen.push(`${m.scope_key}:${tok[1]}`)
+      }
+      if (!res.next_cursor) {
+        assert.equal(res.truncated, false)
+        break
+      }
+      assert.equal(res.truncated, true)
+      assert.ok(String(res.next_cursor).startsWith('mv1:'))
+      cursor = res.next_cursor
+    }
+
+    assert.equal(pages, 3)
+    assert.equal(seen.length, 6)
+    assert.equal(new Set(seen).size, 6, 'every match must appear exactly once')
+    assert.deepEqual(
+      new Set(seen),
+      new Set([
+        `${wsA}:A_ITEM_1`,
+        `${wsA}:A_ITEM_2`,
+        `${wsA}:A_ITEM_3`,
+        `${wsB}:B_ITEM_1`,
+        `${wsB}:B_ITEM_2`,
+        `${wsB}:B_ITEM_3`,
+      ]),
+    )
   } finally {
     for (const d of disposers) {
       try { await d() } catch {}
