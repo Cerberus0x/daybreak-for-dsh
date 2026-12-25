@@ -28,6 +28,43 @@ def _root(root: Path | str) -> Path:
     return Path(os.path.realpath(root))
 
 
+def _archive_dir(root: Path) -> Path:
+    return Path(os.path.realpath(root.parent)) / "rollout_archive"
+
+
+def _archive_safe(root: Path, rel: str) -> Path:
+    p = Path(rel)
+    if p.is_absolute():
+        raise RetrievalError(f"absolute path rejected: {rel}")
+    if any(part == ".." for part in p.parts):
+        raise RetrievalError(f"parent traversal rejected: {rel}")
+    if any(part.startswith(".") for part in p.parts):
+        raise RetrievalError(f"hidden path rejected: {rel}")
+    if not p.parts or p.parts[0] != "rollout_archive":
+        raise RetrievalError(f"invalid archive path: {rel}")
+    arch_r = _archive_dir(root)
+    if len(p.parts) == 1:
+        return arch_r
+    if len(p.parts) != 2:
+        raise RetrievalError(f"nested archive path rejected: {rel}")
+    name = p.parts[1]
+    if not name.endswith(".md"):
+        raise RetrievalError(f"unsupported archive file type: {rel}")
+    candidate = arch_r / name
+    if candidate.is_symlink():
+        raise RetrievalError(f"symlink rejected: {rel}")
+    target = Path(os.path.realpath(candidate))
+    if target.parent != arch_r:
+        raise RetrievalError(f"escapes archive root: {rel}")
+    return target
+
+
+def _safe_or_archive(root: Path, rel: str | None) -> tuple[Path, bool]:
+    if rel and rel.replace("\\", "/").split("/", 1)[0] == "rollout_archive":
+        return _archive_safe(root, rel.replace("\\", "/")), True
+    return _safe(root, rel), False
+
+
 def _safe(root: Path, rel: str | None) -> Path:
     root_r = Path(os.path.realpath(root))
     if not rel:
@@ -84,25 +121,48 @@ class SearchResult:
 
 
 def list_dir(root: Path | str, path: str | None = None, cursor: str | None = None,
-             max_results: int | None = None) -> ListResult:
+             max_results: int | None = None, view: str = "active") -> ListResult:
     root = _root(root)
+    if view not in ("active", "archived", "all"):
+        raise RetrievalError(f"unknown view: {view}")
     limit = max(1, min(max_results or DEFAULT_LIST_MAX, DEFAULT_LIST_MAX))
-    start = _safe(root, path)
-    if not start.exists():
-        if not path:
+    start, is_arch = _safe_or_archive(root, path)
+    entries: list[dict] = []
+    if is_arch:
+        if not start.exists():
             _parse_cursor(cursor, 0)
             return ListResult(path=path, entries=[], next_cursor=None, truncated=False)
-        raise RetrievalError(f"not found: {path}")
-    if start.is_file():
-        entries = [{"path": os.path.relpath(start, root), "entry_type": "file"}]
+        if start.is_file():
+            entries.append({"path": f"rollout_archive/{start.name}", "entry_type": "file", "state": "archived"})
+        else:
+            for child in sorted(start.iterdir(), key=lambda p: p.name):
+                if child.name.startswith(".") or child.is_symlink() or not child.is_file() or not child.name.endswith(".md"):
+                    continue
+                entries.append({"path": f"rollout_archive/{child.name}", "entry_type": "file", "state": "archived"})
     else:
-        entries = []
-        for child in sorted(start.iterdir(), key=lambda p: p.name):
-            if child.name.startswith(".") or child.is_symlink():
-                continue
-            kind = "directory" if child.is_dir() else "file" if child.is_file() else None
-            if kind:
-                entries.append({"path": os.path.relpath(child, root), "entry_type": kind})
+        if view in ("active", "all"):
+            if not start.exists():
+                if not path and view == "active":
+                    _parse_cursor(cursor, 0)
+                    return ListResult(path=path, entries=[], next_cursor=None, truncated=False)
+                if path:
+                    raise RetrievalError(f"not found: {path}")
+            elif start.is_file():
+                entries.append({"path": os.path.relpath(start, root), "entry_type": "file"})
+            else:
+                for child in sorted(start.iterdir(), key=lambda p: p.name):
+                    if child.name.startswith(".") or child.is_symlink():
+                        continue
+                    kind = "directory" if child.is_dir() else "file" if child.is_file() else None
+                    if kind:
+                        entries.append({"path": os.path.relpath(child, root), "entry_type": kind})
+        if view in ("archived", "all") and not path:
+            arch_r = _archive_dir(root)
+            if arch_r.is_dir():
+                for child in sorted(arch_r.iterdir(), key=lambda p: p.name):
+                    if child.name.startswith(".") or child.is_symlink() or not child.is_file() or not child.name.endswith(".md"):
+                        continue
+                    entries.append({"path": f"rollout_archive/{child.name}", "entry_type": "file", "state": "archived"})
     idx = _parse_cursor(cursor, len(entries))
     end = min(idx + limit, len(entries))
     next_cursor = str(end) if end < len(entries) else None
@@ -119,7 +179,7 @@ def read_file(root: Path | str, path: str, line_offset: int = 1, max_lines: int 
         raise RetrievalError("max_lines must be >= 1")
     if max_tokens < 1:
         raise RetrievalError("max_tokens must be >= 1")
-    target = _safe(root, path)
+    target, _is_arch = _safe_or_archive(root, path)
     if not target.is_file():
         raise RetrievalError(f"not a file: {path}")
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
@@ -141,8 +201,10 @@ def _normalize(s: str, normalized: bool) -> str:
 
 def search(root: Path | str, queries: list[str], match_mode: str = "any", path: str | None = None,
            cursor: str | None = None, context_lines: int = 0, case_sensitive: bool = False,
-           normalized: bool = False, max_results: int | None = None) -> SearchResult:
+           normalized: bool = False, max_results: int | None = None, view: str = "active") -> SearchResult:
     root = _root(root)
+    if view not in ("active", "archived", "all"):
+        raise RetrievalError(f"unknown view: {view}")
     qs = [q.strip() for q in queries]
     if not qs or any(not q for q in qs):
         raise RetrievalError("queries must not be empty")
@@ -163,19 +225,39 @@ def search(root: Path | str, queries: list[str], match_mode: str = "any", path: 
         raise RetrievalError(f"unknown match_mode: {match_mode}")
 
     limit = max(1, min(max_results or DEFAULT_SEARCH_MAX, DEFAULT_SEARCH_MAX))
-    start = _safe(root, path)
-    if not start.exists():
-        if not path:
-            _parse_cursor(cursor, 0)
-            return SearchResult(queries=qs, match_mode=match_mode, path=path, matches=[],
-                                next_cursor=None, truncated=False)
-        raise RetrievalError(f"not found: {path}")
-    files = [start] if start.is_file() else sorted(
-        p for p in start.rglob("*") if p.is_file() and not p.is_symlink()
-        and not any(part.startswith(".") for part in p.relative_to(start).parts))
+    file_items: list[tuple[Path, str]] = []
+    start, is_arch = _safe_or_archive(root, path)
+    if is_arch:
+        if start.is_file():
+            file_items.append((start, f"rollout_archive/{start.name}"))
+        elif start.is_dir():
+            for p in sorted(start.iterdir(), key=lambda x: x.name):
+                if p.is_file() and not p.is_symlink() and not p.name.startswith(".") and p.name.endswith(".md"):
+                    file_items.append((p, f"rollout_archive/{p.name}"))
+    else:
+        if view in ("active", "all"):
+            if not start.exists():
+                if not path and view == "active":
+                    _parse_cursor(cursor, 0)
+                    return SearchResult(queries=qs, match_mode=match_mode, path=path, matches=[],
+                                        next_cursor=None, truncated=False)
+                if path:
+                    raise RetrievalError(f"not found: {path}")
+            else:
+                active_files = [start] if start.is_file() else sorted(
+                    p for p in start.rglob("*") if p.is_file() and not p.is_symlink()
+                    and not any(part.startswith(".") for part in p.relative_to(start).parts))
+                for p in active_files:
+                    file_items.append((p, os.path.relpath(p, root)))
+        if view in ("archived", "all") and not path:
+            arch_r = _archive_dir(root)
+            if arch_r.is_dir():
+                for p in sorted(arch_r.iterdir(), key=lambda x: x.name):
+                    if p.is_file() and not p.is_symlink() and not p.name.startswith(".") and p.name.endswith(".md"):
+                        file_items.append((p, f"rollout_archive/{p.name}"))
 
     matches = []
-    for f in files:
+    for f, rel_label in file_items:
         try:
             lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -199,7 +281,7 @@ def search(root: Path | str, queries: list[str], match_mode: str = "any", path: 
             if hit:
                 lo = max(0, i - context_lines)
                 hi = min(len(lines), i + context_lines + 1)
-                matches.append({"path": os.path.relpath(f, root), "match_line_number": i + 1,
+                matches.append({"path": rel_label, "match_line_number": i + 1,
                                 "content_start_line_number": lo + 1,
                                 "content": "\n".join(lines[lo:hi]),
                                 "matched_queries": hit_q})
@@ -222,3 +304,251 @@ def summary_for_prompt(root: Path | str, budget_tokens: int = 2_500) -> str:
     if len(text.encode()) <= budget:
         return text
     return text.encode()[:budget].decode("utf-8", "ignore")
+
+
+def search_ranked(
+    catalog_path: Path | str,
+    index_path: Path | str,
+    query: str,
+    *,
+    scope_key: str = "",
+    include_archived: bool = False,
+    kinds: list[str] | None = None,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+    limit: int = 20,
+) -> dict:
+    """Facade over search_index.search_ranked (dual-DB RO FTS5 + B12 fallback)."""
+    import search_index as search_index_mod  # type: ignore
+
+    return search_index_mod.search_ranked(
+        catalog_path,
+        index_path,
+        query,
+        scope_key=scope_key,
+        include_archived=include_archived,
+        kinds=kinds,
+        since_ms=since_ms,
+        until_ms=until_ms,
+        limit=limit,
+    )
+
+
+def _table_exists(conn, name: str) -> bool:
+    if conn is None:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _is_denied_session(conn, session_id: str) -> bool:
+    if not session_id or not _table_exists(conn, "rv_deny"):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM rv_deny WHERE kind='session' AND target_id=?",
+        (str(session_id),),
+    ).fetchone()
+    return row is not None
+
+
+def _is_ineligible_session(conn, session_id: str) -> bool:
+    """Centralized source eligibility check: deny, thread_state!=enabled, or quarantined (RV-006)."""
+    if not session_id:
+        return True
+    if _is_denied_session(conn, session_id):
+        return True
+    if _table_exists(conn, "thread_state"):
+        ts_row = conn.execute(
+            "SELECT memory_mode FROM thread_state WHERE thread_id=?",
+            (str(session_id),),
+        ).fetchone()
+        if ts_row is not None and str(ts_row["memory_mode"]) != "enabled":
+            return True
+    if _table_exists(conn, "stage1_outputs"):
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+        if "taint_reextract_pending" in cols:
+            q_row = conn.execute(
+                "SELECT taint_reextract_pending FROM stage1_outputs WHERE thread_id=?",
+                (str(session_id),),
+            ).fetchone()
+            if q_row is not None and int(q_row["taint_reextract_pending"] or 0) != 0:
+                return True
+    return False
+
+
+def _eligible_summary_fallback(conn, session_id: str) -> str:
+    if not session_id or _is_ineligible_session(conn, session_id) or not _table_exists(conn, "stage1_outputs"):
+        return ""
+    row = conn.execute(
+        "SELECT rollout_summary FROM stage1_outputs WHERE thread_id=?",
+        (str(session_id),),
+    ).fetchone()
+    if row is None:
+        return ""
+    return str(row["rollout_summary"] or "").strip()
+
+
+def read_evidence(
+    home: Path | str,
+    conn,
+    *,
+    doc_id: int | None = None,
+    evidence_ref: str | None = None,
+    scope_key: str = "",
+    max_tokens: int = DEFAULT_READ_MAX_TOKENS,
+) -> dict:
+    """Resolve raw evidence from evidence_spans/catalog.sqlite with strict scope & deny checks."""
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    home_p = Path(os.path.realpath(home))
+    cat_p = home_p / "catalog.sqlite"
+    budget_bytes = max(1, int(max_tokens or DEFAULT_READ_MAX_TOKENS)) * APPROX_BYTES_PER_TOKEN
+
+    def _clip(text: str) -> tuple[str, bool]:
+        raw = str(text or "")
+        enc = raw.encode("utf-8")
+        if len(enc) <= budget_bytes:
+            return raw, False
+        return enc[:budget_bytes].decode("utf-8", "ignore"), True
+
+    # Support explicit `span:<id>` or `<session_id>:<seq>` evidence_ref formats.
+    if isinstance(evidence_ref, str) and evidence_ref.strip():
+        ref = evidence_ref.strip()
+        if ".." in ref or ref.startswith("/") or ref.startswith("\\"):
+            raise RetrievalError("invalid evidence_ref")
+        if ref.startswith("span:") and ref[5:].isdigit():
+            if _table_exists(conn, "evidence_spans"):
+                span_id = int(ref[5:])
+                row = conn.execute(
+                    "SELECT span_id, scope_key, session_id, seq, role, ts_ms, text, state "
+                    "FROM evidence_spans WHERE span_id=?",
+                    (span_id,),
+                ).fetchone()
+                if row is not None:
+                    sid = str(row["session_id"])
+                    if str(row["state"]) != "active" or _is_ineligible_session(conn, sid):
+                        raise RetrievalError("evidence denied or unavailable")
+                    if scope_key and row["scope_key"] and str(row["scope_key"]) != scope_key:
+                        raise RetrievalError("scope mismatch")
+                    txt, trunc = _clip(str(row["text"] or ""))
+                    return {
+                        "evidence_ref": f"span:{int(row['span_id'])}",
+                        "session_id": sid,
+                        "seq": int(row["seq"]) if row["seq"] is not None else None,
+                        "role": str(row["role"] or ""),
+                        "ts_ms": int(row["ts_ms"] or 0),
+                        "content": txt,
+                        "truncated": trunc,
+                        "provenance_level": "raw_event",
+                    }
+        elif ":" in ref:
+            sid_part, seq_part = ref.rsplit(":", 1)
+            if sid_part and seq_part.isdigit():
+                if _is_ineligible_session(conn, sid_part):
+                    raise RetrievalError("evidence denied or unavailable")
+                seq_val = int(seq_part)
+                if _table_exists(conn, "evidence_spans"):
+                    row = conn.execute(
+                        "SELECT span_id, scope_key, session_id, seq, role, ts_ms, text, state "
+                        "FROM evidence_spans WHERE session_id=? AND seq=? AND state='active' LIMIT 1",
+                        (sid_part, seq_val),
+                    ).fetchone()
+                    if row is not None:
+                        if scope_key and row["scope_key"] and str(row["scope_key"]) != scope_key:
+                            raise RetrievalError("scope mismatch")
+                        txt, trunc = _clip(str(row["text"] or ""))
+                        return {
+                            "evidence_ref": f"span:{int(row['span_id'])}",
+                            "session_id": str(row["session_id"]),
+                            "seq": seq_val,
+                            "role": str(row["role"] or ""),
+                            "ts_ms": int(row["ts_ms"] or 0),
+                            "content": txt,
+                            "truncated": trunc,
+                            "provenance_level": "raw_event",
+                        }
+                # Not present in evidence_spans: return summary_fallback + pointer for bounded cold lookup (RV-032).
+                fallback_summary, fb_trunc = _clip(_eligible_summary_fallback(conn, sid_part))
+                return {
+                    "evidence_ref": ref,
+                    "session_id": sid_part,
+                    "seq": seq_val,
+                    "content": fallback_summary,
+                    "summary_fallback": fallback_summary,
+                    "truncated": fb_trunc,
+                    "provenance_level": "summary_only",
+                    "needs_cold_lookup": True,
+                }
+
+    if doc_id is not None and cat_p.is_file():
+        cat_uri = cat_p.resolve().as_uri() + "?mode=ro"
+        c_conn = _sqlite3.connect(cat_uri, uri=True, timeout=15.0)
+        c_conn.row_factory = _sqlite3.Row
+        try:
+            c_conn.execute("PRAGMA query_only=ON")
+            row = c_conn.execute("SELECT * FROM docs WHERE doc_id=?", (int(doc_id),)).fetchone()
+            if row is None or str(row["state"]) == "denied":
+                raise RetrievalError("document not found")
+            if scope_key and row["scope_key"] and str(row["scope_key"]) != scope_key:
+                raise RetrievalError("scope mismatch")
+            sid = str(row["source_id"] or "")
+            if _is_ineligible_session(conn, sid):
+                raise RetrievalError("evidence denied or unavailable")
+            kind = str(row["kind"] or "")
+            meta = {}
+            try:
+                meta = _json.loads(row["meta_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            if kind == "evidence":
+                txt, trunc = _clip(str(row["body"] or ""))
+                return {
+                    "doc_id": int(row["doc_id"]),
+                    "evidence_ref": f"span:{meta.get('span_id')}" if meta.get("span_id") else f"{sid}:{row['seq_start']}",
+                    "session_id": sid,
+                    "seq": row["seq_start"],
+                    "role": str(meta.get("role") or ""),
+                    "ts_ms": int(row["at_ms"] or 0),
+                    "content": txt,
+                    "truncated": trunc,
+                    "provenance_level": "raw_event",
+                }
+            if kind == "fact":
+                txt, trunc = _clip(str(row["body"] or ""))
+                return {
+                    "doc_id": int(row["doc_id"]),
+                    "evidence_ref": f"{sid}:{row['seq_start']}" if row["seq_start"] is not None else "",
+                    "session_id": sid,
+                    "seq": row["seq_start"],
+                    "content": txt,
+                    "truncated": trunc,
+                    "fact": meta,
+                    "provenance_level": "verified_fact",
+                }
+            rel_path = str(row["rel_path"] or "")
+            if rel_path:
+                rr = read_file(home_p / "memories_v2", rel_path, max_tokens=max_tokens)
+                return {
+                    "doc_id": int(row["doc_id"]),
+                    "path": rel_path,
+                    "session_id": sid,
+                    "content": rr.content,
+                    "truncated": rr.truncated,
+                    "provenance_level": "summary_only",
+                }
+            txt, trunc = _clip(str(row["body"] or ""))
+            return {
+                "doc_id": int(row["doc_id"]),
+                "session_id": sid,
+                "content": txt,
+                "truncated": trunc,
+                "provenance_level": "summary_only",
+            }
+        finally:
+            c_conn.close()
+
+    raise RetrievalError("evidence not found")

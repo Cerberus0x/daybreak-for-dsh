@@ -23,6 +23,8 @@ export const ALLOWED_SCOPES = ['session', 'project', 'global']
 export const ALLOWED_MEMORY_SOURCES = ['auto', 'external', 'builtin']
 export const ALLOWED_MEMORY_MODEL_MODES = ['dsh', 'custom']
 export const ALLOWED_UI_DENSITIES = ['rich', 'balanced', 'minimal']
+export const ALLOWED_MEMORY_SCOPE_MODES = ['project', 'session']
+export const ALLOWED_MEMORY_CONSENT_STATES = ['confirmed', 'pending_upgrade_confirm']
 
 const INVALID_CUSTOM_URL_META = Symbol('invalidCustomBaseUrl')
 
@@ -39,6 +41,11 @@ export const DEFAULT_SETTINGS = {
   memoryBoardSource: 'auto',
   memoryToolsEnabled: true,
   memoryBudgetTokens: 2500,
+  memoryRecentEnabled: true,
+  memoryRecentConsentState: 'confirmed',
+  memoryRecentBudgetTokens: 768,
+  memoryScopeMode: 'project',
+  memoryRetentionDays: 30,
   memoryModelMode: 'dsh',
   memoryExtractProvider: '',
   memoryExtractModel: '',
@@ -138,7 +145,7 @@ export function validateCustomEndpointUrl(rawUrl, { allowEmpty = true } = {}) {
   return { ok: true, url: s }
 }
 
-export function normalizeSettings(raw) {
+export function normalizeSettings(raw, { isExistingFile = false, forcePendingUpgradeConsent = false } = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const defaultScope = ALLOWED_SCOPES.includes(src.defaultScope) ? src.defaultScope : 'session'
   const globalPresetWhitelistEnabled = Boolean(src.globalPresetWhitelistEnabled)
@@ -169,6 +176,34 @@ export function normalizeSettings(raw) {
   const memoryBudgetTokens = Number.isFinite(rawBudget)
     ? Math.max(500, Math.min(8000, Math.round(rawBudget)))
     : 2500
+  const hasExplicitConsent = ALLOWED_MEMORY_CONSENT_STATES.includes(src.memoryRecentConsentState)
+  const hasExplicitRecentEnabled = src.memoryRecentEnabled !== undefined
+  const isLegacyMissingConsent = Boolean(
+    (isExistingFile || forcePendingUpgradeConsent) && !hasExplicitConsent && !hasExplicitRecentEnabled,
+  )
+  const memoryRecentConsentState = hasExplicitConsent
+    ? src.memoryRecentConsentState
+    : isLegacyMissingConsent
+      ? 'pending_upgrade_confirm'
+      : 'confirmed'
+  // L1 recent memory defaults ON for both fresh installs and v0.2.2 upgrades,
+  // while preserving pending_upgrade_confirm so existing users see a clear dismiss / turn-off notice.
+  const memoryRecentEnabled = hasExplicitRecentEnabled
+    ? Boolean(src.memoryRecentEnabled)
+    : true
+  const rawRecentBudget = Number(src.memoryRecentBudgetTokens)
+  const memoryRecentBudgetTokens = Number.isFinite(rawRecentBudget)
+    ? Math.max(256, Math.min(1536, Math.round(rawRecentBudget)))
+    : 768
+  const memoryGlobalProfileEnabled =
+    src.memoryGlobalProfileEnabled === undefined ? true : Boolean(src.memoryGlobalProfileEnabled)
+  const memoryScopeMode = ALLOWED_MEMORY_SCOPE_MODES.includes(src.memoryScopeMode)
+    ? src.memoryScopeMode
+    : 'project'
+  const rawRetention = Number(src.memoryRetentionDays)
+  const memoryRetentionDays = Number.isFinite(rawRetention)
+    ? Math.max(7, Math.min(365, Math.round(rawRetention)))
+    : 30
   const memoryModelMode = ALLOWED_MEMORY_MODEL_MODES.includes(src.memoryModelMode)
     ? src.memoryModelMode
     : 'dsh'
@@ -196,6 +231,12 @@ export function normalizeSettings(raw) {
     memoryBoardSource,
     memoryToolsEnabled,
     memoryBudgetTokens,
+    memoryRecentEnabled,
+    memoryRecentConsentState,
+    memoryRecentBudgetTokens,
+    memoryGlobalProfileEnabled,
+    memoryScopeMode,
+    memoryRetentionDays,
     memoryModelMode,
     memoryExtractProvider: cleanStr(src.memoryExtractProvider),
     memoryExtractModel: cleanStr(src.memoryExtractModel),
@@ -227,23 +268,39 @@ export function sanitizeSettingsForPublic(settings) {
   return pub
 }
 
-export function loadSettings(filePath) {
+export function loadSettings(filePath, opts = {}) {
+  const forcePending = Boolean(opts && opts.forcePendingUpgradeConsent)
   try {
-    if (!existsSync(filePath)) return normalizeSettings(DEFAULT_SETTINGS)
+    if (!existsSync(filePath)) {
+      return normalizeSettings({}, {
+        isExistingFile: false,
+        forcePendingUpgradeConsent: forcePending,
+      })
+    }
     const raw = JSON.parse(readFileSync(filePath, 'utf8'))
-    return normalizeSettings(raw)
+    return normalizeSettings(raw, {
+      isExistingFile: true,
+      forcePendingUpgradeConsent: forcePending,
+    })
   } catch {
-    return normalizeSettings(DEFAULT_SETTINGS)
+    return normalizeSettings({}, {
+      isExistingFile: true,
+      forcePendingUpgradeConsent: forcePending,
+    })
   }
 }
 
-export function saveSettings(filePath, patch) {
-  const current = loadSettings(filePath)
+export function saveSettings(filePath, patch, opts = {}) {
+  const forcePending = Boolean(opts && opts.forcePendingUpgradeConsent)
+  const current = loadSettings(filePath, { forcePendingUpgradeConsent: forcePending })
   const merged = Object.assign({}, current, patch && typeof patch === 'object' ? patch : {})
   if (patch && typeof patch === 'object' && Object.prototype.hasOwnProperty.call(patch, 'memoryCustomBaseUrl')) {
     delete merged.invalidCustomBaseUrl
   }
-  const next = normalizeSettings(merged)
+  const next = normalizeSettings(merged, {
+    isExistingFile: existsSync(filePath),
+    forcePendingUpgradeConsent: forcePending,
+  })
   const toPersist = Object.assign({}, next)
   delete toPersist.invalidCustomBaseUrl
   const dir = dirname(filePath)

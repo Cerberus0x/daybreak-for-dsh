@@ -20,7 +20,9 @@ const INTENT_ROUTE = '/plugins/immersive-companion/intent'
 const BINDING_ROUTE = '/plugins/immersive-companion/binding'
 const SETTLE_ROUTE = '/plugins/immersive-companion/settle'
 const BUILD_ROUTE = '/plugins/immersive-companion/build'
+const SETTINGS_ROUTE = '/plugins/immersive-companion/settings'
 const MEMORY_CONSOLIDATE_ROUTE = '/plugins/immersive-companion/memory/consolidate'
+const MEMORY_UPGRADE_CONSENT_ROUTE = '/plugins/immersive-companion/memory/upgrade-consent'
 const POLL_OPEN_MS = 3000
 const POLL_CLOSED_MS = 15000
 const POS_STORAGE_KEY = 'dsh-ic-panel-pos-v1'
@@ -212,6 +214,11 @@ function initialPanelState(locale = getLocale()) {
     workspace: { available: false, id: null, title: null, reason: null },
     permissions: { canWrite: true, readOnlyReason: null, lockUnderscoreKeys: false },
     memoryBoard: { enabled: true, source: 'builtin', externalConnected: false, readOnly: false },
+    memoryRecentEnabled: true,
+    memoryGlobalProfileEnabled: true,
+    memoryScopeMode: 'project',
+    pendingUpgradeConfirm: false,
+    legacyUnassignedCount: 0,
     assets: {},
     program: '',
     error: null,
@@ -232,6 +239,11 @@ function makeSyncKey(body) {
     body.workspace && body.workspace.available ? body.workspace.id || '1' : '0',
     mem.enabled === false ? '0' : '1',
     mem.source || 'builtin',
+    body.memoryRecentEnabled === false ? '0' : '1',
+    body.memoryGlobalProfileEnabled === false ? '0' : '1',
+    body.memoryScopeMode || 'project',
+    body.pendingUpgradeConfirm ? '1' : '0',
+    Number(body.legacyUnassignedCount) || 0,
   ].join('|')
 }
 
@@ -581,6 +593,11 @@ export function Panel() {
       workspace: body.workspace || { available: false, id: null, title: null, reason: null },
       permissions: body.permissions || { canWrite: true, readOnlyReason: null, lockUnderscoreKeys: false },
       memoryBoard: body.memoryBoard || { enabled: true, source: 'builtin', externalConnected: false, readOnly: false },
+      memoryRecentEnabled: body.memoryRecentEnabled !== false,
+      memoryGlobalProfileEnabled: body.memoryGlobalProfileEnabled !== false,
+      memoryScopeMode: body.memoryScopeMode || 'project',
+      pendingUpgradeConfirm: Boolean(body.pendingUpgradeConfirm),
+      legacyUnassignedCount: Number(body.legacyUnassignedCount) || 0,
       assets,
       program,
       error: null,
@@ -1207,6 +1224,145 @@ export function Panel() {
     }
   }
 
+  const submitUpgradeConsent = async (enabled) => {
+    if (switching) return
+    const targetSession = sessionRef.current
+    if (targetSession === null) return
+    const mutGen = ++mutationGenRef.current
+    ++pollSeqRef.current
+    abortInFlightPoll()
+    setSwitching(true)
+    setScopeError('')
+    try {
+      const response = await fetch(MEMORY_UPGRADE_CONSENT_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      })
+      const body = await response.json().catch(() => ({}))
+      if (!mountedRef.current || sessionRef.current !== targetSession || mutGen !== mutationGenRef.current) {
+        return
+      }
+      const loc = localeRef.current
+      if (!response.ok || body.ok === false) {
+        const msg = t('panel.err.generic', undefined, loc)
+        setScopeError(msg)
+        showToast(msg)
+        return
+      }
+      setState((cur) =>
+        Object.assign({}, cur, {
+          pendingUpgradeConfirm: false,
+          memoryRecentEnabled: Boolean(enabled),
+        }),
+      )
+      showToast(t(enabled ? 'panel.memory.upgradeDismissed' : 'panel.memory.recentTurnedOff', undefined, loc))
+      if (pollNowRef.current) void pollNowRef.current()
+    } catch {
+      if (mountedRef.current && sessionRef.current === targetSession && mutGen === mutationGenRef.current) {
+        setScopeError(t('panel.err.serviceUnavailable', undefined, localeRef.current))
+      }
+    } finally {
+      if (mountedRef.current && sessionRef.current === targetSession && mutGen === mutationGenRef.current) {
+        setSwitching(false)
+      }
+    }
+  }
+
+  const toggleRecentMemory = async () => {
+    if (switching) return
+    const targetSession = sessionRef.current
+    if (targetSession === null) return
+    const nextEnabled = !state.memoryRecentEnabled
+    const mutGen = ++mutationGenRef.current
+    ++pollSeqRef.current
+    abortInFlightPoll()
+    setSwitching(true)
+    setScopeError('')
+    try {
+      const response = await fetch(SETTINGS_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          memoryRecentEnabled: nextEnabled,
+          memoryRecentConsentState: 'confirmed',
+        }),
+      })
+      const body = await response.json().catch(() => ({}))
+      if (!mountedRef.current || sessionRef.current !== targetSession || mutGen !== mutationGenRef.current) {
+        return
+      }
+      const loc = localeRef.current
+      if (!response.ok || body.ok === false) {
+        const msg = t('panel.err.generic', undefined, loc)
+        setScopeError(msg)
+        showToast(msg)
+        return
+      }
+      setState((cur) =>
+        Object.assign({}, cur, {
+          pendingUpgradeConfirm: false,
+          memoryRecentEnabled: nextEnabled,
+        }),
+      )
+      showToast(t(nextEnabled ? 'panel.memory.recentTurnedOn' : 'panel.memory.recentTurnedOff', undefined, loc))
+      if (pollNowRef.current) void pollNowRef.current()
+    } catch {
+      if (mountedRef.current && sessionRef.current === targetSession && mutGen === mutationGenRef.current) {
+        setScopeError(t('panel.err.serviceUnavailable', undefined, localeRef.current))
+      }
+    } finally {
+      if (mountedRef.current && sessionRef.current === targetSession && mutGen === mutationGenRef.current) {
+        setSwitching(false)
+      }
+    }
+  }
+
+  const toggleGlobalProfile = async () => {
+    if (switching || state.memoryScopeMode === 'session') return
+    const targetSession = sessionRef.current
+    if (targetSession === null) return
+    const nextEnabled = !state.memoryGlobalProfileEnabled
+    const mutGen = ++mutationGenRef.current
+    ++pollSeqRef.current
+    abortInFlightPoll()
+    setSwitching(true)
+    setScopeError('')
+    try {
+      const response = await fetch(SETTINGS_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          memoryGlobalProfileEnabled: nextEnabled,
+        }),
+      })
+      const body = await response.json().catch(() => ({}))
+      if (!mountedRef.current || sessionRef.current !== targetSession || mutGen !== mutationGenRef.current) {
+        return
+      }
+      const loc = localeRef.current
+      if (!response.ok || body.ok === false) {
+        const msg = t('panel.err.generic', undefined, loc)
+        setScopeError(msg)
+        showToast(msg)
+        return
+      }
+      setState((cur) => Object.assign({}, cur, { memoryGlobalProfileEnabled: nextEnabled }))
+      showToast(
+        t(nextEnabled ? 'panel.memory.globalProfileTurnedOn' : 'panel.memory.globalProfileTurnedOff', undefined, loc),
+      )
+      if (pollNowRef.current) void pollNowRef.current()
+    } catch {
+      if (mountedRef.current && sessionRef.current === targetSession && mutGen === mutationGenRef.current) {
+        setScopeError(t('panel.err.serviceUnavailable', undefined, localeRef.current))
+      }
+    } finally {
+      if (mountedRef.current && sessionRef.current === targetSession && mutGen === mutationGenRef.current) {
+        setSwitching(false)
+      }
+    }
+  }
+
   const openPluginSettings = () => {
     setScopeOpen(false)
     try {
@@ -1354,6 +1510,32 @@ export function Panel() {
             h('span', { className: 'ic-dot', style: { background: accent } }),
             h('span', null, toast))
         : null,
+      open && state.memoryBoard && state.memoryBoard.enabled !== false && state.pendingUpgradeConfirm
+        ? h('div', { className: 'ic-upgrade-bar', role: 'status' },
+            h('div', { className: 'ic-upgrade-copy' },
+              h('div', { className: 'ic-upgrade-title' }, t('panel.memory.upgradeTitle', undefined, locale)),
+              h('div', { className: 'ic-upgrade-desc' }, t('panel.memory.upgradeDesc', undefined, locale))),
+            h('div', { className: 'ic-upgrade-actions' },
+              h('button', {
+                type: 'button',
+                className: 'ic-upgrade-btn is-primary',
+                disabled: switching,
+                onClick: () => submitUpgradeConsent(true),
+              }, t('panel.memory.upgradeGotIt', undefined, locale)),
+              h('button', {
+                type: 'button',
+                className: 'ic-upgrade-btn',
+                disabled: switching,
+                onClick: () => submitUpgradeConsent(false),
+              }, t('panel.memory.upgradeTurnOff', undefined, locale))))
+        : null,
+      open && state.scope === 'global' && state.memoryBoard && state.memoryBoard.enabled !== false && state.legacyUnassignedCount > 0
+        ? h('button', {
+            type: 'button',
+            className: 'ic-legacy-bar',
+            onClick: openPluginSettings,
+          }, t('panel.memory.legacyNotice', { count: state.legacyUnassignedCount }, locale))
+        : null,
       h('div', { className: 'ic-body' }, body)),
     open && scopeOpen && scopeMenuPos
       ? h('div', { ref: scopeMenuRef, className: 'ic-scope-menu', 'data-dir': scopeMenuPos.dir || 'down', role: 'menu', style: { left: scopeMenuPos.left, top: scopeMenuPos.top, bottom: scopeMenuPos.bottom, maxHeight: scopeMenuPos.maxHeight, '--ic-accent': accent } },
@@ -1405,7 +1587,19 @@ export function Panel() {
                       disabled: switching,
                       onClick: triggerConsolidate,
                     }, t(switching ? 'panel.menu.consolidating' : 'panel.menu.consolidateBtn', undefined, locale)),
-                    h('div', { className: 'ic-scope-grant-hint' }, t('panel.menu.consolidateHint', undefined, locale)))
+                    h('div', { className: 'ic-scope-grant-hint' }, t('panel.menu.consolidateHint', undefined, locale)),
+                    h('button', {
+                      type: 'button',
+                      className: 'ic-scope-secondary-btn',
+                      disabled: switching,
+                      onClick: toggleRecentMemory,
+                    }, t(state.memoryRecentEnabled ? 'panel.memory.recentMenuOn' : 'panel.memory.recentMenuOff', undefined, locale)),
+                    h('button', {
+                      type: 'button',
+                      className: 'ic-scope-secondary-btn',
+                      disabled: switching || state.memoryScopeMode === 'session',
+                      onClick: toggleGlobalProfile,
+                    }, t(state.memoryGlobalProfileEnabled ? 'panel.memory.globalProfileMenuOn' : 'panel.memory.globalProfileMenuOff', undefined, locale)))
                 : h('div', { className: 'ic-scope-grant-box' },
                     h('button', {
                       type: 'button',
@@ -1670,6 +1864,22 @@ body[data-ds-dark-theme] .ic-root .ic-scope-pill.is-writable-global{border-color
 
 .ic-scope-menu{position:fixed;width:284px;max-width:calc(100vw - 16px);overflow:auto;padding:8px;border-radius:12px;border:1px solid var(--ic-border);background:var(--ic-menu-bg);color:var(--ic-fg);box-shadow:var(--ic-shadow-menu);z-index:1005;display:flex;flex-direction:column;gap:5px;-webkit-app-region:no-drag;app-region:no-drag}
 .ic-panel-toast{margin:8px 12px 0;padding:6px 10px;border-radius:8px;border:1px solid var(--ic-border);background:var(--ic-surface);font-size:11.5px;color:var(--ic-fg);display:flex;align-items:center;gap:6px}
+.ic-upgrade-bar{margin:8px 12px 0;padding:9px 11px;border-radius:10px;border:1px solid var(--ic-border);background:var(--ic-surface);display:flex;flex-direction:column;gap:7px;min-width:0}
+.ic-upgrade-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ic-upgrade-title{font-size:11.5px;font-weight:600;color:var(--ic-fg);line-height:1.35}
+.ic-upgrade-desc{font-size:10.5px;color:var(--ic-muted);line-height:1.4}
+.ic-upgrade-actions{display:flex;align-items:center;gap:6px}
+.ic-upgrade-btn{padding:4px 10px;border-radius:7px;border:1px solid var(--ic-border);background:transparent;color:var(--ic-fg);font-size:11px;font-weight:500;cursor:pointer;transition:background 140ms var(--ic-ease),border-color 140ms var(--ic-ease),transform 110ms var(--ic-ease)}
+.ic-upgrade-btn:hover:not(:disabled){background:var(--ic-surface-hover)}
+.ic-upgrade-btn:active:not(:disabled){transform:scale(0.97)}
+.ic-upgrade-btn:disabled{opacity:.5;cursor:not-allowed}
+.ic-upgrade-btn.is-primary{border-color:color-mix(in oklab,var(--ic-accent,#3E63DD) 40%,var(--ic-border));background:color-mix(in oklab,var(--ic-accent,#3E63DD) 12%,transparent);color:var(--ic-fg)}
+.ic-legacy-bar{margin:8px 12px 0;padding:6px 10px;border-radius:8px;border:1px solid var(--ic-global-ro-border);background:var(--ic-global-ro-bg);color:var(--ic-global-ro-fg);font-size:11px;line-height:1.35;text-align:left;cursor:pointer;transition:filter 140ms ease,transform 110ms var(--ic-ease)}
+.ic-legacy-bar:hover{filter:brightness(1.04)}
+.ic-legacy-bar:active{transform:scale(0.985)}
+.ic-scope-secondary-btn{width:100%;margin-top:2px;padding:5px 9px;border-radius:7px;border:1px solid var(--ic-border);background:var(--ic-surface);color:var(--ic-muted);font-size:11px;line-height:1.35;text-align:left;cursor:pointer;transition:background 140ms var(--ic-ease),color 140ms var(--ic-ease)}
+.ic-scope-secondary-btn:hover:not(:disabled){background:var(--ic-surface-hover);color:var(--ic-fg)}
+.ic-scope-secondary-btn:disabled{opacity:.5;cursor:not-allowed}
 .ic-scope-brand{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 6px 6px;margin-bottom:1px;border-bottom:1px solid var(--ic-divider)}
 .ic-scope-brand-name{font-size:11px;font-weight:600;letter-spacing:.01em;color:var(--ic-fg)}
 .ic-scope-brand-by{font-size:10px;color:var(--ic-faint)}

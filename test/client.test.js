@@ -92,8 +92,8 @@ test('3-scope switcher in panel and native DSH settings page in bundle', () => {
   assert.ok(BUNDLE.includes('plugins.bundle.config'), 'registers DSH native bundle settings slot')
   assert.ok(
     SETTINGS.includes('settings.defaultScope.title') &&
-      BUNDLE.includes('新对话默认存到哪里') &&
-      BUNDLE.includes('Default destination for new chats'),
+      BUNDLE.includes('新对话默认展示哪块面板') &&
+      BUNDLE.includes('Default panel view for new chats'),
     'settings page renders default scope config',
   )
   assert.ok(
@@ -323,7 +323,7 @@ test('built bundle SettingsPage renders pure English under en locale and switche
     const enHtml = renderToStaticMarkup(React.createElement(SettingsComp, {}))
     const enText = enHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
     assert.ok(enText.includes('Daybreak for DSH') && enText.includes('Built by Cerberus0x'))
-    assert.ok(enText.includes('REVERIE Memory System') && enText.includes('Default destination for new chats'))
+    assert.ok(enText.includes('REVERIE Memory System') && enText.includes('Default panel view for new chats'))
     assert.equal(/[\u4e00-\u9fff]/.test(enText), false, 'English mode renders zero Chinese characters')
 
     const enSummary = renderToStaticMarkup(React.createElement(SettingsComp, { view: 'summary' }))
@@ -333,7 +333,7 @@ test('built bundle SettingsPage renders pure English under en locale and switche
     currentLang = 'zh-CN'
     localeListener({ active: 'zh-CN' })
     const zhHtml = renderToStaticMarkup(React.createElement(SettingsComp, {}))
-    assert.ok(zhHtml.includes('新对话默认存到哪里') && zhHtml.includes('启用 REVERIE 记忆系统（独立开关）'))
+    assert.ok(zhHtml.includes('新对话默认展示哪块面板') && zhHtml.includes('启用 REVERIE 记忆系统（独立开关）'))
   } finally {
     if (prevWindow === undefined) delete globalThis.window
     else globalThis.window = prevWindow
@@ -781,4 +781,80 @@ test('P1-f: src/i18n.ts cooldown keys have 100% zh/en parity and panel/settings 
   assert.ok(BUNDLE.includes(DICTS.en['panel.toast.memoryCooldown']))
   assert.ok(BUNDLE.includes(DICTS.zh['settings.memory.consolidateCooldown']))
   assert.ok(BUNDLE.includes(DICTS.en['settings.memory.consolidateCooldown']))
+})
+
+test('UX copy audit: current behavior alignment, zero dev jargon, exact guide cross-references, and zh/en hygiene', () => {
+  const zhForbidden = [
+    /存到哪里/,
+    /保存位置/,
+    /互不干扰/,
+    /自动存到/,
+    /长期记忆引擎/,
+    /总记忆/,
+    /鉴权/,
+    /来源校验/,
+    /为您/,
+    /为你/,
+    /畅享/,
+    /开启.*之旅/,
+    /您/,
+    /不记入日志/,
+    /修正请求/,
+    /授权异常/,
+    /遇到异常/,
+    /[!！～]/,
+  ]
+  const enForbidden = [
+    /\bdestinations?\b/i,
+    /origin verification/i,
+    /\bAPI Key\b/i,
+    /rejected the request/i,
+    /never logged/i,
+    /[!~]/,
+    /[\u4e00-\u9fff]/,
+  ]
+
+  for (const [key, val] of Object.entries(DICTS.zh)) {
+    for (const re of zhForbidden) {
+      assert.equal(re.test(val), false, `zh[${key}] must not match ${re}: ${val}`)
+    }
+    if (key !== 'view.deadline.settleMsg') {
+      assert.equal(/。$/.test(val), false, `zh[${key}] must not end with trailing period: ${val}`)
+    }
+  }
+
+  for (const [key, val] of Object.entries(DICTS.en)) {
+    for (const re of enForbidden) {
+      assert.equal(re.test(val), false, `en[${key}] must not match ${re}: ${val}`)
+    }
+    if (key !== 'view.deadline.settleMsg') {
+      assert.equal(/\.$/.test(val), false, `en[${key}] must not end with trailing period: ${val}`)
+    }
+  }
+
+  assert.ok(
+    DICTS.zh['settings.guide.s1Item1'].includes(DICTS.zh['settings.defaultScope.title']),
+    'zh guide s1Item1 must reference exact defaultScope title',
+  )
+  assert.ok(
+    DICTS.en['settings.guide.s1Item1'].includes(DICTS.en['settings.defaultScope.title']),
+    'en guide s1Item1 must reference exact defaultScope title',
+  )
+  assert.ok(
+    DICTS.zh['settings.guide.s2Item2'].includes(DICTS.zh['panel.menu.consolidateBtn']),
+    'zh guide s2Item2 must reference exact consolidate button label',
+  )
+  assert.ok(
+    DICTS.en['settings.guide.s2Item2'].includes(DICTS.en['panel.menu.consolidateBtn']),
+    'en guide s2Item2 must reference exact consolidate button label',
+  )
+  assert.ok(
+    DICTS.zh['settings.memory.recentDesc'].includes('默认开启'),
+    'zh recentDesc must state on by default',
+  )
+  assert.match(
+    DICTS.en['settings.memory.recentDesc'],
+    /on by default/i,
+    'en recentDesc must state on by default',
+  )
 })

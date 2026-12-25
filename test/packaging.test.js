@@ -50,6 +50,7 @@ test('P0-2 & P1-2: repository governance, standalone node_modules, clean lib/mem
     'locale/*.json',
     'cordis.patch.yml',
     'install.sh',
+    'scripts/rollback-to-v022.mjs',
     'README.md',
     'README.en.md',
     'LICENSE',
@@ -75,8 +76,11 @@ test('P0-2 & P1-2: repository governance, standalone node_modules, clean lib/mem
     'agent.py',
     'baseline.py',
     'engine.py',
+    'fact_governance.py',
     'mempipe.py',
+    'migrator.py',
     'retrieval.py',
+    'search_index.py',
     'templates/stage_one_input_v2.md',
     'templates/stage_one_system_v2.md',
     'templates/consolidation_v2.md',
@@ -180,6 +184,8 @@ test('P1-1: install.sh handles custom DSH_HOME/profile with spaces, missing node
     assert.equal(lstatSync(linkPath).isSymbolicLink(), false)
     assert.equal(existsSync(join(linkPath, '.daybreak-install.json')), true)
     assert.equal(existsSync(join(linkPath, 'lib', 'mempipe', 'mempipe.py')), true)
+    assert.equal(existsSync(join(linkPath, 'lib', 'mempipe', 'migrator.py')), true)
+    assert.equal(existsSync(join(linkPath, 'scripts', 'rollback-to-v022.mjs')), true)
     assert.equal(existsSync(join(linkPath, 'lib', 'assets', 'daybreak-serif.woff2')), true)
     assert.equal(existsSync(join(linkPath, 'lib', 'assets', 'LICENSE-OFL-1.1.txt')), true)
 

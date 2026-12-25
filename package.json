@@ -30,6 +30,7 @@
     "locale/*.json",
     "cordis.patch.yml",
     "install.sh",
+    "scripts/rollback-to-v022.mjs",
     "README.md",
     "README.en.md",
     "LICENSE"
@@ -56,7 +57,7 @@
   "license": "MIT",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/",
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
     "render": "node scripts/render-program.mjs"
   },
   "devDependencies": {

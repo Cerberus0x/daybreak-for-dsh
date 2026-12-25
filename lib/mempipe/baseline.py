@@ -438,6 +438,12 @@ def reset_baseline(root: Path) -> None:
         _reset(root, current=True)
 
 
+def reset_baseline_empty(root: Path) -> None:
+    """Reset owned baseline to an empty 0-blob tree so surviving sidecars appear as +A on next diff."""
+    with _baseline_lock(root):
+        _reset(root, current=False)
+
+
 @dataclass
 class WorkspaceDiff:
     changes: list[tuple[str, str]]

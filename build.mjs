@@ -29,8 +29,11 @@ const MEMPIPE_RUNTIME_FILES = [
   'agent.py',
   'baseline.py',
   'engine.py',
+  'fact_governance.py',
   'mempipe.py',
+  'migrator.py',
   'retrieval.py',
+  'search_index.py',
   'NOTICE.md',
   'LICENSE-APACHE-2.0.txt',
 ]

@@ -13,7 +13,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import {
   accessSync,
   chmodSync,
@@ -37,7 +37,7 @@ import { fileURLToPath } from 'node:url'
 import { validateCustomEndpointUrl as validateSettingsCustomEndpointUrl } from './settings.js'
 
 const APPROX_BYTES_PER_TOKEN = 4
-const DEBOUNCE_CAPTURE_MS = 15_000
+const DEBOUNCE_CAPTURE_MS = 3_000
 const MAX_CONTINUATION_WINDOWS = 32
 const MAX_FRAME_BYTES = 4 * 1024 * 1024
 const DEFAULT_READ_TIMEOUT_MS = 15_000
@@ -52,6 +52,12 @@ const DEFAULT_BRIDGE_MAX_CONCURRENT = 2
 const DEFAULT_BRIDGE_MAX_RESPONSE_BYTES = 512 * 1024
 const DEFAULT_BRIDGE_TIMEOUT_MS = 180_000
 
+const SCOPE_KEY_RE = /^(?:ws_[0-9a-f]{16}|ses_[0-9a-f]{16}|_legacy_unassigned)$/
+const FILE_IPC_THRESHOLD_BYTES = 1_500_000
+const MAX_TOOL_RESULT_BYTES = 64 * 1024
+const MAX_TOOL_CALL_ARG_BYTES = 4 * 1024
+const PENDING_ORPHAN_MAX_AGE_MS = 60 * 60 * 1000
+
 const REQUIRED_MEMPIPE_FILES = [
   'LICENSE-APACHE-2.0.txt',
   'NOTICE.md',
@@ -59,8 +65,11 @@ const REQUIRED_MEMPIPE_FILES = [
   'agent.py',
   'baseline.py',
   'engine.py',
+  'fact_governance.py',
   'mempipe.py',
+  'migrator.py',
   'retrieval.py',
+  'search_index.py',
   join('templates', 'stage_one_input_v2.md'),
   join('templates', 'stage_one_system_v2.md'),
   join('templates', 'consolidation_v2.md'),
@@ -154,6 +163,150 @@ function truncateUtf8ByBytes(text, maxBytes) {
   let end = maxBytes
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1
   return buf.slice(0, end).toString('utf8')
+}
+
+export function isValidScopeKey(scopeKey) {
+  return typeof scopeKey === 'string' && SCOPE_KEY_RE.test(scopeKey)
+}
+
+function compactEventsForIpc(events) {
+  if (!Array.isArray(events) || events.length === 0) return []
+  return events.map((ev) => {
+    if (!ev || typeof ev !== 'object') return ev
+    if (ev.type === 'tool/result' && ev.data && ev.data.message && Array.isArray(ev.data.message.content)) {
+      let remaining = MAX_TOOL_RESULT_BYTES
+      let changed = false
+      const nextContent = ev.data.message.content.map((part) => {
+        if (!part || typeof part !== 'object' || part.type !== 'text' || typeof part.text !== 'string') return part
+        const byteLen = Buffer.byteLength(part.text, 'utf8')
+        if (byteLen <= remaining) {
+          remaining -= byteLen
+          return part
+        }
+        changed = true
+        const clipped = remaining > 0 ? truncateUtf8ByBytes(part.text, remaining) + '\n[truncated]' : '[truncated]'
+        remaining = 0
+        return Object.assign({}, part, { text: clipped })
+      })
+      if (changed) {
+        return Object.assign({}, ev, {
+          data: Object.assign({}, ev.data, {
+            message: Object.assign({}, ev.data.message, { content: nextContent }),
+          }),
+        })
+      }
+      return ev
+    }
+    if (ev.type === 'tool/call' && ev.data && typeof ev.data === 'object') {
+      const rawArgs = ev.data.arguments
+      if (typeof rawArgs === 'string' && Buffer.byteLength(rawArgs, 'utf8') > MAX_TOOL_CALL_ARG_BYTES) {
+        return Object.assign({}, ev, {
+          data: Object.assign({}, ev.data, {
+            arguments: truncateUtf8ByBytes(rawArgs, MAX_TOOL_CALL_ARG_BYTES),
+          }),
+        })
+      }
+      if (rawArgs && typeof rawArgs === 'object') {
+        const serialized = JSON.stringify(rawArgs)
+        if (Buffer.byteLength(serialized, 'utf8') > MAX_TOOL_CALL_ARG_BYTES) {
+          return Object.assign({}, ev, {
+            data: Object.assign({}, ev.data, {
+              arguments: truncateUtf8ByBytes(serialized, MAX_TOOL_CALL_ARG_BYTES),
+            }),
+          })
+        }
+      }
+    }
+    if (ev.type === 'assistant/message' && ev.data && ev.data.message && Array.isArray(ev.data.message.content)) {
+      let changed = false
+      const nextContent = ev.data.message.content.map((part) => {
+        if (!part || part.type !== 'tool-call') return part
+        const rawArgs = part.arguments
+        if (typeof rawArgs === 'string' && Buffer.byteLength(rawArgs, 'utf8') > MAX_TOOL_CALL_ARG_BYTES) {
+          changed = true
+          return Object.assign({}, part, { arguments: truncateUtf8ByBytes(rawArgs, MAX_TOOL_CALL_ARG_BYTES) })
+        }
+        if (rawArgs && typeof rawArgs === 'object') {
+          const serialized = JSON.stringify(rawArgs)
+          if (Buffer.byteLength(serialized, 'utf8') > MAX_TOOL_CALL_ARG_BYTES) {
+            changed = true
+            return Object.assign({}, part, { arguments: truncateUtf8ByBytes(serialized, MAX_TOOL_CALL_ARG_BYTES) })
+          }
+        }
+        return part
+      })
+      if (changed) {
+        return Object.assign({}, ev, {
+          data: Object.assign({}, ev.data, {
+            message: Object.assign({}, ev.data.message, { content: nextContent }),
+          }),
+        })
+      }
+    }
+    return ev
+  })
+}
+
+export async function readSessionEvents(session, { signal, includeInherited = false } = {}) {
+  if (!session) return []
+  if (typeof session.readEvents === 'function') {
+    const out = []
+    // Real DSH Session exposes `session.seq` (length); test fakes may expose `lastEventSeq`.
+    const lastSeq = Number.isInteger(session.lastEventSeq) && session.lastEventSeq >= 0
+      ? session.lastEventSeq
+      : Number.isInteger(session.seq) && session.seq > 0
+        ? session.seq - 1
+        : null
+    if (lastSeq !== null) {
+      const target = lastSeq + 1
+      const pageSize = 1000
+      for (let off = 0; off < target; off += pageSize) {
+        if (signal && signal.aborted) throw makeCodeError('aborted')
+        const end = Math.min(off + pageSize, target)
+        const batch = await session.readEvents(off, end)
+        if (!Array.isArray(batch) || batch.length === 0) break
+        for (const ev of batch) {
+          if (!ev || typeof ev !== 'object') continue
+          if (!includeInherited && typeof session.isOwnSeq === 'function' && Number.isInteger(ev.seq)) {
+            if (!session.isOwnSeq(ev.seq)) continue
+          }
+          out.push(ev)
+        }
+        if (batch.length < end - off) break
+      }
+      return out
+    }
+    const batch = await session.readEvents(0, 10_000_000)
+    if (!Array.isArray(batch)) return []
+    return batch.filter((ev) => {
+      if (!ev || typeof ev !== 'object') return false
+      if (!includeInherited && typeof session.isOwnSeq === 'function' && Number.isInteger(ev.seq)) {
+        return session.isOwnSeq(ev.seq)
+      }
+      return true
+    })
+  }
+  if (typeof session.read === 'function') {
+    const out = []
+    const start =
+      !includeInherited && Number.isInteger(session.inheritedEventCount) && session.inheritedEventCount > 0
+        ? session.inheritedEventCount
+        : 0
+    let offset = start
+    const pageSize = 500
+    while (true) {
+      if (signal && signal.aborted) throw makeCodeError('aborted')
+      const res = await session.read(offset, pageSize, signal ? { signal } : undefined)
+      const batch = res && Array.isArray(res.events) ? res.events : []
+      if (batch.length === 0) break
+      for (const ev of batch) out.push(ev)
+      offset += batch.length
+      if (batch.length < pageSize) break
+    }
+    return out
+  }
+  if (Array.isArray(session.log)) return session.log
+  return []
 }
 
 function stripJsonFence(text) {
@@ -801,8 +954,15 @@ export function createWorkerClient({
     if (method === 'consolidate') {
       return Number.isFinite(timeouts.consolidate) ? timeouts.consolidate : DEFAULT_CONSOLIDATE_TIMEOUT_MS
     }
-    if (method === 'record_dsh_events' || method === 'record_payload') {
+    if (
+      method === 'record_dsh_events' ||
+      method === 'record_dsh_events_file' ||
+      method === 'record_payload'
+    ) {
       return Number.isFinite(timeouts.record) ? timeouts.record : DEFAULT_RECORD_TIMEOUT_MS
+    }
+    if (method === 'delete_session' || method === 'migrate_v022' || method === 'purge_legacy_root') {
+      return Number.isFinite(timeouts.record) ? timeouts.record : 60_000
     }
     if (method === 'close') {
       return Number.isFinite(timeouts.close) ? timeouts.close : DEFAULT_CLOSE_TIMEOUT_MS
@@ -1066,7 +1226,7 @@ export function createWorkerClient({
 
     const child = spawnFn(pythonBin, [workerScript, '--mempipe-dir', mempipeDir, '--role', role], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env,
+      env: Object.assign({}, process.env, { PYTHONDONTWRITEBYTECODE: '1' }),
     })
     if (typeof child.unref === 'function') child.unref()
 
@@ -1084,6 +1244,8 @@ export function createWorkerClient({
       exitPromise,
       resolveExit,
       initializedSig: '',
+      capabilities: new Set(),
+      capabilitiesNegotiated: false,
       killing: false,
       faultHandled: false,
       reapPromise: null,
@@ -1244,6 +1406,9 @@ export function createWorkerClient({
             throw makeCodeError('protocol_version_mismatch', { reqId: reqIdStr })
           }
           inst.initializedSig = sig
+          // RV-040: store negotiated capability set per worker generation (cleared on restart).
+          inst.capabilities = new Set(Array.isArray(initRes.capabilities) ? initRes.capabilities.map(String) : [])
+          inst.capabilitiesNegotiated = true
           clearBackoff()
         }
       }
@@ -1251,6 +1416,55 @@ export function createWorkerClient({
       const result = await sendRaw(inst, method, params, reqIdStr)
       clearBackoff()
       return result
+    })
+    queue = task.catch(() => {})
+    return task
+  }
+
+  function hasCapability(cap) {
+    if (!activeInst || activeInst.exited || activeInst.killing) return false
+    if (!activeInst.capabilitiesNegotiated) return false
+    return activeInst.capabilities.has(String(cap))
+  }
+
+  async function ensureInitialized(getConfig) {
+    const reqIdStr = role + '-cap-' + (++reqSeq)
+    const task = queue.then(async () => {
+      if (closed || closing) throw makeCodeError('worker_closed', { reqId: reqIdStr })
+      if (pythonMissing) throw makeCodeError('python-missing', { reqId: reqIdStr })
+      const cfg = typeof getConfig === 'function' ? await getConfig() : null
+      if (cfg && cfg.available === false) {
+        throw makeCodeError(cfg.reason || 'config_unavailable', { reqId: reqIdStr })
+      }
+      const inst = spawnInstance()
+      if (cfg && !inst.capabilitiesNegotiated) {
+        const gen = typeof getConfigGeneration === 'function' ? getConfigGeneration() : 0
+        const sig = JSON.stringify([
+          cfg.home,
+          Boolean(cfg.read_only),
+          cfg.base_url || '',
+          cfg.extract_model || '',
+          cfg.consolidation_model || '',
+          cfg.api_key ? '1' : '0',
+          gen,
+        ])
+        const workerCfg = Object.assign({}, cfg)
+        delete workerCfg.available
+        delete workerCfg.reason
+        const initRes = await sendRaw(inst, 'init', workerCfg, reqIdStr + ':init')
+        if (!initRes || typeof initRes !== 'object' || initRes.protocol_version !== 1) {
+          await handleInstanceFault(inst, 'protocol_version_mismatch', null, {
+            method: 'init',
+            reqIdStr,
+            startedAt: Date.now(),
+          })
+          throw makeCodeError('protocol_version_mismatch', { reqId: reqIdStr })
+        }
+        inst.initializedSig = sig
+        inst.capabilities = new Set(Array.isArray(initRes.capabilities) ? initRes.capabilities.map(String) : [])
+        inst.capabilitiesNegotiated = true
+      }
+      return inst.capabilities
     })
     queue = task.catch(() => {})
     return task
@@ -1350,6 +1564,8 @@ export function createWorkerClient({
   }
 
   return {
+    hasCapability,
+    ensureInitialized,
     call,
     close,
     killAndReap,
@@ -1364,6 +1580,7 @@ export function createMempipeRuntime({
   loadSettings,
   getLlm,
   noteLine,
+  onRecordResult,
   mempipeDir: explicitDir,
   pythonBin = 'python3',
   timeouts,
@@ -1474,9 +1691,70 @@ export function createMempipeRuntime({
 
   const debounceTimers = new Map()
   const continuationTimers = new Map()
+  const summaryCaches = new Map()
   let summaryCache = { mtimeMs: -1, size: -1, raw: '' }
-  let consolidatingPromise = null
+  const consolidatingByScope = new Map()
+  const consolidateDirtyScopes = new Set()
   let cachedStatusStats = null
+  const scopeStatusStats = new Map()
+
+  function nextRootDir() {
+    return join(homeDir, 'next')
+  }
+
+  function pendingDir() {
+    return join(nextRootDir(), 'pending')
+  }
+
+  function scopeHomeDir(scopeKey = '') {
+    if (!scopeKey) return homeDir
+    if (!isValidScopeKey(scopeKey)) throw makeCodeError('invalid_scope_key')
+    return join(nextRootDir(), 'scopes', scopeKey)
+  }
+
+  function sweepPendingDir() {
+    try {
+      const dir = pendingDir()
+      if (!existsSync(dir)) return
+      const now = Date.now()
+      for (const name of readdirSync(dir)) {
+        if (!name.endsWith('.json')) continue
+        const p = join(dir, name)
+        try {
+          const st = lstatSync(p)
+          if (st.isFile() && now - st.mtimeMs > PENDING_ORPHAN_MAX_AGE_MS) {
+            unlinkSync(p)
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function writePendingIpcFile(payloadObj) {
+    const dir = pendingDir()
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      chmodSync(dir, 0o700)
+    } catch {
+      /* ignore */
+    }
+    const target = join(dir, randomUUID() + '.json')
+    const raw = JSON.stringify(payloadObj)
+    const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
+    try {
+      writeFileSync(fd, raw, 'utf8')
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    return target
+  }
+
+  sweepPendingDir()
 
   function refreshStatusStatsNonBlocking() {
     if (statusRefreshInFlight || closed || !available || !readWorker || pythonMissing) return
@@ -1500,16 +1778,16 @@ export function createMempipeRuntime({
     continuationTimers.clear()
   }
 
-  function memoryRootV2() {
-    return join(homeDir, 'memories_v2')
+  function memoryRootV2(scopeKey = '') {
+    return join(scopeHomeDir(scopeKey), 'memories_v2')
   }
 
-  function summaryPath() {
-    return join(memoryRootV2(), 'memory_summary.md')
+  function summaryPath(scopeKey = '') {
+    return join(memoryRootV2(scopeKey), 'memory_summary.md')
   }
 
-  function rolloutsDir() {
-    return join(memoryRootV2(), 'rollout_summaries')
+  function rolloutsDir(scopeKey = '') {
+    return join(memoryRootV2(scopeKey), 'rollout_summaries')
   }
 
   function atomicWriteKeyFile(targetPath, content) {
@@ -1708,27 +1986,41 @@ export function createMempipeRuntime({
     return Boolean(state.ok && state.key)
   }
 
-  function readSummaryRawSync() {
+  function readSummaryRawSync(scopeKey = '') {
+    const cacheKey = scopeKey || ''
     try {
-      const p = summaryPath()
+      const p = summaryPath(cacheKey)
       if (!existsSync(p)) {
-        summaryCache = { mtimeMs: -1, size: -1, raw: '' }
+        if (!cacheKey) summaryCache = { mtimeMs: -1, size: -1, raw: '' }
+        else summaryCaches.delete(cacheKey)
         return ''
       }
       const st = statSync(p)
-      if (st.mtimeMs === summaryCache.mtimeMs && st.size === summaryCache.size) {
-        return summaryCache.raw
+      const prev = !cacheKey ? summaryCache : summaryCaches.get(cacheKey) || { mtimeMs: -1, size: -1, raw: '' }
+      if (st.mtimeMs === prev.mtimeMs && st.size === prev.size) {
+        return prev.raw
       }
       const raw = readFileSync(p, 'utf8')
-      summaryCache = { mtimeMs: st.mtimeMs, size: st.size, raw }
+      const next = { mtimeMs: st.mtimeMs, size: st.size, raw }
+      if (!cacheKey) summaryCache = next
+      else summaryCaches.set(cacheKey, next)
       return raw
     } catch {
       return ''
     }
   }
 
-  function injectBlockSync(budgetTokens = 2500, header = '## Agent memory (long-term)') {
-    const raw = readSummaryRawSync().trim()
+  function invalidateSummaryCache(scopeKey = '') {
+    if (!scopeKey) {
+      summaryCache.mtimeMs = -1
+      summaryCaches.clear()
+      return
+    }
+    summaryCaches.delete(scopeKey)
+  }
+
+  function injectBlockSync(budgetTokens = 2500, header = '## Agent memory (long-term)', scopeKey = '') {
+    const raw = readSummaryRawSync(scopeKey).trim()
     if (!raw) return ''
     const budget = Math.max(200, Number(budgetTokens) || 2500)
     const clipped = truncateUtf8ByBytes(raw, budget * APPROX_BYTES_PER_TOKEN).trim()
@@ -1736,9 +2028,9 @@ export function createMempipeRuntime({
     return header + '\n\n' + clipped + '\n'
   }
 
-  function countRolloutFiles() {
+  function countRolloutFiles(scopeKey = '') {
     try {
-      const dir = rolloutsDir()
+      const dir = rolloutsDir(scopeKey)
       if (!existsSync(dir)) return { count: 0, latestMs: 0 }
       const entries = readdirSync(dir).filter((f) => f.endsWith('.md') && !f.startsWith('.'))
       let latestMs = 0
@@ -1779,7 +2071,7 @@ export function createMempipeRuntime({
       if (!keyState.ok) {
         return { available: false, reason: keyState.errorCode || 'key_read_error' }
       }
-      return {
+      const out = {
         available: true,
         home: homeDir,
         version: 'v2',
@@ -1789,6 +2081,10 @@ export function createMempipeRuntime({
         extract_model: (settings.memoryCustomExtractModel || process.env.MEMPIPE_EXTRACT_MODEL || '').trim(),
         consolidation_model: (settings.memoryCustomConsolidateModel || process.env.MEMPIPE_CONSOLIDATION_MODEL || '').trim(),
       }
+      if (Number.isFinite(Number(settings.memoryRetentionDays)) && Number(settings.memoryRetentionDays) !== 30) {
+        out.max_unused_days = Math.round(Number(settings.memoryRetentionDays))
+      }
+      return out
     }
 
     const llm = typeof getLlm === 'function' ? getLlm() : null
@@ -1805,7 +2101,7 @@ export function createMempipeRuntime({
       settings.memoryConsolidateProvider && settings.memoryConsolidateModel
         ? settings.memoryConsolidateProvider + '::' + settings.memoryConsolidateModel
         : 'auto'
-    return {
+    const out = {
       available: true,
       home: homeDir,
       version: 'v2',
@@ -1814,6 +2110,30 @@ export function createMempipeRuntime({
       api_key: srv.apiKey,
       extract_model: exSpec,
       consolidation_model: coSpec,
+    }
+    if (Number.isFinite(Number(settings.memoryRetentionDays)) && Number(settings.memoryRetentionDays) !== 30) {
+      out.max_unused_days = Math.round(Number(settings.memoryRetentionDays))
+    }
+    return out
+  }
+
+  async function resolveLocalWriteConfig() {
+    try {
+      const cfg = await resolveEngineConfig()
+      if (cfg && cfg.available !== false) return cfg
+    } catch {
+      /* fall through to local-only write handle (no external LLM calls) */
+    }
+    const s = loadSettings()
+    return {
+      home: homeDir,
+      version: 'v2',
+      read_only: false,
+      max_unused_days: s.memoryRetentionDays || 30,
+      base_url: 'http://127.0.0.1:1/v1',
+      api_key: 'local',
+      extract_model: 'local',
+      consolidation_model: 'local',
     }
   }
 
@@ -1830,6 +2150,8 @@ export function createMempipeRuntime({
     if (prev) clearTimeout(prev.timer || prev)
     const autoConsolidate = opts && opts.autoConsolidate !== undefined ? Boolean(opts.autoConsolidate) : true
     const priorClaimed = Boolean((opts && opts.priorClaimed) || (prev && prev.priorClaimed))
+    const scopeKey = typeof opts.scopeKey === 'string' && opts.scopeKey ? opts.scopeKey : ''
+    const excludeSeqRanges = Array.isArray(opts.excludeSeqRanges) ? opts.excludeSeqRanges : undefined
     const timer = setTimeout(() => {
       continuationTimers.delete(sid)
       if (closed || pythonMissing) return
@@ -1837,10 +2159,10 @@ export function createMempipeRuntime({
         cancelPendingCaptures()
         return
       }
-      void recordDshSession(session, { autoConsolidate, priorClaimed })
+      void recordDshSession(session, { autoConsolidate, priorClaimed, scopeKey, excludeSeqRanges })
     }, 20)
     if (typeof timer.unref === 'function') timer.unref()
-    continuationTimers.set(sid, { timer, priorClaimed, autoConsolidate })
+    continuationTimers.set(sid, { timer, priorClaimed, autoConsolidate, excludeSeqRanges })
   }
 
   async function recordDshSession(session, opts = {}) {
@@ -1864,24 +2186,36 @@ export function createMempipeRuntime({
     if (header.memoryMode === 'disabled' || session.memoryMode === 'disabled') {
       return { outcome: 'skipped-disabled' }
     }
-    const events = Array.isArray(session.log) ? session.log : []
-    if (events.length === 0) return { outcome: 'skipped-empty' }
 
-    const autoConsolidate = opts && opts.autoConsolidate !== undefined ? Boolean(opts.autoConsolidate) : true
+    const scopeKey = typeof opts.scopeKey === 'string' && opts.scopeKey ? opts.scopeKey : ''
+    if (scopeKey && !isValidScopeKey(scopeKey)) {
+      return { outcome: 'error', code: 'invalid_scope_key' }
+    }
     const sid = typeof session.id === 'string' && session.id ? session.id : header.id || '__anon__'
     const pendingCont = continuationTimers.get(sid)
     const inheritedPriorClaimed = Boolean(pendingCont && pendingCont.priorClaimed)
+    const inheritedExcl = pendingCont && Array.isArray(pendingCont.excludeSeqRanges) ? pendingCont.excludeSeqRanges : undefined
     if (pendingCont) {
       clearTimeout(pendingCont.timer || pendingCont)
       continuationTimers.delete(sid)
     }
+    // RV-005: carry excludeSeqRanges across every scheduled continuation.
+    const excludeSeqRanges = Array.isArray(opts.excludeSeqRanges)
+      ? opts.excludeSeqRanges
+      : inheritedExcl
+    const autoConsolidate = opts && opts.autoConsolidate !== undefined ? Boolean(opts.autoConsolidate) : true
     const priorClaimed = Boolean((opts && opts.priorClaimed) || inheritedPriorClaimed)
 
     const startedAt = Date.now()
-    const cursorMeta = extractSessionCursorMeta(session, events)
     let errSeqBefore = bridgeErrorSeq
 
     try {
+      // RV-041: keep event acquisition, compaction, and cursor extraction inside the error boundary.
+      const eventsRaw = await readSessionEvents(session, { includeInherited: false })
+      if (!Array.isArray(eventsRaw) || eventsRaw.length === 0) return { outcome: 'skipped-empty' }
+      const events = compactEventsForIpc(eventsRaw)
+      const cursorMeta = extractSessionCursorMeta(session, events)
+
       const preCfg = await resolveEngineConfig(settings)
       if (!preCfg || preCfg.available === false) {
         const reason = (preCfg && preCfg.reason) || 'provider_unavailable'
@@ -1908,26 +2242,45 @@ export function createMempipeRuntime({
         }
 
         errSeqBefore = bridgeErrorSeq
-        const res = await writeWorker.call(
-          'record_dsh_events',
-          {
-            events,
-            header,
-            thread_id: session.id || header.id,
-            cwd: header.cwd || '',
-            event_count: events.length,
-            last_event_seq: cursorMeta.lastEventSeq,
-            updated_at_ms: cursorMeta.updatedAtMs,
-          },
-          async () => {
+        const rpcBase = {
+          header,
+          thread_id: session.id || header.id,
+          cwd: opts.cwd || header.cwd || '',
+          event_count: events.length,
+          last_event_seq: cursorMeta.lastEventSeq,
+          updated_at_ms: cursorMeta.updatedAtMs,
+        }
+        if (scopeKey) rpcBase.scope_key = scopeKey
+        if (excludeSeqRanges) rpcBase.exclude_seq_ranges = excludeSeqRanges
+        const inlinePayload = Object.assign({ events }, rpcBase)
+        const approxBytes = Buffer.byteLength(JSON.stringify(inlinePayload), 'utf8')
+        let method = 'record_dsh_events'
+        let rpcParams = inlinePayload
+        let tempIpcFile = null
+        if (approxBytes > FILE_IPC_THRESHOLD_BYTES) {
+          tempIpcFile = writePendingIpcFile(inlinePayload)
+          method = 'record_dsh_events_file'
+          rpcParams = Object.assign({ file_path: tempIpcFile }, rpcBase)
+        }
+        let res
+        try {
+          res = await writeWorker.call(method, rpcParams, async () => {
             const freshSettings = loadSettings()
             if (freshSettings.memoryBoardEnabled === false) {
               cancelPendingCaptures()
               return { available: false, reason: 'memory-board-disabled' }
             }
             return resolveEngineConfig(freshSettings)
-          },
-        )
+          })
+        } finally {
+          if (tempIpcFile) {
+            try {
+              unlinkSync(tempIpcFile)
+            } catch {
+              /* worker normally unlinks first */
+            }
+          }
+        }
 
         windowsProcessed += 1
         lastRes = res
@@ -1952,11 +2305,26 @@ export function createMempipeRuntime({
         scheduleContinuationCapture(session, {
           autoConsolidate,
           priorClaimed: priorClaimed || anyClaimed,
+          scopeKey,
+          excludeSeqRanges,
         })
       } else if ((anyClaimed || priorClaimed) && autoConsolidate && !closed && loadSettings().memoryBoardEnabled !== false) {
-        void triggerConsolidateInBackground()
+        void triggerConsolidateInBackground({ scopeKey })
       }
 
+      if (
+        typeof onRecordResult === 'function' &&
+        lastRes &&
+        lastRes.fact_effects &&
+        ((Array.isArray(lastRes.fact_effects.retracted) && lastRes.fact_effects.retracted.length > 0) ||
+          (Array.isArray(lastRes.fact_effects.superseded) && lastRes.fact_effects.superseded.length > 0))
+      ) {
+        try {
+          onRecordResult({ scopeKey, sessionId: sid, result: lastRes })
+        } catch {
+          /* non-fatal callback */
+        }
+      }
       if (anyClaimed && lastRes && (lastRes.outcome === 'SkippedUpToDate' || lastRes.outcome === 'SkippedEmpty')) {
         return Object.assign({}, lastRes, { outcome: 'Claimed', has_more: false })
       }
@@ -1991,14 +2359,16 @@ export function createMempipeRuntime({
     }
   }
 
-  async function clearFailedJobBackoffs(kind = null) {
+  async function clearFailedJobBackoffs(kind = null, scopeKey = '') {
     if (!available || !writeWorker || closed || pythonMissing) return 0
     const settings = loadSettings()
     if (settings.memoryBoardEnabled === false) return 0
     try {
       const preCfg = await resolveEngineConfig(settings)
       if (!preCfg || preCfg.available === false) return 0
-      const params = typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}
+      const params = {}
+      if (typeof kind === 'string' && kind.trim()) params.kind = kind.trim()
+      if (scopeKey && isValidScopeKey(scopeKey)) params.scope_key = scopeKey
       const res = await writeWorker.call('clear_retry_backoffs', params, async () => {
         const freshSettings = loadSettings()
         if (freshSettings.memoryBoardEnabled === false) {
@@ -2012,7 +2382,7 @@ export function createMempipeRuntime({
     }
   }
 
-  function triggerConsolidateInBackground({ forceRetry = false } = {}) {
+  function triggerConsolidateInBackground({ forceRetry = false, scopeKey = '' } = {}) {
     if (!available || !writeWorker || closed) {
       return Promise.resolve({ exit_code: 1, status: 'failed', error: unavailableReason || 'mempipe-unavailable' })
     }
@@ -2024,11 +2394,20 @@ export function createMempipeRuntime({
       cancelPendingCaptures()
       return Promise.resolve({ exit_code: 1, status: 'disabled', error: 'memory-board-disabled' })
     }
-    if (consolidatingPromise) return consolidatingPromise
+    if (scopeKey && !isValidScopeKey(scopeKey)) {
+      return Promise.resolve({ exit_code: 1, status: 'failed', error: 'invalid_scope_key' })
+    }
+    const mapKey = scopeKey || ''
+    // RV-021: key in-flight consolidation by scopeKey with dirty-rerun flag.
+    const existing = consolidatingByScope.get(mapKey)
+    if (existing) {
+      consolidateDirtyScopes.add(mapKey)
+      return existing
+    }
 
     const startedAt = Date.now()
     let errSeqBefore = bridgeErrorSeq
-    consolidatingPromise = Promise.resolve()
+    const p = Promise.resolve()
       .then(async () => {
         const currentSettings = loadSettings()
         if (currentSettings.memoryBoardEnabled === false) {
@@ -2046,7 +2425,9 @@ export function createMempipeRuntime({
         }
 
         errSeqBefore = bridgeErrorSeq
-        const res = await writeWorker.call('consolidate', { force_retry: Boolean(forceRetry) }, async () => {
+        const rpcParams = { force_retry: Boolean(forceRetry) }
+        if (scopeKey) rpcParams.scope_key = scopeKey
+        const res = await writeWorker.call('consolidate', rpcParams, async () => {
           const freshSettings = loadSettings()
           if (freshSettings.memoryBoardEnabled === false) {
             cancelPendingCaptures()
@@ -2054,7 +2435,7 @@ export function createMempipeRuntime({
           }
           return resolveEngineConfig(freshSettings)
         })
-        summaryCache.mtimeMs = -1
+        invalidateSummaryCache(scopeKey)
         const exitCode = res && typeof res.exit_code === 'number' ? res.exit_code : 0
         const status =
           res && typeof res.status === 'string'
@@ -2108,12 +2489,16 @@ export function createMempipeRuntime({
         return { exit_code: 1, status: 'failed', reason: effectiveCode, error: effectiveCode, requestId: reqId }
       })
       .finally(() => {
-        consolidatingPromise = null
+        consolidatingByScope.delete(mapKey)
+        if (consolidateDirtyScopes.delete(mapKey) && !closed && loadSettings().memoryBoardEnabled !== false) {
+          void triggerConsolidateInBackground({ forceRetry: false, scopeKey: mapKey })
+        }
       })
-    return consolidatingPromise
+    consolidatingByScope.set(mapKey, p)
+    return p
   }
 
-  function scheduleSessionCapture(session) {
+  function scheduleSessionCapture(session, opts = {}) {
     if (!available || closed || pythonMissing || !session || typeof session.id !== 'string') return
     const settings = loadSettings()
     if (settings.memoryBoardEnabled === false) {
@@ -2126,17 +2511,19 @@ export function createMempipeRuntime({
     }
     if (header.memoryMode === 'disabled' || session.memoryMode === 'disabled') return
 
+    const scopeKey = typeof opts.scopeKey === 'string' ? opts.scopeKey : ''
     const prev = debounceTimers.get(session.id)
     if (prev) clearTimeout(prev)
     const timer = setTimeout(() => {
       debounceTimers.delete(session.id)
-      void recordDshSession(session)
+      void recordDshSession(session, { scopeKey })
     }, DEBOUNCE_CAPTURE_MS)
     if (typeof timer.unref === 'function') timer.unref()
     debounceTimers.set(session.id, timer)
   }
 
-  async function consolidateNow(activeSessions = []) {
+  async function consolidateNow(activeSessions = [], opts = {}) {
+    const scopeKey = opts && typeof opts.scopeKey === 'string' ? opts.scopeKey : ''
     if (!available || !writeWorker || closed) {
       return { ok: false, status: 'failed', error: unavailableReason || 'mempipe-unavailable' }
     }
@@ -2148,7 +2535,7 @@ export function createMempipeRuntime({
       return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
     }
 
-    await clearFailedJobBackoffs()
+    await clearFailedJobBackoffs(null, scopeKey)
 
     let failedCaptures = 0
     let totalCaptures = 0
@@ -2165,7 +2552,7 @@ export function createMempipeRuntime({
         return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
       }
       totalCaptures += 1
-      const rec = await recordDshSession(s, { autoConsolidate: false })
+      const rec = await recordDshSession(s, { autoConsolidate: false, scopeKey })
       if (!rec) {
         failedCaptures += 1
         lastCaptureError = 'capture_failed'
@@ -2206,7 +2593,7 @@ export function createMempipeRuntime({
       return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
     }
 
-    const res = await triggerConsolidateInBackground({ forceRetry: true })
+    const res = await triggerConsolidateInBackground({ forceRetry: true, scopeKey })
     if (res && res.status === 'disabled') {
       return { ok: false, status: 'disabled', error: 'memory-board-disabled' }
     }
@@ -2333,6 +2720,328 @@ export function createMempipeRuntime({
     return readWorker.call('search', params, resolveReadConfig)
   }
 
+  async function searchRanked(params = {}) {
+    if (!available || !readWorker) throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    if (pythonMissing) throw makeCodeError('python-missing')
+    // RV-040: negotiate fts5_v1 capability per worker generation before issuing RPC.
+    const caps = await readWorker.ensureInitialized(resolveReadConfig)
+    if (!caps || !caps.has('fts5_v1')) {
+      return {
+        matches: [],
+        facts: [],
+        degraded: true,
+        degraded_reason: 'worker_capability_missing',
+        tier: 'capability_degraded',
+        index_stats: {},
+      }
+    }
+    return readWorker.call('search_ranked', params, resolveReadConfig)
+  }
+
+  async function readEvidence(params = {}) {
+    if (!available || !readWorker) throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    if (pythonMissing) throw makeCodeError('python-missing')
+    const caps = await readWorker.ensureInitialized(resolveReadConfig)
+    if (!caps || !caps.has('evidence_v1')) {
+      throw makeCodeError('worker_capability_missing')
+    }
+    return readWorker.call('read_evidence', params, resolveReadConfig)
+  }
+
+  async function rebuildIndex(scopeKey = '') {
+    if (!available || !writeWorker || closed || pythonMissing) {
+      throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    }
+    const caps = await writeWorker.ensureInitialized(resolveLocalWriteConfig)
+    if (!caps || !caps.has('fts5_v1')) {
+      return { ok: false, error: 'worker_capability_missing', index_error: 'worker_capability_missing' }
+    }
+    const params = {}
+    if (scopeKey) {
+      if (!isValidScopeKey(scopeKey)) throw makeCodeError('invalid_scope_key')
+      params.scope_key = scopeKey
+    }
+    return writeWorker.call('rebuild_index', params, resolveLocalWriteConfig)
+  }
+
+  async function readColdEvidenceFromPersistence(sessionPersistence, sessionId, targetSeq, { timeoutMs = 5000 } = {}) {
+    if (!sessionPersistence || typeof sessionPersistence.open !== 'function' || !sessionId || !Number.isInteger(targetSeq)) {
+      return { ok: false, provenance_level: 'summary_only', reason: 'persistence_unavailable' }
+    }
+    // RV-032: enforce ONE end-to-end deadline across open(), read(), and bounded close().
+    const deadlineMs = Math.max(50, Number(timeoutMs) || 5000)
+    const deadlineAt = Date.now() + deadlineMs
+    let timedOut = false
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = setTimeout(() => {
+      timedOut = true
+      if (ac) {
+        try { ac.abort() } catch { /* ignore */ }
+      }
+    }, deadlineMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    const withDeadline = (promise) => {
+      const rem = Math.max(1, deadlineAt - Date.now())
+      if (timedOut) return Promise.reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), rem)
+          if (typeof t.unref === 'function') t.unref()
+        }),
+      ])
+    }
+    let handle = null
+    try {
+      const openPromise = sessionPersistence.open(sessionId, 'read')
+      // Guard against late resolution leaking an unclosed handle after timeout.
+      openPromise.then(
+        (lateHandle) => {
+          if (timedOut && lateHandle && typeof lateHandle.close === 'function') {
+            lateHandle.close().catch(() => {})
+          }
+        },
+        () => {},
+      )
+      handle = await withDeadline(openPromise)
+      if (!handle || typeof handle.read !== 'function') {
+        return { ok: false, provenance_level: 'summary_only', reason: 'handle_unavailable' }
+      }
+      const start = Number.isInteger(handle.inheritedEventCount) && handle.inheritedEventCount > 0
+        ? handle.inheritedEventCount
+        : 0
+      let offset = start
+      const pageSize = 500
+      while (true) {
+        if (timedOut || Date.now() >= deadlineAt) {
+          return { ok: false, provenance_level: 'summary_only', reason: 'timeout' }
+        }
+        const res = await withDeadline(
+          handle.read(offset, pageSize, ac ? { signal: ac.signal } : undefined),
+        )
+        const batch = res && Array.isArray(res.events) ? res.events : []
+        if (batch.length === 0) break
+        for (const ev of batch) {
+          if (!ev || ev.seq !== targetSeq) continue
+          const msg = ev.data && ev.data.message
+          const content = (msg && msg.content) || (ev.data && ev.data.content)
+          const text = typeof content === 'string'
+            ? content
+            : Array.isArray(content)
+              ? content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).filter(Boolean).join('\n')
+              : ''
+          // RV-032: never label an empty event as usable raw_event evidence.
+          if (!text.trim()) {
+            return { ok: false, provenance_level: 'summary_only', reason: 'empty_event' }
+          }
+          return {
+            ok: true,
+            session_id: sessionId,
+            seq: targetSeq,
+            role: (msg && msg.role) || (ev.type === 'user/message' ? 'user' : ev.type === 'tool/result' ? 'tool' : 'assistant'),
+            content: text,
+            provenance_level: 'raw_event',
+          }
+        }
+        offset += batch.length
+        if (batch.length < pageSize) break
+      }
+      return { ok: false, provenance_level: 'summary_only', reason: 'event_not_found' }
+    } catch (err) {
+      const code = err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.message === 'timeout')
+        ? 'timeout'
+        : safeErrorCode(err, 'read_failed')
+      return { ok: false, provenance_level: 'summary_only', reason: code }
+    } finally {
+      clearTimeout(timer)
+      if (handle && typeof handle.close === 'function') {
+        const closePromise = handle.close().catch(() => {})
+        await Promise.race([
+          closePromise,
+          new Promise((r) => {
+            const ct = setTimeout(r, 150)
+            if (typeof ct.unref === 'function') ct.unref()
+          }),
+        ])
+      }
+    }
+  }
+
+  async function flushUsage(scopeKey, events = []) {
+    if (!available || !writeWorker || closed || pythonMissing) return { committed_ack_ids: [] }
+    if (!Array.isArray(events) || events.length === 0) return { committed_ack_ids: [] }
+    const params = { events }
+    if (scopeKey) {
+      if (!isValidScopeKey(scopeKey)) throw makeCodeError('invalid_scope_key')
+      params.scope_key = scopeKey
+    }
+    return writeWorker.call('flush_usage', params, resolveLocalWriteConfig)
+  }
+
+  async function getL2Meta(scopeKey = '') {
+    if (!available || !readWorker || closed || pythonMissing) {
+      return { scope_key: scopeKey || '', source_epoch: 1, pub_epoch: 0, pub_digest: '' }
+    }
+    const params = scopeKey ? { scope_key: scopeKey } : {}
+    return readWorker.call('get_l2_meta', params, resolveReadConfig)
+  }
+
+  async function getL2Bundle(scopeKey = '') {
+    if (!available || !readWorker || closed || pythonMissing) {
+      return { scope_key: scopeKey || '', source_epoch: 1, pub_epoch: 0, pub_digest: '', summary: '', digest_matches: false, is_skeleton: true }
+    }
+    const params = scopeKey ? { scope_key: scopeKey } : {}
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const res = await readWorker.call('get_l2_bundle', params, resolveReadConfig)
+      if (!res) return { scope_key: scopeKey || '', source_epoch: 1, pub_epoch: 0, pub_digest: '', summary: '', digest_matches: false, is_skeleton: true }
+      if (res.is_skeleton || res.digest_matches) return res
+    }
+    return { scope_key: scopeKey || '', source_epoch: 1, pub_epoch: 0, pub_digest: '', summary: '', digest_matches: false, is_skeleton: true }
+  }
+
+  async function queryAffectedL2Epochs(scopeKey, threadIds = []) {
+    if (!available || !readWorker || closed || pythonMissing) return { lineage: [] }
+    const params = { thread_ids: threadIds }
+    if (scopeKey) params.scope_key = scopeKey
+    return readWorker.call('query_affected_l2_epochs', params, resolveReadConfig)
+  }
+
+  async function extractDeleteFingerprint(scopeKey, threadId, extraTexts = []) {
+    if (!available || !readWorker || closed || pythonMissing) {
+      return { thread_id: threadId, sidecars: [], terms: [], strong_terms: [], fact_values: [] }
+    }
+    const params = { thread_id: threadId, extra_texts: extraTexts }
+    if (scopeKey) params.scope_key = scopeKey
+    return readWorker.call('extract_delete_fingerprint', params, resolveReadConfig)
+  }
+
+  async function findL2TaintedSessions(scopeKey, threadId, fingerprint = null, excludeIds = [], candidateSessionIds = undefined) {
+    if (!available || !readWorker || closed || pythonMissing) return { tainted_session_ids: [] }
+    const params = { thread_id: threadId, fingerprint, exclude_ids: excludeIds }
+    if (scopeKey) params.scope_key = scopeKey
+    if (Array.isArray(candidateSessionIds)) params.candidate_session_ids = candidateSessionIds
+    return readWorker.call('find_l2_tainted_sessions', params, resolveReadConfig)
+  }
+
+  async function markTaintReextract(scopeKey, threadId, pending = true, excludeSeqRanges = undefined) {
+    if (!available || !writeWorker || closed || pythonMissing) {
+      throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    }
+    const params = { thread_id: threadId, pending: Boolean(pending) }
+    if (scopeKey) params.scope_key = scopeKey
+    if (Array.isArray(excludeSeqRanges) && excludeSeqRanges.length > 0) params.exclude_seq_ranges = excludeSeqRanges
+    return writeWorker.call('mark_taint_reextract', params, resolveLocalWriteConfig)
+  }
+
+  async function deleteSession({
+    scopeKey = '',
+    threadId,
+    isPreV030 = false,
+    extraTexts = [],
+    extraSecrets = [],
+  } = {}) {
+    if (!available || !writeWorker || closed || pythonMissing) {
+      throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    }
+    if (scopeKey && !isValidScopeKey(scopeKey)) throw makeCodeError('invalid_scope_key')
+    const params = {
+      thread_id: threadId,
+      is_pre_v030: Boolean(isPreV030),
+      legacy_home: isPreV030 ? homeDir : null,
+      backup_db: isPreV030 ? join(nextRootDir(), 'backups', 'pre-v030', 'memories_v2_1.sqlite') : null,
+      extra_texts: Array.isArray(extraTexts) ? extraTexts : [],
+      extra_secrets: Array.isArray(extraSecrets) ? extraSecrets : [],
+    }
+    if (scopeKey) params.scope_key = scopeKey
+    const res = await writeWorker.call('delete_session', params, resolveLocalWriteConfig)
+    invalidateSummaryCache(scopeKey)
+    return res
+  }
+
+  async function reextractClean(session, { scopeKey = '', excludeSeqRanges = [], cwd = '' } = {}) {
+    if (!session) return { outcome: 'skipped-empty' }
+    return recordDshSession(session, {
+      scopeKey,
+      excludeSeqRanges,
+      cwd,
+      autoConsolidate: false,
+    })
+  }
+
+  async function migrateV022({
+    workspaceMappings = {},
+    sessionCwds = {},
+    deniedIds = [],
+    claimedMap = {},
+    lastRollbackAtMs = null,
+  } = {}) {
+    if (!available || !writeWorker || closed || pythonMissing) {
+      return { ok: false, reason: unavailableReason || 'mempipe-unavailable', migrated: 0 }
+    }
+    return writeWorker.call(
+      'migrate_v022',
+      {
+        legacy_home: homeDir,
+        next_root: nextRootDir(),
+        workspace_mappings: workspaceMappings,
+        session_cwds: sessionCwds,
+        denied_ids: deniedIds,
+        claimed_map: claimedMap,
+        last_rollback_at_ms: lastRollbackAtMs,
+        version: 'v2',
+      },
+      resolveLocalWriteConfig,
+    )
+  }
+
+  async function listLegacyUnassigned() {
+    if (!available || !readWorker || closed || pythonMissing) return { items: [] }
+    return readWorker.call(
+      'list_legacy_unassigned',
+      { next_root: nextRootDir(), version: 'v2' },
+      resolveReadConfig,
+    )
+  }
+
+  async function claimLegacyThreads(threadIds = [], targetScopeKey = '') {
+    if (!available || !writeWorker || closed || pythonMissing) {
+      throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    }
+    if (!isValidScopeKey(targetScopeKey) || targetScopeKey === '_legacy_unassigned') {
+      throw makeCodeError('invalid_scope_key')
+    }
+    const res = await writeWorker.call(
+      'claim_legacy_threads',
+      {
+        next_root: nextRootDir(),
+        thread_ids: threadIds,
+        target_scope_key: targetScopeKey,
+        version: 'v2',
+      },
+      resolveLocalWriteConfig,
+    )
+    invalidateSummaryCache(targetScopeKey)
+    invalidateSummaryCache('_legacy_unassigned')
+    return res
+  }
+
+  async function purgeLegacyRoot({ deniedThreadIds = [], forbiddenSecrets = [] } = {}) {
+    if (!available || !writeWorker || closed || pythonMissing) {
+      throw makeCodeError(unavailableReason || 'mempipe-unavailable')
+    }
+    return writeWorker.call(
+      'purge_legacy_root',
+      {
+        legacy_home: homeDir,
+        backup_db: join(nextRootDir(), 'backups', 'pre-v030', 'memories_v2_1.sqlite'),
+        denied_thread_ids: deniedThreadIds,
+        forbidden_secrets: forbiddenSecrets,
+        version: 'v2',
+      },
+      resolveLocalWriteConfig,
+    )
+  }
+
   async function reconfigure() {
     clearHealthError()
     bumpConfigGeneration()
@@ -2351,31 +3060,34 @@ export function createMempipeRuntime({
     }
   }
 
-  function getStatsSync() {
-    const raw = readSummaryRawSync()
+  function getStatsSync(scopeKey = '') {
+    const raw = readSummaryRawSync(scopeKey)
     const parsed = parseSummaryMarkdown(raw)
-    const { count, latestMs } = countRolloutFiles()
+    const { count, latestMs } = countRolloutFiles(scopeKey)
     let summaryMtimeMs = 0
     try {
-      if (existsSync(summaryPath())) summaryMtimeMs = statSync(summaryPath()).mtimeMs
+      const sp = summaryPath(scopeKey)
+      if (existsSync(sp)) summaryMtimeMs = statSync(sp).mtimeMs
     } catch {
       /* ignore */
     }
     const hasRealContent = parsed.effectiveChars > 0 || count > 0
     const newest = parsed.effectiveChars > 0 ? Math.max(latestMs, summaryMtimeMs) : latestMs
     const effectiveAvailable = available && !pythonMissing
-    const jobs = cachedStatusStats && Array.isArray(cachedStatusStats.jobs) ? cachedStatusStats.jobs : []
+    const stObj = scopeKey ? scopeStatusStats.get(scopeKey) || null : cachedStatusStats
+    const jobs = stObj && Array.isArray(stObj.jobs) ? stObj.jobs : []
     const failedJobCount = jobs.filter((j) => j && j.status === 'error').length
     return {
       available: effectiveAvailable,
       reason: effectiveAvailable ? null : unavailableReason || 'mempipe-unavailable',
       missingFiles: effectiveAvailable ? undefined : missingFiles,
-      homeDir,
+      homeDir: scopeKey ? scopeHomeDir(scopeKey) : homeDir,
+      scopeKey: scopeKey || null,
       rolloutCount: count,
       summaryChars: parsed.effectiveChars,
-      stage1Rows: cachedStatusStats ? cachedStatusStats.stage1_rows : count,
+      stage1Rows: stObj ? stObj.stage1_rows : count,
       lastUpdatedAt: hasRealContent && newest > 0 ? new Date(newest).toISOString() : null,
-      consolidating: Boolean(consolidatingPromise),
+      consolidating: consolidatingByScope.has(scopeKey || ''),
       itemCount: parsed.itemCount,
       hasRealContent,
       lastErrorCode: lastHealthError ? lastHealthError.code : null,
@@ -2396,14 +3108,22 @@ export function createMempipeRuntime({
           updateMemories: s.memoryBoardEnabled !== false,
         }
       },
-      getSnapshot: async () => {
-        if (cachedStatusStats === null && available && readWorker && !pythonMissing) {
+      getSnapshot: async (opts = {}) => {
+        const scopeKey = opts && typeof opts.scopeKey === 'string' && isValidScopeKey(opts.scopeKey) ? opts.scopeKey : ''
+        if (!scopeKey && cachedStatusStats === null && available && readWorker && !pythonMissing) {
           refreshStatusStatsNonBlocking()
+        } else if (scopeKey && !scopeStatusStats.has(scopeKey) && available && readWorker && !pythonMissing) {
+          void readWorker
+            .call('status', { scope_key: scopeKey }, resolveReadConfig)
+            .then((st) => {
+              if (st && typeof st === 'object') scopeStatusStats.set(scopeKey, st)
+            })
+            .catch(() => {})
         }
         const s = loadSettings()
-        const raw = readSummaryRawSync()
+        const raw = readSummaryRawSync(scopeKey)
         const parsed = parseSummaryMarkdown(raw)
-        const stats = getStatsSync()
+        const stats = getStatsSync(scopeKey)
         const rev = stats.hasRealContent && stats.lastUpdatedAt ? Math.floor(Date.parse(stats.lastUpdatedAt) / 1000) : 0
         const errorCode = stats.lastErrorCode || null
         const healthStatus = errorCode
@@ -2422,7 +3142,7 @@ export function createMempipeRuntime({
             summaryText = isQuotaErrorCode(health.errorCode)
               ? '当前选用的整理模型额度不足，请在设置里换一个可用模型'
               : health.errorCode === 'AUTH'
-                ? '当前选用的整理模型鉴权未通过，请在设置里检查或换一个模型'
+                ? '当前选用的整理模型授权未通过，请在设置里检查或换一个模型'
                 : health.errorCode === 'INVALID_REQUEST'
                   ? '当前选用的整理模型暂不兼容，请在设置里换一个模型'
                   : '近期记忆整理未能完成，请检查设置里选用的模型是否可用'
@@ -2542,6 +3262,9 @@ export function createMempipeRuntime({
     },
     mempipeDir,
     homeDir,
+    nextRootDir,
+    scopeHomeDir,
+    readSessionEvents,
     injectBlockSync,
     recordDshSession,
     scheduleSessionCapture,
@@ -2549,6 +3272,23 @@ export function createMempipeRuntime({
     list,
     read,
     search,
+    searchRanked,
+    readEvidence,
+    rebuildIndex,
+    readColdEvidenceFromPersistence,
+    flushUsage,
+    getL2Meta,
+    getL2Bundle,
+    queryAffectedL2Epochs,
+    extractDeleteFingerprint,
+    findL2TaintedSessions,
+    markTaintReextract,
+    deleteSession,
+    reextractClean,
+    migrateV022,
+    listLegacyUnassigned,
+    claimLegacyThreads,
+    purgeLegacyRoot,
     reconfigure,
     resolveEngineConfig,
     bumpConfigGeneration,
@@ -2572,6 +3312,6 @@ export function createMempipeRuntime({
         return resolveEngineConfig(fresh)
       })
     },
-    triggerConsolidate: () => triggerConsolidateInBackground(),
+    triggerConsolidate: (opts) => triggerConsolidateInBackground(opts),
   }
 }

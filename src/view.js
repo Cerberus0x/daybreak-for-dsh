@@ -678,6 +678,14 @@ export function buildProgram(snapshot, options = {}) {
   }
 
   const memorySets = sets.filter((a) => String(a._key || '').startsWith('mem_') && Array.isArray(a.value) && a.value.length > 0)
+  const hasStructuredMemorySummary = texts.some((asset) => {
+    const isMemorySummary =
+      asset._key === 'memory_summary' ||
+      asset.label === '记忆摘要' ||
+      asset.label === 'Memory Summary'
+    return isMemorySummary && looksLikeStructuredMemorySummary(asset.value, locale)
+  })
+  const shouldUseMemoryTabs = memorySets.length >= 2 && hasStructuredMemorySummary
   for (const asset of texts) {
     const isMemorySummary =
       asset._key === 'memory_summary' ||
@@ -685,24 +693,26 @@ export function buildProgram(snapshot, options = {}) {
       asset.label === 'Memory Summary'
     if (isMemorySummary && looksLikeStructuredMemorySummary(asset.value, locale)) {
       if (memorySets.length > 0) {
-        memorySets.slice(0, 2).forEach((sec, secIdx) => {
-          const secHead =
-            'Row([Caption(' +
-            q(labelOf(sec)) +
-            '), Caption(' +
-            q(tr('view.set.counterItems', { count: sec.value.length })) +
-            ')], 2, "center", "between")'
-          const secItems = sec.value
-            .slice(0, 2)
-            .map((item) => q(formatMemoryBullet(item, 76)))
-            .filter((item) => item !== '""')
-          if (secItems.length > 0) {
-            if (secIdx > 0) overviewRows.push('Divider()')
-            overviewRows.push(
-              'Col([' + secHead + ', List([' + secItems.join(', ') + '], "bullet")], 2)',
-            )
-          }
-        })
+        if (shouldUseMemoryTabs || activeVisible.length > 5) {
+          memorySets.slice(0, 2).forEach((sec, secIdx) => {
+            const secHead =
+              'Row([Caption(' +
+              q(labelOf(sec)) +
+              '), Caption(' +
+              q(tr('view.set.counterItems', { count: sec.value.length })) +
+              ')], 2, "center", "between")'
+            const secItems = sec.value
+              .slice(0, 2)
+              .map((item) => q(formatMemoryBullet(item, 76)))
+              .filter((item) => item !== '""')
+            if (secItems.length > 0) {
+              if (secIdx > 0) overviewRows.push('Divider()')
+              overviewRows.push(
+                'Col([' + secHead + ', List([' + secItems.join(', ') + '], "bullet")], 2)',
+              )
+            }
+          })
+        }
         continue
       }
       const localized = locText(String(asset.value), locale)
@@ -1102,7 +1112,7 @@ export function buildProgram(snapshot, options = {}) {
 
   const detailItems = [...urgentRows]
 
-  if (activeVisible.length > 5 && buckets.length >= 2) {
+  if ((activeVisible.length > 5 || shouldUseMemoryTabs) && buckets.length >= 2) {
     extraVars.push('$tab = ' + q(buckets[0].id))
     for (const b of buckets) {
       extraVars.push(b.varName + ' = Col([' + b.rows.join(', ') + '], 2)')
