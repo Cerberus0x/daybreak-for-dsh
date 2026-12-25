@@ -55,12 +55,13 @@ export function projectMemorySnapshotToAssets(snapshot) {
     enabled && src.health && (src.health.status === 'error' || src.health.status === 'warning'),
   )
   let subtitle = enabled ? '跨对话长期记忆' : 'REVERIE 记忆板已关闭'
+  const scopeName = safeString(src.scopeName)
   if (unhealthy) {
     const errCode = String(src.health.errorCode || '')
     subtitle = /quota|rate.?limit|429/i.test(errCode)
       ? '模型额度不足，暂未更新'
       : errCode === 'AUTH'
-        ? '模型授权异常，暂未更新'
+        ? '模型授权未通过，暂未更新'
         : errCode === 'INVALID_REQUEST'
           ? '当前模型暂不兼容，请更换'
           : '最近整理未完成，请检查模型'
@@ -72,10 +73,13 @@ export function projectMemorySnapshotToAssets(snapshot) {
   ) {
     const ts = Date.parse(src.stats.lastConsolidatedAt)
     if (Number.isFinite(ts)) {
-      subtitle =
+      const organizedText =
         '上次整理 ' +
         new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+      subtitle = scopeName ? '当前项目 · ' + scopeName + ' · ' + organizedText : organizedText
     }
+  } else if (enabled && scopeName) {
+    subtitle = '当前项目 · ' + scopeName
   }
   assets._subtitle = {
     type: 'text',
@@ -107,7 +111,7 @@ export function projectMemorySnapshotToAssets(snapshot) {
     }
   }
 
-  const sections = Array.isArray(src.sections) ? src.sections.slice(0, 4) : []
+  const sections = Array.isArray(src.sections) ? src.sections.slice(0, 5) : []
   sections.forEach((sec, idx) => {
     if (!sec || typeof sec !== 'object') return
     const items = Array.isArray(sec.items)
@@ -131,6 +135,20 @@ export function projectMemorySnapshotToAssets(snapshot) {
       value: items,
     }
   })
+
+  if (Array.isArray(src.crossProjectItems) && src.crossProjectItems.length > 0) {
+    const cleanedCross = src.crossProjectItems
+      .map((item) => clipText(cleanMemoryBoardItem(item), 160))
+      .filter(Boolean)
+      .slice(0, 6)
+    if (cleanedCross.length > 0) {
+      assets.mem_cross_project = {
+        type: 'set',
+        label: '跨项目档案',
+        value: cleanedCross,
+      }
+    }
+  }
 
   if (src.stats && typeof src.stats === 'object') {
     const rec = {}
@@ -255,9 +273,13 @@ export function createMemoryBoardBridge({ ledger, loadSettings, noteLine }) {
             useMemories: status.useMemories,
             updateMemories: status.updateMemories,
             source: 'external',
+            scopeName: context && typeof context.scopeName === 'string' ? context.scopeName : '',
+            crossProjectItems: context && Array.isArray(context.crossProjectItems) ? context.crossProjectItems : undefined,
           }),
           status,
           raw: normalized,
+          pendingUpgradeConfirm: Boolean(context && context.pendingUpgradeConfirm),
+          legacyUnassignedCount: Number(context && context.legacyUnassignedCount) || 0,
         }
       } catch (error) {
         log('external memory getSnapshot failed: ' + (error && error.message))

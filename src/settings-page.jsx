@@ -15,6 +15,10 @@ const GLOBAL_META_ROUTE = '/plugins/immersive-companion/global-meta'
 const IMPORT_ROUTE = '/plugins/immersive-companion/import'
 const CLEAR_ROUTE = '/plugins/immersive-companion/clear'
 const MEMORY_CONSOLIDATE_ROUTE = '/plugins/immersive-companion/memory/consolidate'
+const MEMORY_SESSION_ROUTE = '/plugins/immersive-companion/memory/session'
+const MEMORY_LEGACY_UNASSIGNED_ROUTE = '/plugins/immersive-companion/memory/legacy-unassigned'
+const MEMORY_LEGACY_CLAIM_ROUTE = '/plugins/immersive-companion/memory/legacy-claim'
+const MEMORY_UPGRADE_CONSENT_ROUTE = '/plugins/immersive-companion/memory/upgrade-consent'
 
 const TONE_OPTIONS = [
   ['', 'settings.tone.auto'],
@@ -208,6 +212,12 @@ export function SettingsPage(props) {
     memoryBoardSource: 'auto',
     memoryToolsEnabled: true,
     memoryBudgetTokens: 2500,
+    memoryRecentEnabled: true,
+    memoryRecentConsentState: 'confirmed',
+    memoryRecentBudgetTokens: 768,
+    memoryGlobalProfileEnabled: true,
+    memoryScopeMode: 'project',
+    memoryRetentionDays: 30,
     memoryModelMode: 'dsh',
     memoryExtractProvider: '',
     memoryExtractModel: '',
@@ -244,6 +254,12 @@ export function SettingsPage(props) {
     memoryCustomConsolidateModel: '',
   })
   const [consolidating, setConsolidating] = useState(false)
+  const [pendingUpgradeConfirm, setPendingUpgradeConfirm] = useState(false)
+  const [legacyUnassignedCount, setLegacyUnassignedCount] = useState(0)
+  const [legacyOpen, setLegacyOpen] = useState(false)
+  const [legacyItems, setLegacyItems] = useState([])
+  const [legacyTargets, setLegacyTargets] = useState([])
+  const [legacyTargetScope, setLegacyTargetScope] = useState('')
   const [presets, setPresets] = useState([])
   const [ledgers, setLedgers] = useState([])
   const [bindings, setBindings] = useState([])
@@ -333,6 +349,8 @@ export function SettingsPage(props) {
       if (data.memoryStats) setMemoryStats(data.memoryStats)
       setLlmModels(Array.isArray(data.llmModels) ? data.llmModels : [])
       setHasCustomApiKey(Boolean(data.hasCustomApiKey))
+      setPendingUpgradeConfirm(Boolean(data.pendingUpgradeConfirm))
+      setLegacyUnassignedCount(Number(data.legacyUnassignedCount) || 0)
       setPresets(Array.isArray(data.presets) ? data.presets : [])
       const ledgerList = Array.isArray(data.ledgers) ? data.ledgers : []
       setLedgers(ledgerList)
@@ -623,6 +641,89 @@ export function SettingsPage(props) {
       }
     } finally {
       if (mountedRef.current) setConsolidating(false)
+    }
+  }
+
+  const submitUpgradeConsent = async (enabled) => {
+    setSaving(true)
+    try {
+      const res = await fetch(MEMORY_UPGRADE_CONSENT_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok || !body.ok) throw new Error(body.error || t('settings.err.saveFailed', undefined, localeRef.current))
+      if (body.settings) setSettings(body.settings)
+      setPendingUpgradeConfirm(false)
+      showNotice(
+        'ok',
+        t(enabled ? 'settings.memory.upgradeEnabledNotice' : 'settings.memory.upgradeKeptOffNotice', undefined, localeRef.current),
+      )
+    } catch (err) {
+      showNotice('error', friendlyErrorText(err, localeRef.current))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const loadLegacyUnassigned = async () => {
+    try {
+      const res = await fetch(MEMORY_LEGACY_UNASSIGNED_ROUTE, { cache: 'no-store' })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok || !body.ok) throw new Error(body.error || t('settings.err.loadFailed', undefined, localeRef.current))
+      const items = Array.isArray(body.items) ? body.items : []
+      const targets = Array.isArray(body.targetScopes) ? body.targetScopes : []
+      setLegacyItems(items)
+      setLegacyTargets(targets)
+      setLegacyUnassignedCount(items.length)
+      if (targets.length > 0 && !targets.some((x) => x.scopeKey === legacyTargetScope)) {
+        setLegacyTargetScope(targets[0].scopeKey)
+      }
+    } catch (err) {
+      showNotice('error', friendlyErrorText(err, localeRef.current))
+    }
+  }
+
+  const claimLegacyItem = async (threadId) => {
+    if (!legacyTargetScope) {
+      showNotice('error', t('settings.memory.legacyNoWorkspace', undefined, localeRef.current))
+      return
+    }
+    setSaving(true)
+    try {
+      const res = await fetch(MEMORY_LEGACY_CLAIM_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ threadIds: [threadId], targetScopeKey: legacyTargetScope }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok || !body.ok) throw new Error(body.error || t('settings.err.updateFailed', undefined, localeRef.current))
+      showNotice('ok', t('settings.memory.legacyClaimedNotice', undefined, localeRef.current))
+      await loadLegacyUnassigned()
+    } catch (err) {
+      showNotice('error', friendlyErrorText(err, localeRef.current))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const deleteLegacyItem = async (threadId) => {
+    setSaving(true)
+    try {
+      const res = await fetch(MEMORY_SESSION_ROUTE, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: threadId, scopeKey: '_legacy_unassigned' }),
+      })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok || !body.ok) throw new Error(body.error || t('settings.err.clearFailed', undefined, localeRef.current))
+      showNotice('ok', t('settings.memory.legacyDeletedNotice', undefined, localeRef.current))
+      await loadLegacyUnassigned()
+    } catch (err) {
+      showNotice('error', friendlyErrorText(err, localeRef.current))
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -985,6 +1086,26 @@ export function SettingsPage(props) {
             h('span', null, memoryHealthWarnText))
         : null,
 
+      settings.memoryBoardEnabled !== false && pendingUpgradeConfirm
+        ? h('div', { className: 'ic-cfg-health-warn', role: 'status', style: { flexWrap: 'wrap', gap: '8px' } },
+            h('div', { style: { flex: '1 1 240px' } },
+              h('div', { style: { fontWeight: 600 } }, t('settings.memory.upgradeBannerTitle', undefined, locale)),
+              h('div', { style: { opacity: 0.85, marginTop: '2px' } }, t('settings.memory.upgradeBannerDesc', undefined, locale))),
+            h('div', { style: { display: 'flex', gap: '6px' } },
+              h('button', {
+                type: 'button',
+                className: 'ic-cfg-btn is-primary',
+                disabled: saving,
+                onClick: () => submitUpgradeConsent(true),
+              }, t('settings.memory.upgradeEnableBtn', undefined, locale)),
+              h('button', {
+                type: 'button',
+                className: 'ic-cfg-btn',
+                disabled: saving,
+                onClick: () => submitUpgradeConsent(false),
+              }, t('settings.memory.upgradeKeepOffBtn', undefined, locale))))
+        : null,
+
       h('label', { className: 'ic-cfg-toggle' },
         h('input', {
           type: 'checkbox',
@@ -1001,6 +1122,127 @@ export function SettingsPage(props) {
             t('settings.memory.enableTitle', undefined, locale) +
             (memoryBoard.externalConnected ? t('settings.memory.connectedSuffix', undefined, locale) : '')),
           h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.memory.enableDesc', undefined, locale)))),
+
+      h('label', { className: 'ic-cfg-toggle' },
+        h('input', {
+          type: 'checkbox',
+          checked: settings.memoryRecentEnabled === true,
+          disabled: saving || settings.memoryBoardEnabled === false,
+          onChange: (e) =>
+            patchSettings(
+              { memoryRecentEnabled: e.target.checked, memoryRecentConsentState: 'confirmed' },
+              t(e.target.checked ? 'settings.memory.recentOnNotice' : 'settings.memory.recentOffNotice', undefined, localeRef.current),
+            ).then(() => setPendingUpgradeConfirm(false)),
+        }),
+        h('div', null,
+          h('div', { className: 'ic-cfg-toggle-title' }, t('settings.memory.recentTitle', undefined, locale)),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.memory.recentDesc', undefined, locale)))),
+
+      h('label', { className: 'ic-cfg-toggle' },
+        h('input', {
+          type: 'checkbox',
+          checked: settings.memoryGlobalProfileEnabled !== false,
+          disabled: saving || settings.memoryBoardEnabled === false || settings.memoryScopeMode === 'session',
+          onChange: (e) =>
+            patchSettings(
+              { memoryGlobalProfileEnabled: e.target.checked },
+              t(e.target.checked ? 'settings.memory.globalProfileOnNotice' : 'settings.memory.globalProfileOffNotice', undefined, localeRef.current),
+            ),
+        }),
+        h('div', null,
+          h('div', { className: 'ic-cfg-toggle-title' }, t('settings.memory.globalProfileTitle', undefined, locale)),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.memory.globalProfileDesc', undefined, locale)))),
+
+      h('div', { className: 'ic-cfg-meta-form', style: { marginTop: '8px', marginBottom: '8px' } },
+        h('div', { className: 'ic-cfg-field' },
+          h('label', null, t('settings.memory.recentBudgetLabel', undefined, locale)),
+          h('select', {
+            className: 'ic-cfg-select',
+            disabled: saving || settings.memoryBoardEnabled === false,
+            value: String(settings.memoryRecentBudgetTokens || 768),
+            onChange: (e) =>
+              patchSettings(
+                { memoryRecentBudgetTokens: Number(e.target.value) },
+                t('settings.memory.savedOptionNotice', undefined, localeRef.current),
+              ),
+          },
+            h('option', { value: '384' }, t('settings.memory.recentBudgetCompact', undefined, locale)),
+            h('option', { value: '768' }, t('settings.memory.recentBudgetBalanced', undefined, locale)),
+            h('option', { value: '1280' }, t('settings.memory.recentBudgetRich', undefined, locale)))),
+        h('div', { className: 'ic-cfg-field' },
+          h('label', null, t('settings.memory.scopeModeLabel', undefined, locale)),
+          h('select', {
+            className: 'ic-cfg-select',
+            disabled: saving || settings.memoryBoardEnabled === false,
+            value: settings.memoryScopeMode || 'project',
+            onChange: (e) =>
+              patchSettings(
+                { memoryScopeMode: e.target.value },
+                t('settings.memory.savedOptionNotice', undefined, localeRef.current),
+              ),
+          },
+            h('option', { value: 'project' }, t('settings.memory.scopeProject', undefined, locale)),
+            h('option', { value: 'session' }, t('settings.memory.scopeSession', undefined, locale)))),
+        h('div', { className: 'ic-cfg-field' },
+          h('label', null, t('settings.memory.retentionLabel', undefined, locale)),
+          h('select', {
+            className: 'ic-cfg-select',
+            disabled: saving || settings.memoryBoardEnabled === false,
+            value: String(settings.memoryRetentionDays || 30),
+            onChange: (e) =>
+              patchSettings(
+                { memoryRetentionDays: Number(e.target.value) },
+                t('settings.memory.savedOptionNotice', undefined, localeRef.current),
+              ),
+          },
+            h('option', { value: '14' }, t('settings.memory.retentionDays', { days: 14 }, locale)),
+            h('option', { value: '30' }, t('settings.memory.retentionDays', { days: 30 }, locale)),
+            h('option', { value: '90' }, t('settings.memory.retentionDays', { days: 90 }, locale))))),
+
+      legacyUnassignedCount > 0 || legacyOpen
+        ? h('div', { className: 'ic-cfg-subpanel' },
+            h('button', {
+              type: 'button',
+              className: 'ic-cfg-link-btn',
+              onClick: () => {
+                const next = !legacyOpen
+                setLegacyOpen(next)
+                if (next) void loadLegacyUnassigned()
+              },
+            }, t('settings.memory.legacyBtn', { count: legacyUnassignedCount }, locale)),
+            legacyOpen
+              ? h('div', { style: { marginTop: '8px' } },
+                  h('div', { className: 'ic-cfg-desc', style: { marginBottom: '6px' } }, t('settings.memory.legacyDesc', undefined, locale)),
+                  legacyTargets.length > 0
+                    ? h('div', { className: 'ic-cfg-field', style: { marginBottom: '8px', maxWidth: '320px' } },
+                        h('select', {
+                          className: 'ic-cfg-select',
+                          value: legacyTargetScope,
+                          onChange: (e) => setLegacyTargetScope(e.target.value),
+                        }, legacyTargets.map((ws) =>
+                          h('option', { key: ws.scopeKey, value: ws.scopeKey }, ws.displayName || ws.rootPath))))
+                    : null,
+                  legacyItems.length === 0
+                    ? h('div', { className: 'ic-cfg-empty' }, t('settings.memory.legacyEmpty', undefined, locale))
+                    : legacyItems.map((it) =>
+                        h('div', { key: it.thread_id, className: 'ic-cfg-asset-row', style: { justifyContent: 'space-between', gap: '8px' } },
+                          h('span', { className: 'ic-cfg-asset-val', style: { flex: 1 }, title: it.summary_preview || it.rollout_slug || it.thread_id },
+                            it.summary_preview || it.rollout_slug || it.thread_id),
+                          h('div', { style: { display: 'flex', gap: '6px' } },
+                            h('button', {
+                              type: 'button',
+                              className: 'ic-cfg-btn',
+                              disabled: saving || !legacyTargetScope,
+                              onClick: () => claimLegacyItem(it.thread_id),
+                            }, t('settings.memory.legacyClaimBtn', undefined, locale)),
+                            h('button', {
+                              type: 'button',
+                              className: 'ic-cfg-btn is-danger-ghost',
+                              disabled: saving,
+                              onClick: () => deleteLegacyItem(it.thread_id),
+                            }, t('settings.memory.legacyDeleteBtn', undefined, locale))))))
+              : null)
+        : null,
 
       h('label', { className: 'ic-cfg-toggle' },
         h('input', {

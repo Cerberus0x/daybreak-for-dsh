@@ -2307,6 +2307,17 @@ class P1Phase2DetailedStatusTests(unittest.TestCase):
                 conn.close()
             self.assertEqual(M.phase2_result(cfg), {"status": "skipped", "reason": "cooldown_deferred", "exit_code": 0})
 
+            # Adaptive cooldown: with < 5 active threads, finished_at 65s ago exits early 60s cooldown and claims immediately.
+            conn = M.db(cfg)
+            try:
+                with M.tx(conn):
+                    conn.execute("UPDATE jobs SET finished_at=? WHERE kind=?", (int(time.time()) - 65, M.PHASE2))
+                tok_early, _wm_early, reason_early = M.claim_phase2_ex(conn)
+                self.assertIsNotNone(tok_early)
+                self.assertEqual(reason_early, "claimed")
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

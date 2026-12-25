@@ -225,11 +225,15 @@ const REQUIRED_RUNTIME_FILES = [
   "lib/mempipe/agent.py",
   "lib/mempipe/baseline.py",
   "lib/mempipe/engine.py",
+  "lib/mempipe/fact_governance.py",
   "lib/mempipe/mempipe.py",
+  "lib/mempipe/migrator.py",
   "lib/mempipe/retrieval.py",
+  "lib/mempipe/search_index.py",
   "lib/mempipe/templates/stage_one_input_v2.md",
   "lib/mempipe/templates/stage_one_system_v2.md",
   "lib/mempipe/templates/consolidation_v2.md",
+  "scripts/rollback-to-v022.mjs",
   "cordis.patch.yml",
   "locale/zh.json",
   "locale/en.json",
@@ -458,6 +462,14 @@ try {
     if (fs.existsSync(assetsSrc) && fs.statSync(assetsSrc).isDirectory()) {
       copyDirFiltered(assetsSrc, path.join(libDst, "assets"), (entryName) => entryName === ".DS_Store");
     }
+    const scriptsSrc = path.join(srcDir, "scripts");
+    if (fs.existsSync(scriptsSrc) && fs.statSync(scriptsSrc).isDirectory()) {
+      const scriptsDst = path.join(dstDir, "scripts");
+      fs.mkdirSync(scriptsDst, { recursive: true });
+      const rb = path.join(scriptsSrc, "rollback-to-v022.mjs");
+      assertReadableNonEmptyFile(rb, "scripts/rollback-to-v022.mjs");
+      fs.copyFileSync(rb, path.join(scriptsDst, "rollback-to-v022.mjs"));
+    }
     validatePluginRuntimeFiles(dstDir);
     const marker = {
       mode: "copy",
@@ -541,11 +553,15 @@ REQUIRED_RUNTIME_FILES = (
     "lib/mempipe/agent.py",
     "lib/mempipe/baseline.py",
     "lib/mempipe/engine.py",
+    "lib/mempipe/fact_governance.py",
     "lib/mempipe/mempipe.py",
+    "lib/mempipe/migrator.py",
     "lib/mempipe/retrieval.py",
+    "lib/mempipe/search_index.py",
     "lib/mempipe/templates/stage_one_input_v2.md",
     "lib/mempipe/templates/stage_one_system_v2.md",
     "lib/mempipe/templates/consolidation_v2.md",
+    "scripts/rollback-to-v022.mjs",
     "cordis.patch.yml",
     "locale/zh.json",
     "locale/en.json",
@@ -745,6 +761,13 @@ try:
         assets_src = os.path.join(lib_src, "assets")
         if os.path.isdir(assets_src):
             copy_dir_filtered(assets_src, os.path.join(lib_dst, "assets"), lambda n: n == ".DS_Store")
+        scripts_src = os.path.join(src_dir, "scripts")
+        if os.path.isdir(scripts_src):
+            scripts_dst = os.path.join(dst_dir, "scripts")
+            os.makedirs(scripts_dst, exist_ok=True)
+            rb = os.path.join(scripts_src, "rollback-to-v022.mjs")
+            assert_readable_nonempty_file(rb, "scripts/rollback-to-v022.mjs")
+            shutil.copy2(rb, os.path.join(scripts_dst, "rollback-to-v022.mjs"))
         validate_plugin_runtime_files(dst_dir)
         marker = {
             "mode": "copy",
