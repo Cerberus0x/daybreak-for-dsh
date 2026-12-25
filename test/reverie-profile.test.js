@@ -397,3 +397,179 @@ test('reverie-profile host integration: injects once, respects toggles/session m
     rmSync(tempHome, { recursive: true, force: true })
   }
 })
+
+test('PR2-4: offline recipient B sweeps tainted profile from deleted A on session/created and first pre-step without touching local B L2 node', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-4-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryGlobalProfileEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsAKey = scopeKeyForWorkspacePath(wsADir)
+  const wsBKey = scopeKeyForWorkspacePath(wsBDir)
+  const summaryA = 'v1\n\n## User Profile\n- 用户正在推进 ALPHA_PROJECT_SENTINEL 项目。\n'
+  const summaryB = 'v1\n\n## User Profile\n- 本地项目内容 BETA_LOCAL_SENTINEL。\n'
+  seedScope(nextRoot, wsAKey, summaryA, { pubEpoch: 1, threadId: 'ses-a-src' })
+  seedScope(nextRoot, wsBKey, summaryB, { pubEpoch: 1, threadId: 'ses-b-local' })
+  const { createHash } = await import('node:crypto')
+  for (const [sk, md] of [[wsAKey, summaryA], [wsBKey, summaryB]]) {
+    const db = new DatabaseSync(join(nextRoot, 'scopes', sk, 'memories_v2_1.sqlite'))
+    try {
+      db.prepare('UPDATE l2_publications SET pub_digest = ? WHERE pub_epoch = 1').run(
+        createHash('sha256').update(md, 'utf8').digest('hex'),
+      )
+    } finally {
+      db.close()
+    }
+  }
+
+  let activeMap = new Map()
+  const routes = {}
+  const listeners = {}
+  const disposers = []
+
+  const makeOfflineSession = (id) => {
+    const events = []
+    const sess = {
+      id,
+      header: { id, cwd: wsBDir },
+      surface: { nodes: [] },
+      log: events,
+      isOwnSeq: () => true,
+      readEvents: async (from = 0, to = events.length) => events.slice(from, to),
+      append(type, data, opts = {}) {
+        const seq = events.length
+        const ev = { type, seq, time: Date.now(), data }
+        events.push(ev)
+        if (opts && opts.surfaceOp === 'append') {
+          sess.surface.nodes.push(seq)
+        } else if (opts && opts.surfaceOp && opts.surfaceOp.op === 'replace') {
+          const idx = sess.surface.nodes.indexOf(opts.surfaceOp.startSeq)
+          if (idx >= 0) sess.surface.nodes.splice(idx, 1, seq)
+        }
+        if (listeners['session/event']) listeners['session/event'](sess, ev)
+        return ev
+      },
+    }
+    return sess
+  }
+
+  const sessB1 = makeOfflineSession('ses-b1-created')
+  const sessB2 = makeOfflineSession('ses-b2-prestep')
+  activeMap.set(sessB1.id, sessB1)
+  activeMap.set(sessB2.id, sessB2)
+
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    on(name, fn) { listeners[name] = fn; return () => {} },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (spec) => { routes[spec.path] = spec.handler; return () => {} } } })
+      if (k === 'sessions') cb({ on: (name, fn) => { listeners[name] = fn }, sessions: { list: () => Array.from(activeMap.values()), get: (id) => activeMap.get(id) || null } })
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'alpha', path: wsADir, sessionIds: ['ses-a-src'] },
+              { id: 'wb', title: 'beta', path: wsBDir, sessionIds: [sessB1.id, sessB2.id, 'ses-b-local'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    // Inject and persist BOTH wsA profile (epoch 1) AND wsB local L2 (epoch 1) on BOTH B1 and B2!
+    const profSeqs = {}
+    const localSeqs = {}
+    for (const s of [sessB1, sessB2]) {
+      const dInit = await listeners['agent/pre-step'](
+        { agent: { id: s.id, session: s }, signal: new AbortController().signal },
+        async () => ({
+          kind: 'enter',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'start beta' }], source: { kind: 'user' } }],
+        }),
+      )
+      const l2Msg = dInit.messages.find((m) => m && m.source && m.source.kind === 'reverie-memory')
+      const profMsg = dInit.messages.find((m) => m && m.source && m.source.kind === 'reverie-profile')
+      assert.ok(l2Msg && l2Msg.content[0].text.includes('BETA_LOCAL_SENTINEL'))
+      assert.ok(profMsg && profMsg.content[0].text.includes('ALPHA_PROJECT_SENTINEL'))
+      const evL2 = s.append('user/message', l2Msg, { surfaceOp: 'append' })
+      const evProf = s.append('user/message', profMsg, { surfaceOp: 'append' })
+      localSeqs[s.id] = evL2.seq
+      profSeqs[s.id] = evProf.seq
+    }
+
+    // Close BOTH B1 and B2 so sessions.list() and get() hide them completely!
+    activeMap.clear()
+
+    // Delete A's source while B1 and B2 are offline.
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', {
+      sessionId: 'ses-a-src',
+      scopeKey: wsAKey,
+    })
+    assert.equal(delRes.status, 200)
+    assert.equal(sessB1.surface.nodes.includes(profSeqs[sessB1.id]), true, 'still offline before restore')
+    assert.equal(sessB2.surface.nodes.includes(profSeqs[sessB2.id]), true, 'still offline before restore')
+
+    // (a) Restore B1 via session/created
+    activeMap.set(sessB1.id, sessB1)
+    listeners['session/created'](sessB1)
+    for (let i = 0; i < 30 && sessB1.surface.nodes.includes(profSeqs[sessB1.id]); i += 1) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.equal(sessB1.surface.nodes.includes(profSeqs[sessB1.id]), false, 'B1 profile node from A must be swept on session/created')
+    assert.equal(sessB1.surface.nodes.includes(localSeqs[sessB1.id]), true, 'B1 local wsB epoch 1 L2 node must stay intact')
+    const b1LogLenAfter = sessB1.log.length
+    listeners['session/created'](sessB1)
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(sessB1.log.length, b1LogLenAfter, 'second session/created must not duplicate replacement')
+
+    // (b) Restore B2 directly via first agent/pre-step (NO session/created!)
+    activeMap.set(sessB2.id, sessB2)
+    const staleProfEvent = sessB2.log[profSeqs[sessB2.id]]
+    const dRecover = await listeners['agent/pre-step'](
+      { agent: { id: sessB2.id, session: sessB2 }, signal: new AbortController().signal },
+      async () => ({
+        kind: 'enter',
+        messages: [
+          sessB2.log[localSeqs[sessB2.id]].data,
+          staleProfEvent.data,
+          { role: 'user', content: [{ type: 'text', text: 'after restore' }], source: { kind: 'user' } },
+        ],
+      }),
+    )
+    assert.equal(sessB2.surface.nodes.includes(profSeqs[sessB2.id]), false, 'B2 profile node from A must be swept on first pre-step')
+    assert.equal(sessB2.surface.nodes.includes(localSeqs[sessB2.id]), true, 'B2 local wsB epoch 1 L2 node must stay intact')
+    const combinedFirstTurn = dRecover.messages.map((m) => (m && m.content && m.content[0] && m.content[0].text) || '').join('\n')
+    assert.equal(combinedFirstTurn.includes('ALPHA_PROJECT_SENTINEL'), false, 'first-turn context after restore must NOT carry ALPHA_PROJECT_SENTINEL')
+    assert.equal(combinedFirstTurn.includes('BETA_LOCAL_SENTINEL'), true, 'local wsB L2 must remain in context')
+    const b2LogLenAfter = sessB2.log.length
+    await listeners['agent/pre-step'](
+      { agent: { id: sessB2.id, session: sessB2 }, signal: new AbortController().signal },
+      async () => ({
+        kind: 'enter',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'second turn' }], source: { kind: 'user' } }],
+      }),
+    )
+    assert.equal(sessB2.log.length, b2LogLenAfter, 'second pre-step must not duplicate replacement')
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})

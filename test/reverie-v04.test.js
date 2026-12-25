@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 
 import { createMempipeRuntime } from '../src/server/mempipe-runtime.js'
+import { scopeKeyForSessionId, scopeKeyForWorkspacePath } from '../src/server/reverie-recent.js'
 
 const require = createRequire(import.meta.url)
 const { DatabaseSync } = require('node:sqlite')
@@ -496,5 +497,418 @@ test('RV-008/021/032/040/041: delayed open timeout, empty event rejected, readEv
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
     rmSync(routeHome, { recursive: true, force: true })
+  }
+})
+
+function seedScopeWithIndex(nextRoot, scopeKey, { threadId, summary, slug, fact = null }) {
+  const py = `
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(resolve(process.cwd(), 'src/server/mempipe'))})
+import engine, mempipe, fact_governance as fg
+home = Path(sys.argv[1])
+skey = sys.argv[2]
+tid = sys.argv[3]
+summary = sys.argv[4]
+slug = sys.argv[5]
+fact = json.loads(sys.argv[6]) if sys.argv[6] else None
+now = int(time.time())
+eng = engine.MemoryEngine(home=home, base_url="http://127.0.0.1:1/v1", api_key="k", extract_model="m", consolidation_model="m", scope_key=skey)
+try:
+    tok = mempipe.claim_stage1(eng.conn, tid, now)[1]
+    mempipe.mark_stage1_succeeded(eng.conn, tid, tok, now, "", summary, slug)
+    with mempipe.tx(eng.conn):
+        eng.conn.execute("UPDATE stage1_outputs SET scope_key=? WHERE thread_id=?", (skey, tid))
+        if fact:
+            items = [{"type": "message", "role": "user", "seq": 1, "ts_ms": now * 1000, "content": [{"type": "input_text", "text": fact["quote"]}]}]
+            fg.apply_fact_claims(eng.conn, skey, tid, [fact], items, now_ms=now * 1000)
+    mempipe.sync_workspace(eng.cfg, mempipe.select_phase2_inputs(eng.conn, eng.cfg), conn=eng.conn)
+    mempipe.rebuild_catalog(eng.cfg, eng.conn, skey)
+finally:
+    eng.close()
+`
+  const r = spawnSync('python3', ['-B', '-c', py, join(nextRoot, 'scopes', scopeKey), scopeKey, threadId, summary, slug, fact ? JSON.stringify(fact) : ''], { encoding: 'utf8' })
+  assert.equal(r.status, 0, 'seedScopeWithIndex failed: ' + r.stderr)
+}
+
+test('PR2-9: cross-project doc_ref reads true source scope and never falls back to same doc_id in caller scope', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-9-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  seedScopeWithIndex(nextRoot, wsA, { threadId: 'tid-a1', summary: 'sharedkw alpha_unique_doc A_ONLY_CONTENT', slug: 'a-doc' })
+  seedScopeWithIndex(nextRoot, wsB, { threadId: 'tid-b1', summary: 'sharedkw beta_doc B_ONLY_CONTENT', slug: 'b-doc' })
+
+  const tools = {}
+  const routes = {}
+  const listeners = {}
+  const disposers = []
+  const sessB = {
+    id: 'ses-b-reader',
+    header: { id: 'ses-b-reader', cwd: wsBDir },
+    surface: { nodes: [] },
+    log: [],
+    append(type, data) {
+      const seq = sessB.log.length
+      const ev = { type, seq, time: Date.now(), data }
+      sessB.log.push(ev)
+      if (listeners['session/event']) listeners['session/event'](sessB, ev)
+      return ev
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    on(name, fn) { listeners[name] = fn; return () => {} },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (spec) => { routes[spec.path] = spec.handler; return () => {} } } })
+      if (k === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (spec) => { tools[spec.name] = spec; return () => {} } } })
+      if (k === 'sessions') cb({ on: (name, fn) => { listeners[name] = fn }, sessions: { list: () => [sessB], get: (id) => (id === sessB.id ? sessB : null) } })
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'alpha', path: wsADir, sessionIds: ['tid-a1'] },
+              { id: 'wb', title: 'beta', path: wsBDir, sessionIds: ['tid-b1', sessB.id] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    // Register both scopes in control.sqlite via search seed.
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO scopes(scope_key, kind, root_path, display_name, created_at_ms, updated_at_ms) VALUES(?, 'workspace', ?, 'alpha', ?, ?)").run(wsA, wsADir, Date.now(), Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO scopes(scope_key, kind, root_path, display_name, created_at_ms, updated_at_ms) VALUES(?, 'workspace', ?, 'beta', ?, ?)").run(wsB, wsBDir, Date.now(), Date.now())
+    } finally {
+      cdb.close()
+    }
+
+    const sRes = await tools.memory_search.execute(
+      { query: 'alpha_unique_doc', scope: 'all_authorized', mode: 'ranked' },
+      { agent: { id: sessB.id, session: sessB }, callId: 'call-s1' },
+    )
+    assert.equal(sRes.ok, true)
+    const hitA = (sRes.matches || []).find((m) => m.source_id === 'tid-a1')
+    assert.ok(hitA, 'cross-project search must find A doc')
+    assert.equal(hitA.doc_id, 1)
+    assert.ok(typeof hitA.doc_ref === 'string' && hitA.doc_ref.includes(wsA), `expected doc_ref bound to ${wsA}, got ${hitA.doc_ref}`)
+
+    // Read via doc_ref -> MUST return A_ONLY_CONTENT and record delivery source as wsA.
+    const readRef = await tools.memory_read.execute(
+      { doc_ref: hitA.doc_ref },
+      { agent: { id: sessB.id, session: sessB }, callId: 'call-r1' },
+    )
+    assert.equal(readRef.ok, true)
+    assert.ok(readRef.content.includes('A_ONLY_CONTENT'), 'doc_ref read must return A_ONLY_CONTENT, got: ' + readRef.content)
+    assert.equal(readRef.content.includes('B_ONLY_CONTENT'), false)
+    sessB.append('tool/result', { message: { toolCallId: 'call-r1', content: [{ type: 'text', text: readRef.content }] } })
+    const cdbChk = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      const dRow = cdbChk.prepare("SELECT scope_key, source_ref FROM turn_deliveries WHERE target_session_id = ? AND delivery_kind = 'tool' ORDER BY delivery_id DESC LIMIT 1").get(sessB.id)
+      assert.equal(dRow && dRow.scope_key, wsA, 'delivery source scope_key must be wsA')
+      assert.equal(dRow && dRow.source_ref, 'tid-a1')
+    } finally {
+      cdbChk.close()
+    }
+
+    // Bare doc_id=1 still resolves to caller scope (wsB -> B_ONLY_CONTENT).
+    const readBare = await tools.memory_read.execute(
+      { doc_id: 1 },
+      { agent: { id: sessB.id, session: sessB }, callId: 'call-r-bare' },
+    )
+    assert.equal(readBare.ok, true)
+    assert.ok(readBare.content.includes('B_ONLY_CONTENT'))
+
+    // Conflicting doc_ref + doc_id, malformed doc_ref, subagent scope narrowing must fail cleanly (never return B_ONLY_CONTENT).
+    const conflict = await tools.memory_read.execute(
+      { doc_ref: hitA.doc_ref, doc_id: 999 },
+      { agent: { id: sessB.id, session: sessB }, callId: 'call-bad-1' },
+    )
+    assert.equal(conflict.ok, false)
+
+    const malformed = await tools.memory_read.execute(
+      { doc_ref: '../bad#doc:1' },
+      { agent: { id: sessB.id, session: sessB }, callId: 'call-bad-2' },
+    )
+    assert.equal(malformed.ok, false)
+
+    const subDeny = await tools.memory_read.execute(
+      { doc_ref: hitA.doc_ref },
+      { agent: { id: 'sub-reader', session: { id: 'sub-reader', header: { origin: 'subagent', delegationDepth: 1, cwd: wsBDir } } }, callId: 'call-bad-3' },
+    )
+    assert.equal(subDeny.ok, false)
+
+    // Delete A's record and reuse original doc_ref -> must fail unavailable, never return B_ONLY_CONTENT!
+    await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', { sessionId: 'tid-a1', scopeKey: wsA })
+    const afterDel = await tools.memory_read.execute(
+      { doc_ref: hitA.doc_ref },
+      { agent: { id: sessB.id, session: sessB }, callId: 'call-bad-4' },
+    )
+    assert.equal(afterDel.ok, false)
+    assert.equal(String(afterDel.content || '').includes('B_ONLY_CONTENT'), false)
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('PR2-10: session memoryScopeMode blocks cross-session and workspace search, facts, deliveries, and pre-existing doc_ref', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-10-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsDir = join(tempHome, 'proj-w')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const skS1 = scopeKeyForSessionId('ses-one')
+  const skS2 = scopeKeyForSessionId('ses-two')
+  const skWs = scopeKeyForWorkspacePath(wsDir)
+  seedScopeWithIndex(nextRoot, skS1, {
+    threadId: 'ses-one',
+    summary: 'sharedtok MARK_S1',
+    slug: 's1',
+    fact: { subject: 'cfg', attribute: 'sharedtok', value: 'MARK_S1', quote: 'cfg sharedtok is MARK_S1.', source_seq: 1, authority: 'user_explicit', operation: 'assert', confirmed_by_seq: null },
+  })
+  seedScopeWithIndex(nextRoot, skS2, {
+    threadId: 'ses-two',
+    summary: 'sharedtok MARK_S2',
+    slug: 's2',
+    fact: { subject: 'cfg', attribute: 'sharedtok', value: 'MARK_S2', quote: 'cfg sharedtok is MARK_S2.', source_seq: 1, authority: 'user_explicit', operation: 'assert', confirmed_by_seq: null },
+  })
+  seedScopeWithIndex(nextRoot, skWs, {
+    threadId: 'tid-ws',
+    summary: 'sharedtok MARK_WS',
+    slug: 'ws',
+    fact: { subject: 'cfg', attribute: 'sharedtok', value: 'MARK_WS', quote: 'cfg sharedtok is MARK_WS.', source_seq: 1, authority: 'user_explicit', operation: 'assert', confirmed_by_seq: null },
+  })
+
+  const tools = {}
+  const routes = {}
+  const disposers = []
+  const sess1 = { id: 'ses-one', header: { id: 'ses-one', cwd: wsDir }, surface: { nodes: [] }, log: [] }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (spec) => { routes[spec.path] = spec.handler; return () => {} } } })
+      if (k === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (spec) => { tools[spec.name] = spec; return () => {} } } })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => [sess1], get: (id) => (id === sess1.id ? sess1 : null) } })
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      for (const [k, kind] of [[skS1, 'session'], [skS2, 'session'], [skWs, 'workspace']]) {
+        cdb.prepare("INSERT OR REPLACE INTO scopes(scope_key, kind, root_path, display_name, created_at_ms, updated_at_ms) VALUES(?, ?, NULL, ?, ?, ?)").run(k, kind, k, Date.now(), Date.now())
+      }
+    } finally {
+      cdb.close()
+    }
+
+    // Grab an external doc_ref while still in project mode.
+    const projRes = await tools.memory_search.execute(
+      { query: 'sharedtok', scope: 'all_authorized', mode: 'ranked' },
+      { agent: { id: sess1.id, session: sess1 }, callId: 'p-1' },
+    )
+    const wsHit = (projRes.matches || []).find((m) => m.source_id === 'tid-ws')
+    assert.ok(wsHit && wsHit.doc_ref)
+
+    // Switch to session-only mode!
+    await callRoute(routes['/plugins/immersive-companion/settings'], 'PUT', { memoryScopeMode: 'session' })
+    for (const reqScope of ['current', 'all_authorized']) {
+      for (const mode of ['ranked', 'literal']) {
+        const res = await tools.memory_search.execute(
+          mode === 'ranked' ? { query: 'sharedtok', scope: reqScope, mode } : { queries: ['sharedtok'], scope: reqScope, mode },
+          { agent: { id: sess1.id, session: sess1 }, callId: `s-${reqScope}-${mode}` },
+        )
+        assert.equal(res.ok, true, `${reqScope}/${mode} should succeed for S1`)
+        const blob = JSON.stringify(res)
+        assert.equal(blob.includes('MARK_S2'), false, `${reqScope}/${mode} must not leak S2`)
+        assert.equal(blob.includes('MARK_WS'), false, `${reqScope}/${mode} must not leak workspace`)
+        assert.equal(blob.includes('MARK_S1'), true, `${reqScope}/${mode} must return S1`)
+      }
+    }
+
+    // Missing callerSid in session mode must fail closed.
+    const noSid = await tools.memory_search.execute(
+      { query: 'sharedtok', scope: 'all_authorized', mode: 'ranked' },
+      { agent: {}, callId: 's-nosid' },
+    )
+    assert.equal(noSid.ok, false)
+
+    // Pre-existing external doc_ref from project mode must be rejected in session mode.
+    const oldRef = await tools.memory_read.execute(
+      { doc_ref: wsHit.doc_ref },
+      { agent: { id: sess1.id, session: sess1 }, callId: 's-oldref' },
+    )
+    assert.equal(oldRef.ok, false)
+
+    // Switching back to project mode re-enables authorized cross-project queries.
+    await callRoute(routes['/plugins/immersive-companion/settings'], 'PUT', { memoryScopeMode: 'project' })
+    const backProj = await tools.memory_search.execute(
+      { query: 'sharedtok', scope: 'all_authorized', mode: 'ranked' },
+      { agent: { id: sess1.id, session: sess1 }, callId: 'p-back' },
+    )
+    assert.equal(JSON.stringify(backProj).includes('MARK_S2'), true)
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('PR2-11: cold evidence read enforces max_tokens UTF-8 safe byte budget and truncated flag', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-11-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsDir = join(tempHome, 'proj-11')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsDir, { recursive: true })
+  const wsKey = scopeKeyForWorkspacePath(wsDir)
+  // Seed sessions: short summary (truncated=false), long summary (truncated=true when max_tokens=2 -> 8 bytes), and long timeout summary.
+  seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-short', summary: 'hi', slug: 'short' })
+  seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-long', summary: 'LONG_SUMMARY_OVER_EIGHT_BYTES_123456', slug: 'long' })
+  seedScopeWithIndex(nextRoot, wsKey, { threadId: 'ses-long-timeout', summary: 'LONG_SUMMARY_TIMEOUT_BYTES_123456789', slug: 'long-timeout' })
+
+  const coldTexts = {
+    'ses-short': '中文🙂', // 3 + 3 + 4 = 10 bytes -> truncates to '中文' (6 bytes), truncated=true
+    'ses-long': 'OK',       // 2 bytes -> full 'OK', truncated=false (overrides long summary truncated=true)
+    'ses-exact': '🙂🙂',    // 8 bytes -> full '🙂🙂', truncated=false
+  }
+  const tools = {}
+  const disposers = []
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (spec) => { tools[spec.name] = spec; return () => {} } } })
+      if (k === 'sessionPersistence') {
+        cb({
+          sessionPersistence: {
+            async open(id) {
+              if (id === 'ses-long-timeout') {
+                throw new Error('disk_offline')
+              }
+              if (id === 'ses-timeout') {
+                return {
+                  inheritedEventCount: 0,
+                  async read(_o, _l, opts) {
+                    await new Promise((_res, rej) => {
+                      const t = setTimeout(() => rej(new DOMException('Timeout', 'TimeoutError')), 6000)
+                      opts?.signal?.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('Timeout', 'TimeoutError')) }, { once: true })
+                    })
+                  },
+                  async close() {},
+                }
+              }
+              const txt = coldTexts[id]
+              if (!txt) return null
+              return {
+                inheritedEventCount: 0,
+                async read() { return { events: [{ seq: 9, type: 'user/message', data: { content: [{ type: 'text', text: txt }] } }] } },
+                async close() {},
+              }
+            },
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    const exec = { agent: { id: 'main-11', session: { header: { cwd: wsDir } } }, callId: 'c11' }
+    // 1. Short summary + 10-byte cold '中文🙂' with max_tokens=2 (8 bytes)
+    const r1 = await tools.memory_read.execute({ evidence_ref: 'ses-short:9', max_tokens: 2 }, exec)
+    assert.equal(r1.ok, true)
+    assert.equal(r1.content, '中文')
+    assert.equal(r1.truncated, true)
+    assert.equal(r1.content.includes('\uFFFD'), false)
+
+    // 2. Long truncated summary + 2-byte cold 'OK'
+    const r2 = await tools.memory_read.execute({ evidence_ref: 'ses-long:9', max_tokens: 2 }, exec)
+    assert.equal(r2.ok, true)
+    assert.equal(r2.content, 'OK')
+    assert.equal(r2.truncated, false)
+
+    // 3. Exact 8-byte '🙂🙂'
+    const r3 = await tools.memory_read.execute({ evidence_ref: 'ses-exact:9', max_tokens: 2 }, exec)
+    assert.equal(r3.ok, true)
+    assert.equal(r3.content, '🙂🙂')
+    assert.equal(r3.truncated, false)
+
+    // 4. Host path fallback when cold open fails preserves summary_only + truncated=true from summary_fallback!
+    const rHostFallback = await tools.memory_read.execute({ evidence_ref: 'ses-long-timeout:9', max_tokens: 2 }, exec)
+    assert.equal(rHostFallback.ok, true)
+    assert.equal(rHostFallback.provenance_level, 'summary_only')
+    assert.equal(rHostFallback.truncated, true)
+    assert.ok(Buffer.byteLength(String(rHostFallback.content || ''), 'utf8') <= 8)
+
+    // 5. Runtime helper timeout keeps summary_only; host path preserves summary_fallback truncated=true!
+    const rt = createMempipeRuntime({
+      homeDir: join(tempHome, 'rt-11'),
+      loadSettings: () => ({ memoryBoardEnabled: true, memoryModelMode: 'dsh' }),
+      getLlm: () => null,
+    })
+    try {
+      const r4 = await rt.readColdEvidenceFromPersistence(
+        { async open() { return { inheritedEventCount: 0, async read() { return new Promise((r) => setTimeout(() => r({ events: [] }), 200)) }, async close() {} } } },
+        'ses-timeout',
+        9,
+        { timeoutMs: 40, maxTokens: 2 },
+      )
+      assert.equal(r4.ok, false)
+      assert.equal(r4.provenance_level, 'summary_only')
+      assert.equal(r4.reason, 'timeout')
+    } finally {
+      await rt.close()
+    }
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
   }
 })

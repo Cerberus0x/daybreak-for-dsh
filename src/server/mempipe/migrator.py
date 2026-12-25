@@ -254,12 +254,33 @@ def _upsert_migrated_row(
                 (tid, mode),
             )
         if cursor is not None:
-            # RV-020: update cursor together with winning output (never leave stale cursor via INSERT OR IGNORE).
+            # #7: Only carry position directly when cursor already uses raw-seq mode (v3+ internal moves).
+            # Legacy v0.2.2 item-count/offset cursors cannot map reliably after MEMORY_TOOL_NAMES filtering.
+            c_raw_mode = 1 if int(cursor.get("raw_seq_mode") or 0) != 0 else 0
+            c_schema_v = int(cursor.get("cursor_schema_v") or 0)
+            c_needs_replay = 1 if int(cursor.get("needs_replay") or 0) != 0 else 0
+            if c_raw_mode == 1 and c_schema_v >= 2 and c_needs_replay == 0:
+                c_proc_cnt = int(cursor.get("processed_item_count") or 0)
+                c_proc_off = int(cursor.get("processed_item_offset") or 0)
+                c_proc_raw = int(cursor.get("processed_raw_seq")) if cursor.get("processed_raw_seq") is not None else -1
+                c_has_more = int(cursor.get("has_more") or 0)
+                c_out_schema = c_schema_v
+                c_out_replay = 0
+                c_out_raw_mode = 1
+            else:
+                c_proc_cnt = 0
+                c_proc_off = 0
+                c_proc_raw = -1
+                c_has_more = 1
+                c_out_schema = 1
+                c_out_replay = 1
+                c_out_raw_mode = 0
             sc_conn.execute(
                 "INSERT INTO stage1_cursors("
                 "  thread_id, input_sec, input_ms, input_seq, last_success_sec, last_success_ms,"
-                "  last_success_seq, processed_item_count, processed_item_offset, has_more, cursor_schema_v"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "  last_success_seq, processed_item_count, processed_item_offset,"
+                "  processed_raw_seq, raw_seq_mode, has_more, needs_replay, cursor_schema_v"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(thread_id) DO UPDATE SET "
                 "  input_sec=excluded.input_sec,"
                 "  input_ms=excluded.input_ms,"
@@ -269,7 +290,10 @@ def _upsert_migrated_row(
                 "  last_success_seq=excluded.last_success_seq,"
                 "  processed_item_count=excluded.processed_item_count,"
                 "  processed_item_offset=excluded.processed_item_offset,"
+                "  processed_raw_seq=excluded.processed_raw_seq,"
+                "  raw_seq_mode=excluded.raw_seq_mode,"
                 "  has_more=excluded.has_more,"
+                "  needs_replay=excluded.needs_replay,"
                 "  cursor_schema_v=excluded.cursor_schema_v",
                 (
                     tid,
@@ -279,10 +303,13 @@ def _upsert_migrated_row(
                     int(cursor.get("last_success_sec") or 0),
                     int(cursor.get("last_success_ms") or 0),
                     int(cursor.get("last_success_seq") or 0),
-                    int(cursor.get("processed_item_count") or 0),
-                    int(cursor.get("processed_item_offset") or 0),
-                    int(cursor.get("has_more") or 0),
-                    int(cursor.get("cursor_schema_v") or 2),
+                    c_proc_cnt,
+                    c_proc_off,
+                    c_proc_raw,
+                    c_out_raw_mode,
+                    c_has_more,
+                    c_out_replay,
+                    c_out_schema,
                 ),
             )
         if last_gen is not None:

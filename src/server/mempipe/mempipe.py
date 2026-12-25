@@ -133,7 +133,10 @@ CREATE TABLE IF NOT EXISTS stage1_cursors (
   last_success_seq INTEGER NOT NULL DEFAULT 0,
   processed_item_count INTEGER NOT NULL DEFAULT 0,
   processed_item_offset INTEGER NOT NULL DEFAULT 0,
+  processed_raw_seq INTEGER NOT NULL DEFAULT -1,
+  raw_seq_mode INTEGER NOT NULL DEFAULT 0,
   has_more INTEGER NOT NULL DEFAULT 0,
+  needs_replay INTEGER NOT NULL DEFAULT 0,
   cursor_schema_v INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stage1_output_gens (
   thread_id TEXT PRIMARY KEY,
@@ -172,12 +175,19 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE stage1_cursors ADD COLUMN has_more INTEGER NOT NULL DEFAULT 0")
         if "cursor_schema_v" not in cursor_cols:
             conn.execute("ALTER TABLE stage1_cursors ADD COLUMN cursor_schema_v INTEGER NOT NULL DEFAULT 0")
-        # Legacy cursors (cursor_schema_v < 2 or upgraded without cursor_schema_v) could have dropped
+        if "processed_raw_seq" not in cursor_cols:
+            conn.execute("ALTER TABLE stage1_cursors ADD COLUMN processed_raw_seq INTEGER NOT NULL DEFAULT -1")
+        if "raw_seq_mode" not in cursor_cols:
+            conn.execute("ALTER TABLE stage1_cursors ADD COLUMN raw_seq_mode INTEGER NOT NULL DEFAULT 0")
+        if "needs_replay" not in cursor_cols:
+            conn.execute("ALTER TABLE stage1_cursors ADD COLUMN needs_replay INTEGER NOT NULL DEFAULT 0")
+        # Legacy cursors (cursor_schema_v < 2 without explicit migrated needs_replay=1) could have dropped
         # middle items; mark them for a one-time contiguous replay while preserving stage1_outputs.
         conn.execute(
             "UPDATE stage1_cursors "
-            "SET processed_item_count=0, processed_item_offset=0, has_more=1, cursor_schema_v=2 "
-            "WHERE cursor_schema_v < 2"
+            "SET processed_item_count=0, processed_item_offset=0, processed_raw_seq=-1, raw_seq_mode=0, "
+            "    has_more=1, cursor_schema_v=2 "
+            "WHERE cursor_schema_v < 2 AND needs_replay = 0"
         )
         out_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
         if "needs_sync" not in out_cols:
@@ -354,9 +364,19 @@ def _cursor_tuple(sec: int, ms: int | None, seq: int | None) -> tuple[int, int, 
     return s, m, q
 
 
-def _get_stage1_cursor_info(conn: sqlite3.Connection, thread_id: str) -> dict[str, int | bool]:
+def _item_raw_seq(it: dict) -> int | None:
+    if not isinstance(it, dict):
+        return None
+    s = it.get("seq")
+    if isinstance(s, int) and not isinstance(s, bool) and s >= 0:
+        return s
+    return None
+
+
+def _get_stage1_cursor_detail(conn: sqlite3.Connection, thread_id: str) -> dict[str, int | bool]:
     row = conn.execute(
-        "SELECT processed_item_count, processed_item_offset, has_more, cursor_schema_v "
+        "SELECT processed_item_count, processed_item_offset, processed_raw_seq, raw_seq_mode, "
+        "       has_more, needs_replay, cursor_schema_v "
         "FROM stage1_cursors WHERE thread_id=?",
         (thread_id,),
     ).fetchone()
@@ -364,14 +384,30 @@ def _get_stage1_cursor_info(conn: sqlite3.Connection, thread_id: str) -> dict[st
         return {
             "processed_item_count": 0,
             "processed_item_offset": 0,
+            "processed_raw_seq": -1,
+            "raw_seq_mode": 0,
             "has_more": False,
+            "needs_replay": False,
             "cursor_schema_v": 2,
         }
     return {
         "processed_item_count": max(0, int(row["processed_item_count"] or 0)),
         "processed_item_offset": max(0, int(row["processed_item_offset"] or 0)),
+        "processed_raw_seq": int(row["processed_raw_seq"]) if row["processed_raw_seq"] is not None else -1,
+        "raw_seq_mode": 1 if int(row["raw_seq_mode"] or 0) != 0 else 0,
         "has_more": bool(int(row["has_more"] or 0)),
+        "needs_replay": bool(int(row["needs_replay"] or 0)),
         "cursor_schema_v": int(row["cursor_schema_v"] or 0),
+    }
+
+
+def _get_stage1_cursor_info(conn: sqlite3.Connection, thread_id: str) -> dict[str, int | bool]:
+    detail = _get_stage1_cursor_detail(conn, thread_id)
+    return {
+        "processed_item_count": int(detail["processed_item_count"]),
+        "processed_item_offset": int(detail["processed_item_offset"]),
+        "has_more": bool(detail["has_more"]),
+        "cursor_schema_v": int(detail["cursor_schema_v"]),
     }
 
 
@@ -447,13 +483,15 @@ def _upsert_claimed_cursor_tx(
     conn: sqlite3.Connection, thread_id: str, wm_sec: int, wm_ms: int, ev_seq: int
 ) -> None:
     conn.execute(
-        "INSERT INTO stage1_cursors(thread_id,input_sec,input_ms,input_seq,cursor_schema_v) "
-        "VALUES(?,?,?,?,2) ON CONFLICT(thread_id) DO UPDATE SET "
+        "INSERT INTO stage1_cursors(thread_id,input_sec,input_ms,input_seq,cursor_schema_v,needs_replay) "
+        "VALUES(?,?,?,?,2,0) ON CONFLICT(thread_id) DO UPDATE SET "
         "input_sec=excluded.input_sec,input_ms=excluded.input_ms,input_seq=excluded.input_seq,"
-        "processed_item_count=CASE WHEN stage1_cursors.cursor_schema_v < 2 THEN 0 ELSE stage1_cursors.processed_item_count END,"
-        "processed_item_offset=CASE WHEN stage1_cursors.cursor_schema_v < 2 THEN 0 ELSE stage1_cursors.processed_item_offset END,"
-        "has_more=CASE WHEN stage1_cursors.cursor_schema_v < 2 THEN 1 ELSE stage1_cursors.has_more END,"
-        "cursor_schema_v=2",
+        "processed_item_count=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 0 ELSE stage1_cursors.processed_item_count END,"
+        "processed_item_offset=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 0 ELSE stage1_cursors.processed_item_offset END,"
+        "processed_raw_seq=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN -1 ELSE stage1_cursors.processed_raw_seq END,"
+        "raw_seq_mode=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 0 ELSE stage1_cursors.raw_seq_mode END,"
+        "has_more=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 1 ELSE stage1_cursors.has_more END,"
+        "cursor_schema_v=CASE WHEN stage1_cursors.needs_replay != 0 THEN stage1_cursors.cursor_schema_v ELSE 2 END",
         (thread_id, wm_sec, wm_ms, ev_seq),
     )
 
@@ -506,8 +544,10 @@ def claim_stage1(
         cur_has_more = bool(int(cur_row["has_more"] or 0)) if (cur_row is not None and "has_more" in cur_keys) else False
         cur_needs_replay = (
             cur_row is not None
-            and "cursor_schema_v" in cur_keys
-            and int(cur_row["cursor_schema_v"] or 0) < 2
+            and (
+                ("cursor_schema_v" in cur_keys and int(cur_row["cursor_schema_v"] or 0) < 2)
+                or ("needs_replay" in cur_keys and int(cur_row["needs_replay"] or 0) != 0)
+            )
         )
         if not force_clean_rebuild and has_success and not cur_has_more and not cur_needs_replay and (wm_ms, ev_seq) <= (prev_success_ms, prev_success_seq):
             return ("SkippedUpToDate", None)
@@ -583,20 +623,31 @@ def _update_stage1_cursor_tx(
     *,
     processed_item_count: int | None,
     processed_item_offset: int,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool,
     reset_cursor: bool,
 ) -> None:
     cur_row = conn.execute(
-        "SELECT last_success_sec, last_success_ms, last_success_seq, processed_item_count, processed_item_offset "
+        "SELECT last_success_sec, last_success_ms, last_success_seq, processed_item_count, "
+        "       processed_item_offset, processed_raw_seq, raw_seq_mode "
         "FROM stage1_cursors WHERE thread_id=?",
         (thread_id,),
     ).fetchone()
     item_cnt = max(0, int(processed_item_count)) if processed_item_count is not None else 0
     item_off = max(0, int(processed_item_offset))
+    r_seq = int(processed_raw_seq) if processed_raw_seq is not None else -1
+    r_mode = 1 if raw_seq_mode else 0
     if cur_row is not None and not reset_cursor:
-        old_tuple = (int(cur_row["processed_item_count"] or 0), int(cur_row["processed_item_offset"] or 0))
-        if (item_cnt, item_off) < old_tuple:
-            item_cnt, item_off = old_tuple
+        old_mode = 1 if int(cur_row["raw_seq_mode"] or 0) != 0 else 0
+        old_raw = int(cur_row["processed_raw_seq"]) if cur_row["processed_raw_seq"] is not None else -1
+        old_off = int(cur_row["processed_item_offset"] or 0)
+        old_cnt = int(cur_row["processed_item_count"] or 0)
+        if r_mode == 1 and old_mode == 1:
+            if (r_seq, item_off) < (old_raw, old_off):
+                r_seq, item_off = old_raw, old_off
+        elif r_mode == 0 and (item_cnt, item_off) < (old_cnt, old_off):
+            item_cnt, item_off = old_cnt, old_off
     if has_more:
         if cur_row is not None:
             succ_sec = int(cur_row["last_success_sec"] or 0)
@@ -609,14 +660,17 @@ def _update_stage1_cursor_tx(
     conn.execute(
         "INSERT INTO stage1_cursors(thread_id,input_sec,input_ms,input_seq,"
         "last_success_sec,last_success_ms,last_success_seq,"
-        "processed_item_count,processed_item_offset,has_more,cursor_schema_v) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,2) ON CONFLICT(thread_id) DO UPDATE SET "
+        "processed_item_count,processed_item_offset,processed_raw_seq,raw_seq_mode,has_more,needs_replay,cursor_schema_v) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,2) ON CONFLICT(thread_id) DO UPDATE SET "
         "input_sec=excluded.input_sec,input_ms=excluded.input_ms,input_seq=excluded.input_seq,"
         "last_success_sec=excluded.last_success_sec,last_success_ms=excluded.last_success_ms,"
         "last_success_seq=excluded.last_success_seq,"
         "processed_item_count=excluded.processed_item_count,"
         "processed_item_offset=excluded.processed_item_offset,"
+        "processed_raw_seq=excluded.processed_raw_seq,"
+        "raw_seq_mode=excluded.raw_seq_mode,"
         "has_more=excluded.has_more,"
+        "needs_replay=0,"
         "cursor_schema_v=2",
         (
             thread_id,
@@ -628,6 +682,8 @@ def _update_stage1_cursor_tx(
             succ_seq,
             item_cnt,
             item_off,
+            r_seq,
+            r_mode,
             1 if has_more else 0,
         ),
     )
@@ -646,6 +702,8 @@ def mark_stage1_succeeded(
     event_seq: int | None = None,
     processed_item_count: int | None = None,
     processed_item_offset: int = 0,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool = False,
     merge_existing: bool = True,
     reset_cursor: bool = False,
@@ -753,6 +811,8 @@ def mark_stage1_succeeded(
             ev_seq,
             processed_item_count=processed_item_count,
             processed_item_offset=processed_item_offset,
+            processed_raw_seq=processed_raw_seq,
+            raw_seq_mode=raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
@@ -772,6 +832,8 @@ def mark_stage1_window_no_new_output(
     event_seq: int | None = None,
     processed_item_count: int | None = None,
     processed_item_offset: int = 0,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool = False,
     reset_cursor: bool = False,
     evidence_hook=None,
@@ -804,6 +866,8 @@ def mark_stage1_window_no_new_output(
             ev_seq,
             processed_item_count=processed_item_count,
             processed_item_offset=processed_item_offset,
+            processed_raw_seq=processed_raw_seq,
+            raw_seq_mode=raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
@@ -827,6 +891,8 @@ def mark_stage1_succeeded_no_output(
     event_seq: int | None = None,
     processed_item_count: int | None = None,
     processed_item_offset: int = 0,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool = False,
     reset_cursor: bool = False,
     evidence_hook=None,
@@ -883,6 +949,8 @@ def mark_stage1_succeeded_no_output(
             ev_seq,
             processed_item_count=processed_item_count,
             processed_item_offset=processed_item_offset,
+            processed_raw_seq=processed_raw_seq,
+            raw_seq_mode=raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
@@ -983,9 +1051,18 @@ def _get_delete_tombstone_threads(conn: sqlite3.Connection) -> list[str]:
     return []
 
 
+def _get_fact_rebuild_ver(conn: sqlite3.Connection) -> int:
+    raw = get_rv_meta(conn, "phase2_fact_rebuild_ver", "0")
+    try:
+        return max(0, int(raw))
+    except (ValueError, TypeError):
+        return 0
+
+
 def claim_phase2_ex(conn, lease: int = 3600) -> tuple[str | None, int, str]:
     now = int(time.time())
     has_delete_tombstone = bool(get_rv_meta(conn, "phase2_needs_rebuild_after_delete", ""))
+    has_fact_rebuild = _get_fact_rebuild_ver(conn) > 0
     with tx(conn):
         job = conn.execute("SELECT * FROM jobs WHERE kind=? AND job_key=?", (PHASE2, PHASE2_KEY)).fetchone()
         if job is None:
@@ -1013,7 +1090,12 @@ def claim_phase2_ex(conn, lease: int = 3600) -> tuple[str | None, int, str]:
         if not has_delete_tombstone:
             if job["retry_at"] and job["retry_at"] > now:
                 return (None, effective_wm, "retry_backoff")
-            if job["last_error"] is None and job["finished_at"] and job["finished_at"] > now - _effective_phase2_cooldown(conn):
+            if (
+                not has_fact_rebuild
+                and job["last_error"] is None
+                and job["finished_at"]
+                and job["finished_at"] > now - _effective_phase2_cooldown(conn)
+            ):
                 reason = "cooldown_deferred" if has_newer_work else "nothing_pending"
                 return (None, effective_wm, reason)
         token = str(uuid.uuid4())
@@ -2034,12 +2116,21 @@ def _persist_evidence_and_facts_tx(
     fact_claims: list[dict],
     *,
     now_ms: int,
+    defer_activation: bool = False,
 ) -> dict[str, Any]:
     """Persist raw evidence_spans and apply 7-gate fact governance within caller's active tx (RV-024)."""
     empty_effects: dict[str, list[dict[str, Any]]] = {"retracted": [], "superseded": []}
+    verified_spans: list[dict[str, Any]] = []
     if not _has_table(conn, "evidence_spans") and not _has_table(conn, "verified_facts"):
-        return {"spans": 0, "facts_accepted": 0, "facts_rejected": 0, "effects": empty_effects}
+        return {
+            "spans": 0,
+            "facts_accepted": 0,
+            "facts_rejected": 0,
+            "effects": empty_effects,
+            "verified_spans": verified_spans,
+        }
     span_count = 0
+    span_state = "quarantined" if defer_activation else "active"
     if _has_table(conn, "evidence_spans"):
         for it in (items or []):
             if not isinstance(it, dict):
@@ -2064,10 +2155,18 @@ def _persist_evidence_and_facts_tx(
             cur = conn.execute(
                 "INSERT OR IGNORE INTO evidence_spans("
                 "  dedupe_key, scope_key, session_id, seq, role, ts_ms, text, content_hash, state"
-                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'active')",
-                (dedupe, scope_key, tid, seq_val, role, ts_val, txt[:8000], chash),
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (dedupe, scope_key, tid, seq_val, role, ts_val, txt[:8000], chash, span_state),
             )
             span_count += int(cur.rowcount or 0)
+            verified_spans.append({
+                "dedupe_key": dedupe,
+                "scope_key": scope_key,
+                "session_id": tid,
+                "seq": seq_val,
+                "role": role,
+                "content_hash": chash,
+            })
     fg_res: dict[str, Any] = {"accepted": 0, "rejected": 0, "effects": empty_effects}
     if fact_claims and _has_table(conn, "verified_facts"):
         fg_res = fg_mod.apply_fact_claims(conn, scope_key, tid, fact_claims, items, now_ms=now_ms)
@@ -2076,6 +2175,7 @@ def _persist_evidence_and_facts_tx(
         "facts_accepted": int(fg_res["accepted"]),
         "facts_rejected": int(fg_res["rejected"]),
         "effects": fg_res.get("effects") or empty_effects,
+        "verified_spans": verified_spans,
     }
 
 
@@ -2104,6 +2204,7 @@ def _extract_ex(
     watermark_ms: int | None = None,
     event_seq: int | None = None,
     force_clean_rebuild: bool = False,
+    defer_evidence_activation: bool = False,
 ) -> dict[str, object]:
     """抽取内核：校验配置 → claim → 连续逐窗抽取 → 调模型 → 单事务落库。"""
     validate_endpoint_config(cfg)
@@ -2126,6 +2227,7 @@ def _extract_ex(
             "output_gen": None,
             "needs_sync": False,
             "fact_effects": {"retracted": [], "superseded": []},
+            "verified_spans": [],
         }
 
     v2 = cfg.version == "v2"
@@ -2133,12 +2235,46 @@ def _extract_ex(
     system = (tpl_root / ("stage_one_system_v2.md" if v2 else "stage_one_system.md")).read_text(encoding="utf-8")
     tpl = (tpl_root / ("stage_one_input_v2.md" if v2 else "stage_one_input.md")).read_text(encoding="utf-8")
 
+    use_raw_seq = any(_item_raw_seq(it) is not None for it in items)
+    detail = _get_stage1_cursor_detail(conn, tid)
     if force_clean_rebuild:
-        prev_count, prev_offset, prev_has_more = 0, 0, False
+        prev_count, prev_offset = 0, 0
         reset_cursor = True
         is_continuation = False
+    elif detail["needs_replay"] or int(detail["cursor_schema_v"]) < 2:
+        prev_count, prev_offset = 0, 0
+        reset_cursor = True
+        is_continuation = True
+    elif use_raw_seq and int(detail["raw_seq_mode"]) == 1:
+        last_raw = int(detail["processed_raw_seq"])
+        off = int(detail["processed_item_offset"])
+        if off > 0:
+            found_idx = None
+            for idx_i, it_i in enumerate(items):
+                rs_i = _item_raw_seq(it_i)
+                if rs_i == last_raw:
+                    found_idx = idx_i
+                    break
+            if found_idx is not None:
+                prev_count, prev_offset = found_idx, off
+            else:
+                prev_count = next(
+                    (idx_i for idx_i, it_i in enumerate(items) if (_item_raw_seq(it_i) or -1) > last_raw),
+                    len(items),
+                )
+                prev_offset = 0
+        else:
+            prev_count = next(
+                (idx_i for idx_i, it_i in enumerate(items) if (_item_raw_seq(it_i) or -1) > last_raw),
+                len(items),
+            )
+            prev_offset = 0
+        reset_cursor = False
+        is_continuation = last_raw >= 0 or off > 0 or bool(detail["has_more"])
     else:
-        prev_count, prev_offset, prev_has_more = _get_stage1_cursor(conn, tid)
+        prev_count = int(detail["processed_item_count"])
+        prev_offset = int(detail["processed_item_offset"])
+        prev_has_more = bool(detail["has_more"])
         reset_cursor = prev_count > len(items)
         if reset_cursor:
             prev_count, prev_offset = 0, 0
@@ -2150,6 +2286,21 @@ def _extract_ex(
         start_index=prev_count,
         start_offset=prev_offset,
     )
+    if use_raw_seq:
+        next_raw_seq_mode = 1
+        if next_off > 0 and next_idx < len(items):
+            next_raw_seq = _item_raw_seq(items[next_idx])
+            if next_raw_seq is None:
+                next_raw_seq = int(detail["processed_raw_seq"]) if not reset_cursor else -1
+        elif next_idx > 0:
+            seen_seqs = [_item_raw_seq(items[j]) for j in range(next_idx)]
+            valid_seqs = [s for s in seen_seqs if s is not None]
+            next_raw_seq = max(valid_seqs) if valid_seqs else (int(detail["processed_raw_seq"]) if not reset_cursor else -1)
+        else:
+            next_raw_seq = int(detail["processed_raw_seq"]) if not reset_cursor else -1
+    else:
+        next_raw_seq_mode = 0
+        next_raw_seq = -1
     if not contents:
         if is_continuation:
             mark_stage1_window_no_new_output(
@@ -2161,6 +2312,8 @@ def _extract_ex(
                 event_seq=ev_seq,
                 processed_item_count=next_idx,
                 processed_item_offset=next_off,
+                processed_raw_seq=next_raw_seq,
+                raw_seq_mode=next_raw_seq_mode,
                 has_more=has_more,
                 reset_cursor=reset_cursor,
             )
@@ -2172,6 +2325,7 @@ def _extract_ex(
                 "output_gen": None,
                 "needs_sync": False,
                 "fact_effects": {"retracted": [], "superseded": []},
+                "verified_spans": [],
             }
         mark_stage1_succeeded_no_output(
             conn,
@@ -2182,6 +2336,8 @@ def _extract_ex(
             event_seq=ev_seq,
             processed_item_count=next_idx,
             processed_item_offset=next_off,
+            processed_raw_seq=next_raw_seq,
+            raw_seq_mode=next_raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
@@ -2193,6 +2349,7 @@ def _extract_ex(
             "output_gen": None,
             "needs_sync": False,
             "fact_effects": {"retracted": [], "superseded": []},
+            "verified_spans": [],
         }
 
     user = (
@@ -2220,9 +2377,10 @@ def _extract_ex(
         eff_scope = get_rv_meta(conn, "scope_key", "")
         now_ms = int(time.time() * 1000)
         captured_effects: dict[str, list[dict[str, Any]]] = {"retracted": [], "superseded": []}
+        captured_spans: list[dict[str, Any]] = []
 
         def _ev_hook(tx_conn: sqlite3.Connection) -> None:
-            nonlocal captured_effects
+            nonlocal captured_effects, captured_spans
             if v2 and not is_session_denied(tx_conn, tid):
                 ev_res = _persist_evidence_and_facts_tx(
                     tx_conn,
@@ -2231,8 +2389,10 @@ def _extract_ex(
                     window_items,
                     fact_claims,
                     now_ms=now_ms,
+                    defer_activation=defer_evidence_activation,
                 )
                 captured_effects = ev_res.get("effects") or {"retracted": [], "superseded": []}
+                captured_spans = ev_res.get("verified_spans") or []
 
         if (not v2 and raw_memory == "") or summary == "":
             # RV-025: persist valid claims/evidence atomically inside the same tx even when rollout_summary is empty!
@@ -2247,6 +2407,8 @@ def _extract_ex(
                     event_seq=ev_seq,
                     processed_item_count=next_idx,
                     processed_item_offset=next_off,
+                    processed_raw_seq=next_raw_seq,
+                    raw_seq_mode=next_raw_seq_mode,
                     has_more=has_more,
                     reset_cursor=reset_cursor,
                     evidence_hook=ev_cb,
@@ -2261,6 +2423,8 @@ def _extract_ex(
                     event_seq=ev_seq,
                     processed_item_count=next_idx,
                     processed_item_offset=next_off,
+                    processed_raw_seq=next_raw_seq,
+                    raw_seq_mode=next_raw_seq_mode,
                     has_more=has_more,
                     reset_cursor=reset_cursor,
                     evidence_hook=ev_cb,
@@ -2273,6 +2437,7 @@ def _extract_ex(
                 "output_gen": None,
                 "needs_sync": False,
                 "fact_effects": captured_effects,
+                "verified_spans": captured_spans,
             }
         # RV-024: single transaction covers job done + stage1_outputs + cursor + evidence_spans + verified_facts.
         out_gen, out_needs_sync = mark_stage1_succeeded(
@@ -2287,6 +2452,8 @@ def _extract_ex(
             event_seq=ev_seq,
             processed_item_count=next_idx,
             processed_item_offset=next_off,
+            processed_raw_seq=next_raw_seq,
+            raw_seq_mode=next_raw_seq_mode,
             has_more=has_more,
             merge_existing=is_continuation and not force_clean_rebuild,
             reset_cursor=reset_cursor,
@@ -2303,6 +2470,7 @@ def _extract_ex(
             "output_gen": out_gen,
             "needs_sync": out_needs_sync,
             "fact_effects": captured_effects,
+            "verified_spans": captured_spans,
         }
     except ConfigError:
         raise
@@ -2612,6 +2780,7 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                 baseline_mod.ensure_baseline(root)
                 tombstone_tids = _get_delete_tombstone_threads(conn)
                 has_delete_tombstone = bool(get_rv_meta(conn, "phase2_needs_rebuild_after_delete", ""))
+                claimed_fact_ver = _get_fact_rebuild_ver(conn)
                 rows = select_phase2_inputs(conn, cfg)
                 if any("needs_sync" in r.keys() and int(r["needs_sync"] or 0) == 1 for r in rows):
                     _sync_state_and_clear_flags(cfg, conn)
@@ -2627,7 +2796,7 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                 ok, why = validate_artifacts(cfg)
                 print(f"[phase2] inputs={len(rows)} diff_changes={len(diff.changes)} artifacts={why}")
 
-                if not diff.has_changes and ok and not has_delete_tombstone:
+                if not diff.has_changes and ok and not has_delete_tombstone and claimed_fact_ver <= 0:
                     completed = max([watermark] + [r["source_updated_at"] for r in rows])
                     mark_phase2_succeeded(
                         conn,
@@ -2658,10 +2827,29 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                     if has_delete_tombstone
                     else []
                 )
+                fact_notice: list[str] = []
+                if claimed_fact_ver > 0 and _has_table(conn, "verified_facts"):
+                    vf_active = conn.execute(
+                        "SELECT subject_display, attribute_norm, value_text FROM verified_facts "
+                        "WHERE status='verified' ORDER BY updated_at_ms DESC LIMIT 40"
+                    ).fetchall()
+                    vf_inval = conn.execute(
+                        "SELECT subject_display, attribute_norm, value_text, status FROM verified_facts "
+                        "WHERE status IN ('revoked', 'retracted', 'superseded') ORDER BY updated_at_ms DESC LIMIT 40"
+                    ).fetchall()
+                    if vf_active or vf_inval:
+                        fact_notice.append("## 已校验事实状态更新")
+                        fact_notice.append("以下事实刚刚发生撤回或更正；请重新生成 memory_summary.md，保留有效事实并移除已撤回/被替代的旧值：")
+                        for vr in vf_active:
+                            fact_notice.append(f"- [有效] {vr['subject_display']} {vr['attribute_norm']} = {vr['value_text']}")
+                        for vr in vf_inval:
+                            fact_notice.append(f"- [{vr['status']}] {vr['subject_display']} {vr['attribute_norm']} = {vr['value_text']}")
+                        fact_notice.append("")
                 goal = "\n".join([
                     f"记忆库根目录: {root}",
                     "",
                     *delete_notice,
+                    *fact_notice,
                     "## 现有 memory_summary.md",
                     current_summary,
                     "## 工作区 diff",
@@ -2710,6 +2898,7 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                     [(r["thread_id"], r["source_updated_at"]) for r in rows],
                 )
                 with tx(conn):
+                    pub_epoch: int | None = None
                     if _has_table(conn, "l2_publications"):
                         cur_pub = conn.execute(
                             "INSERT INTO l2_publications(pub_digest, created_at_ms) VALUES(?, ?)",
@@ -2729,11 +2918,21 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                                     "WHERE thread_id=? AND removed_pub_epoch IS NULL",
                                     (pub_epoch, dead_tid),
                                 )
+                    cur_fact_ver = _get_fact_rebuild_ver(conn)
+                    if claimed_fact_ver > 0 and cur_fact_ver == claimed_fact_ver:
+                        conn.execute("DELETE FROM rv_meta WHERE key='phase2_fact_rebuild_ver'")
+                        if pub_epoch is not None and _has_table(conn, "l2_source_lineage"):
                             conn.execute(
                                 "UPDATE l2_source_lineage SET removed_pub_epoch=? "
                                 "WHERE thread_id='__fact_retraction__' AND removed_pub_epoch IS NULL",
                                 (pub_epoch,),
                             )
+                    elif cur_fact_ver == 0 and pub_epoch is not None and _has_table(conn, "l2_source_lineage"):
+                        conn.execute(
+                            "UPDATE l2_source_lineage SET removed_pub_epoch=? "
+                            "WHERE thread_id='__fact_retraction__' AND removed_pub_epoch IS NULL",
+                            (pub_epoch,),
+                        )
                     if has_delete_tombstone:
                         conn.execute("DELETE FROM rv_meta WHERE key='phase2_needs_rebuild_after_delete'")
                 print(

@@ -38,6 +38,113 @@ _FP_TECH_RE = re.compile(r"[@A-Za-z0-9][A-Za-z0-9_./:+=-]{4,63}")
 _FP_CJK_RE = re.compile(r"[\u4e00-\u9fff]{3,16}")
 
 
+def _normalize_seq_ranges(ranges) -> list[list[int | None]]:
+    if not isinstance(ranges, list):
+        return []
+    out: list[list[int | None]] = []
+    for entry in ranges:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 1:
+            continue
+        lo = entry[0]
+        if not isinstance(lo, int) or isinstance(lo, bool) or lo < 0:
+            continue
+        hi = entry[1] if len(entry) > 1 else None
+        if hi is None:
+            out.append([lo, None])
+        elif isinstance(hi, int) and not isinstance(hi, bool) and hi >= lo:
+            out.append([lo, hi])
+    return _union_seq_ranges(out, [])
+
+
+def _union_seq_ranges(
+    a: list[list[int | None]], b: list[list[int | None]]
+) -> list[list[int | None]]:
+    combined = [r for r in (a or []) + (b or []) if isinstance(r, list) and len(r) == 2]
+    if not combined:
+        return []
+    combined.sort(key=lambda r: (int(r[0]), 0 if r[1] is not None else 1, int(r[1]) if r[1] is not None else 0))
+    merged: list[list[int | None]] = [[int(combined[0][0]), combined[0][1]]]
+    for lo_raw, hi_raw in combined[1:]:
+        lo = int(lo_raw)
+        cur_lo, cur_hi = merged[-1]
+        if cur_hi is None:
+            continue
+        if lo <= int(cur_hi) + 1:
+            if hi_raw is None:
+                merged[-1][1] = None
+            elif int(hi_raw) > int(cur_hi):
+                merged[-1][1] = int(hi_raw)
+        else:
+            merged.append([lo, hi_raw])
+    return merged
+
+
+def _seal_seq_ranges(
+    ranges: list[list[int | None]],
+    seal_pairs: list | None = None,
+    *,
+    seal_open_at: int | None = None,
+) -> list[list[int | None]]:
+    if not ranges:
+        return []
+    norm_seals: list[tuple[int, int]] = []
+    if isinstance(seal_pairs, list):
+        for p in seal_pairs:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                continue
+            s_lo, s_hi = p[0], p[1]
+            if (
+                isinstance(s_lo, int) and not isinstance(s_lo, bool)
+                and isinstance(s_hi, int) and not isinstance(s_hi, bool)
+                and s_hi >= s_lo
+            ):
+                norm_seals.append((s_lo, s_hi))
+    out: list[list[int | None]] = []
+    for r_lo, r_hi in ranges:
+        if r_hi is not None:
+            out.append([r_lo, r_hi])
+            continue
+        matched_hi: int | None = None
+        for s_lo, s_hi in norm_seals:
+            if s_lo == r_lo or (s_lo <= r_lo <= s_hi):
+                if matched_hi is None or s_hi > matched_hi:
+                    matched_hi = s_hi
+        if matched_hi is None and seal_open_at is not None and seal_open_at >= r_lo:
+            matched_hi = int(seal_open_at)
+        out.append([r_lo, matched_hi])
+    return _union_seq_ranges(out, [])
+
+
+def _load_exclude_ranges(conn, tid: str) -> list[list[int | None]]:
+    raw = core.get_rv_meta(conn, f"taint_exclude_ranges:{tid}", "")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return _normalize_seq_ranges(parsed)
+    except (ValueError, TypeError):
+        return []
+
+
+def _load_verified_spans(conn, tid: str) -> list[dict]:
+    raw = core.get_rv_meta(conn, f"clean_rebuild_verified_spans:{tid}", "")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def _merge_verified_spans(prior: list[dict], incoming: list[dict]) -> list[dict]:
+    by_key: dict[str, dict] = {}
+    for entry in (prior or []) + (incoming or []):
+        if isinstance(entry, dict) and entry.get("dedupe_key"):
+            by_key[str(entry["dedupe_key"])] = entry
+    return list(by_key.values())
+
+
 def _is_strong_fp_token(tok: str) -> bool:
     if len(tok) >= 6 and any(ch.isdigit() or ch in "_-:+./=@" for ch in tok):
         return True
@@ -180,21 +287,32 @@ class MemoryEngine:
             ).fetchone()
             is_quarantined = qr is not None and int(qr["taint_reextract_pending"] or 0) != 0
         rebuild_started_key = f"clean_rebuild_started:{tid}"
+        verified_spans_key = f"clean_rebuild_verified_spans:{tid}"
         exclude_key = f"taint_exclude_ranges:{tid}"
-        persisted_excl = core.get_rv_meta(self.conn, exclude_key, "")
-        if not payload.get("exclude_seq_ranges") and persisted_excl:
-            try:
-                parsed_excl = json.loads(persisted_excl)
-                if isinstance(parsed_excl, list) and parsed_excl:
-                    items = [
-                        it for it in items
-                        if not adapter_mod._seq_in_ranges(
-                            it.get("seq") if isinstance(it.get("seq"), int) and not isinstance(it.get("seq"), bool) else None,
-                            parsed_excl,
-                        ) or (it.get("type") == "message" and it.get("role") == "user")
-                    ]
-            except (ValueError, TypeError):
-                pass
+        persisted_excl = _load_exclude_ranges(self.conn, tid)
+        sealed_pairs = payload.get("sealed_exclude_ranges")
+        seal_open_at = payload.get("seal_open_ranges_at")
+        after_seal = _seal_seq_ranges(
+            persisted_excl,
+            sealed_pairs if isinstance(sealed_pairs, list) else None,
+            seal_open_at=seal_open_at if isinstance(seal_open_at, int) and not isinstance(seal_open_at, bool) else None,
+        )
+        incoming_excl = _normalize_seq_ranges(payload.get("exclude_seq_ranges"))
+        effective_excl = _union_seq_ranges(after_seal, incoming_excl)
+        if effective_excl != persisted_excl:
+            with core.tx(self.conn):
+                if effective_excl:
+                    core.set_rv_meta(self.conn, exclude_key, json.dumps(effective_excl))
+                else:
+                    self.conn.execute("DELETE FROM rv_meta WHERE key=?", (exclude_key,))
+        if effective_excl:
+            items = [
+                it for it in items
+                if not adapter_mod._seq_in_ranges(
+                    it.get("seq") if isinstance(it.get("seq"), int) and not isinstance(it.get("seq"), bool) else None,
+                    effective_excl,
+                ) or (it.get("type") == "message" and it.get("role") == "user")
+            ]
         force_clean_rebuild = bool(is_quarantined and not core.get_rv_meta(self.conn, rebuild_started_key, ""))
 
         try:
@@ -209,6 +327,7 @@ class MemoryEngine:
                 watermark_ms=wm_ms,
                 event_seq=ev_seq,
                 force_clean_rebuild=force_clean_rebuild,
+                defer_evidence_activation=is_quarantined,
             )
         except core.ConfigError:
             raise
@@ -228,6 +347,7 @@ class MemoryEngine:
         cursor_schema_v = int(ext["cursor_schema_v"])
         output_gen = ext["output_gen"]
         fact_effects = ext.get("fact_effects") or {"retracted": [], "superseded": []}
+        window_verified_spans = ext.get("verified_spans") or []
 
         if outcome == "Claimed":
             core.update_state_and_sync(
@@ -244,14 +364,37 @@ class MemoryEngine:
                 if "scope_key" in out_cols and self.scope_key:
                     sets.append("scope_key=?")
                     vals.append(self.scope_key)
-                if "taint_reextract_pending" in out_cols and is_quarantined:
+                if is_quarantined:
+                    prior_spans = _load_verified_spans(self.conn, tid)
+                    merged_spans = _merge_verified_spans(prior_spans, window_verified_spans)
                     if not has_more:
-                        # RV-005: lift quarantine ONLY on final complete clean generation.
-                        sets.append("taint_reextract_pending=0")
+                        # RV-005 / #6: activate ONLY quarantined spans verified during this rebuild on final batch.
+                        if core._has_table(self.conn, "evidence_spans"):
+                            for sp in merged_spans:
+                                seq_v = sp.get("seq")
+                                self.conn.execute(
+                                    "UPDATE evidence_spans SET state='active' "
+                                    "WHERE dedupe_key=? AND scope_key=? AND session_id=? "
+                                    "AND ((seq IS NULL AND ? IS NULL) OR seq=?) "
+                                    "AND role=? AND content_hash=? AND state='quarantined'",
+                                    (
+                                        str(sp["dedupe_key"]),
+                                        str(sp.get("scope_key") or ""),
+                                        str(sp["session_id"]),
+                                        seq_v,
+                                        seq_v,
+                                        str(sp["role"]),
+                                        str(sp["content_hash"]),
+                                    ),
+                                )
+                        if "taint_reextract_pending" in out_cols:
+                            sets.append("taint_reextract_pending=0")
+                        # Keep taint_exclude_ranges:{tid} permanently; clear only temporary rebuild state (#1).
                         self.conn.execute("DELETE FROM rv_meta WHERE key=?", (rebuild_started_key,))
-                        self.conn.execute("DELETE FROM rv_meta WHERE key=?", (exclude_key,))
+                        self.conn.execute("DELETE FROM rv_meta WHERE key=?", (verified_spans_key,))
                     else:
                         core.set_rv_meta(self.conn, rebuild_started_key, "1")
+                        core.set_rv_meta(self.conn, verified_spans_key, json.dumps(merged_spans))
                 if sets:
                     vals.append(tid)
                     self.conn.execute(f"UPDATE stage1_outputs SET {', '.join(sets)} WHERE thread_id=?", vals)
@@ -261,7 +404,7 @@ class MemoryEngine:
             has_fact_inval = bool(
                 fact_effects.get("retracted") or fact_effects.get("superseded")
             )
-            if has_fact_inval and self.get_l2_meta().get("pub_epoch", 0) > 0:
+            if has_fact_inval and (self.get_l2_meta().get("pub_epoch", 0) > 0 or core.summary_has_content(self.cfg)):
                 with core.tx(self.conn):
                     if core._has_table(self.conn, "l2_source_lineage"):
                         self.conn.execute(
@@ -269,6 +412,12 @@ class MemoryEngine:
                             "VALUES('__fact_retraction__', 1, NULL) "
                             "ON CONFLICT(thread_id) DO UPDATE SET removed_pub_epoch=NULL"
                         )
+                    raw_ver = core.get_rv_meta(self.conn, "phase2_fact_rebuild_ver", "0")
+                    try:
+                        next_ver = int(raw_ver) + 1
+                    except ValueError:
+                        next_ver = 1
+                    core.set_rv_meta(self.conn, "phase2_fact_rebuild_ver", str(next_ver))
                     core.enqueue_phase2(self.conn, int(time.time()))
                 summary_path = self.cfg.root / "memory_summary.md"
                 if summary_path.parent.is_dir():
@@ -575,8 +724,11 @@ class MemoryEngine:
                 if core._has_table(self.conn, "jobs"):
                     self.conn.execute("DELETE FROM jobs WHERE kind=? AND job_key=?", (core.STAGE1, tid))
                 self.conn.execute("DELETE FROM rv_meta WHERE key=?", (f"clean_rebuild_started:{tid}",))
+                self.conn.execute("DELETE FROM rv_meta WHERE key=?", (f"clean_rebuild_verified_spans:{tid}",))
                 if isinstance(exclude_seq_ranges, list) and exclude_seq_ranges:
-                    core.set_rv_meta(self.conn, f"taint_exclude_ranges:{tid}", json.dumps(exclude_seq_ranges))
+                    merged_excl = _union_seq_ranges(_load_exclude_ranges(self.conn, tid), _normalize_seq_ranges(exclude_seq_ranges))
+                    if merged_excl:
+                        core.set_rv_meta(self.conn, f"taint_exclude_ranges:{tid}", json.dumps(merged_excl))
                 # RV-006: immediately hide old evidence & facts during re-extraction.
                 if core._has_table(self.conn, "evidence_spans"):
                     self.conn.execute(
@@ -606,6 +758,29 @@ class MemoryEngine:
             "sidecar_errors": sidecar_errors or None,
             "index_error": cat_info.get("index_error"),
         }
+
+    def seal_taint_exclude_ranges(
+        self,
+        thread_id: str,
+        seal_ranges: list | None = None,
+        *,
+        seal_open_at: int | None = None,
+    ) -> dict:
+        """Close persisted open [lo, null] exclusion ranges once confirmed removal boundary is known (#1)."""
+        self._require_writable()
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return {"ok": False, "ranges": []}
+        exclude_key = f"taint_exclude_ranges:{tid}"
+        with core.tx(self.conn):
+            existing = _load_exclude_ranges(self.conn, tid)
+            sealed = _seal_seq_ranges(existing, seal_ranges, seal_open_at=seal_open_at)
+            if sealed != existing:
+                if sealed:
+                    core.set_rv_meta(self.conn, exclude_key, json.dumps(sealed))
+                else:
+                    self.conn.execute("DELETE FROM rv_meta WHERE key=?", (exclude_key,))
+        return {"ok": True, "thread_id": tid, "ranges": sealed, "changed": sealed != existing}
 
     def delete_session(
         self,
@@ -652,6 +827,7 @@ class MemoryEngine:
             if core._has_table(self.conn, "jobs"):
                 self.conn.execute("DELETE FROM jobs WHERE job_key=?", (tid,))
             self.conn.execute("DELETE FROM rv_meta WHERE key=?", (f"clean_rebuild_started:{tid}",))
+            self.conn.execute("DELETE FROM rv_meta WHERE key=?", (f"clean_rebuild_verified_spans:{tid}",))
             self.conn.execute("DELETE FROM rv_meta WHERE key=?", (f"taint_exclude_ranges:{tid}",))
             if core._has_table(self.conn, "verified_facts"):
                 self.conn.execute(

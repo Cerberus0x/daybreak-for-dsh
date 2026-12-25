@@ -12,6 +12,7 @@ import {
   createReverieRecent,
   resolveScopeKey,
   sanitizeUntrustedMemoryText,
+  scopeKeyForWorkspacePath,
 } from '../src/server/reverie-recent.js'
 import { loadSettings, saveSettings } from '../src/server/settings.js'
 
@@ -684,4 +685,390 @@ test('startup race: migration waits for workspaceRegistry and /state exposes L1 
     else process.env.DSH_HOME = prevHome
     rmSync(tempHome, { recursive: true, force: true })
   }
+})
+
+test('PR2-3: compaction checkpoint preserves original scope_key per profile delivery and deduplicates by (scope_key, kind, source_ref)', () => {
+  const work = mkdtempSync(join(tmpdir(), 'rv-pr2-3-'))
+  const rr = createReverieRecent({ nextRootDir: work })
+  const wsA = 'ws_aaaa0000aaaa0000'
+  const wsB = 'ws_bbbb0000bbbb0000'
+  const wsC = 'ws_cccc0000cccc0000'
+  try {
+    // Direct checkpointSeq path
+    rr.recordDelivery({ scopeKey: wsA, targetSessionId: 'B-direct', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 10 })
+    rr.recordDelivery({ scopeKey: wsC, targetSessionId: 'B-direct', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 10 })
+    rr.recordDelivery({ scopeKey: wsA, targetSessionId: 'B-direct', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 10 })
+    rr.onCompactionSummary({ sessionId: 'B-direct', scopeKey: wsB, shadowedSeqs: [10], checkpointSeq: 12 })
+
+    // 2-event compaction path
+    rr.recordDelivery({ scopeKey: wsA, targetSessionId: 'B-two', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 10 })
+    rr.recordDelivery({ scopeKey: wsC, targetSessionId: 'B-two', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 10 })
+    rr.recordDelivery({ scopeKey: wsA, targetSessionId: 'B-two', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 10 })
+    rr.onCompactionSummary({ sessionId: 'B-two', scopeKey: wsB, shadowedSeqs: [10], summarySeq: 11 })
+    rr.onCompactionCheckpoint({ sessionId: 'B-two', scopeKey: wsB, checkpointSeq: 12, sourceEventSeqs: [11] })
+
+    // Independent C-only node at seq=15 on B-direct
+    rr.recordDelivery({ scopeKey: wsC, targetSessionId: 'B-direct', deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: 15 })
+
+    const db = new DatabaseSync(join(work, 'control.sqlite'), { readOnly: true })
+    try {
+      for (const sid of ['B-direct', 'B-two']) {
+        const rows = db
+          .prepare(
+            "SELECT scope_key, delivery_kind, source_ref FROM turn_deliveries WHERE target_session_id = ? AND inject_seq = 12 AND evict_seq IS NULL ORDER BY scope_key ASC",
+          )
+          .all(sid)
+        assert.deepEqual(
+          rows.map((r) => [r.scope_key, r.delivery_kind, r.source_ref]),
+          [
+            [wsA, 'compact_inherited_profile', 'l2:7'],
+            [wsC, 'compact_inherited_profile', 'l2:7'],
+          ],
+          `${sid}: checkpoint must keep exact A and C scopes with zero misattribution to B`,
+        )
+      }
+    } finally {
+      db.close()
+    }
+
+    // Invalidating only A's epoch 7 sweeps checkpoint 12 while keeping independent C node 15.
+    const taintedA = [{ thread_id: 'a-src', first_pub_epoch: 1, removed_pub_epoch: 8 }]
+    const sweepSeqs = rr.getSeqsToSweepForSession('B-direct', {
+      deniedIds: new Set(),
+      taintedL2Lineage: taintedA,
+      scopeKey: wsA,
+    })
+    assert.deepEqual(sweepSeqs, [12], 'must sweep checkpoint 12 tied to A without touching C node 15')
+  } finally {
+    rr.close()
+    rmSync(work, { recursive: true, force: true })
+  }
+})
+
+test('PR2-2: cross-project deletion rebuilds in recipient DB (A->B->C), preserves B_ONLY, never pollutes A, and retries against B', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2-2-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  const wsCDir = join(tempHome, 'proj-c')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  mkdirSync(wsCDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  const wsC = scopeKeyForWorkspacePath(wsCDir)
+
+  const seedDb = (skey, rows) => {
+    const scDir = join(nextRoot, 'scopes', skey)
+    mkdirSync(join(scDir, 'memories_v2', 'rollout_summaries'), { recursive: true })
+    const db = new DatabaseSync(join(scDir, 'memories_v2_1.sqlite'))
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS stage1_outputs(
+          thread_id TEXT PRIMARY KEY, source_updated_at INTEGER NOT NULL,
+          raw_memory TEXT NOT NULL, rollout_summary TEXT NOT NULL, rollout_slug TEXT,
+          generated_at INTEGER NOT NULL, usage_count INTEGER, last_usage INTEGER,
+          selected_for_phase2 INTEGER NOT NULL DEFAULT 0,
+          selected_for_phase2_source_updated_at INTEGER,
+          needs_sync INTEGER NOT NULL DEFAULT 0, sync_cwd TEXT NOT NULL DEFAULT '',
+          sync_rollout_path TEXT NOT NULL DEFAULT '', output_gen INTEGER NOT NULL DEFAULT 1,
+          retention_state TEXT NOT NULL DEFAULT 'active', scope_key TEXT NOT NULL DEFAULT '',
+          archived_at INTEGER, taint_reextract_pending INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS thread_state(thread_id TEXT PRIMARY KEY, memory_mode TEXT NOT NULL DEFAULT 'enabled');
+        CREATE TABLE IF NOT EXISTS l2_publications(pub_epoch INTEGER PRIMARY KEY AUTOINCREMENT, pub_digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS l2_source_lineage(thread_id TEXT PRIMARY KEY, first_pub_epoch INTEGER NOT NULL, removed_pub_epoch INTEGER);
+        CREATE TABLE IF NOT EXISTS rv_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS rv_deny(kind TEXT NOT NULL, target_id TEXT NOT NULL, denied_at_ms INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT 'user_delete', PRIMARY KEY(kind, target_id));
+      `)
+      const now = Math.floor(Date.now() / 1000)
+      for (const r of rows) {
+        db.prepare(
+          'INSERT INTO stage1_outputs(thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at, scope_key) VALUES(?,?,?,?,?,?,?)',
+        ).run(r.id, now, '', r.summary, r.slug, now, skey)
+        db.prepare('INSERT INTO thread_state(thread_id, memory_mode) VALUES(?, ?)').run(r.id, 'enabled')
+        writeFileSync(join(scDir, 'memories_v2', 'rollout_summaries', r.slug + '.md'), `thread_id: ${r.id}\n${r.summary}\n`, 'utf8')
+      }
+      db.prepare('INSERT INTO rv_meta(key, value) VALUES(?, ?)').run('scope_key', skey)
+    } finally {
+      db.close()
+    }
+  }
+
+  seedDb(wsA, [{ id: 'ses-a-src', summary: 'A_SECRET_9911', slug: 'a-src' }])
+  seedDb(wsB, [
+    { id: 'ses-b-ref', summary: 'uses A_SECRET_9911', slug: 'b-ref' },
+    { id: 'ses-b-only', summary: 'B_ONLY_KEEP_7722', slug: 'b-only' },
+  ])
+  seedDb(wsC, [{ id: 'ses-c-ref', summary: 'uses B_REF_CHAIN', slug: 'c-ref' }])
+
+  const routes = {}
+  const listeners = {}
+  const disposers = []
+  let bOnline = true
+  let failOpenBOnce = false
+  const makeSess = (id, cwd, log) => ({
+    id,
+    header: { id, cwd },
+    surface: { nodes: [] },
+    log,
+    isOwnSeq: () => true,
+    readEvents: async (from = 0, to = log.length) => log.slice(from, to),
+  })
+  const sessB = makeSess('ses-b-ref', wsBDir, [
+    { type: 'session', id: 'ses-b-ref', cwd: wsBDir, createdAt: 1700000001000 },
+    { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B_ONLY_USER_KEEP' }] } },
+    { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'A_SECRET_9911' }] } } },
+  ])
+  const sessC = makeSess('ses-c-ref', wsCDir, [
+    { type: 'session', id: 'ses-c-ref', cwd: wsCDir, createdAt: 1700000001000 },
+    { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'C_KEEP_MSG' }] } },
+    { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'B_REF_CHAIN' }] } } },
+  ])
+  const fakeLlm = {
+    listProviders: () => [{ id: 'p', name: 'P' }],
+    listModels: async () => [{ id: 'm', name: 'M' }],
+    async *stream() {
+      yield {
+        type: 'text-delta',
+        text: JSON.stringify({ rollout_summary: 'REBUILT_CLEAN_B_ONLY', rollout_slug: 'rebuilt', fact_claims: [] }),
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    on(name, fn) { listeners[name] = fn; return () => {} },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (spec) => { routes[spec.path] = spec.handler; return () => {} } } })
+      if (k === 'llm') cb({ llm: fakeLlm })
+      if (k === 'sessions') cb({ on: (name, fn) => { listeners[name] = fn }, sessions: { list: () => (bOnline ? [sessB, sessC] : [sessC]), get: (id) => (id === 'ses-b-ref' && bOnline ? sessB : id === 'ses-c-ref' ? sessC : null) } })
+      if (k === 'sessionPersistence') {
+        cb({
+          sessionPersistence: {
+            async open(id) {
+              if (id === 'ses-b-ref') {
+                if (failOpenBOnce) {
+                  failOpenBOnce = false
+                  throw new Error('disk_temp_unavailable')
+                }
+                return { inheritedEventCount: 0, read: async () => ({ events: sessB.log }), close: async () => {} }
+              }
+              return null
+            },
+          },
+        })
+      }
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'alpha', path: wsADir, sessionIds: ['ses-a-src'] },
+              { id: 'wb', title: 'beta', path: wsBDir, sessionIds: ['ses-b-ref', 'ses-b-only'] },
+              { id: 'wc', title: 'gamma', path: wsCDir, sessionIds: ['ses-c-ref'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    // Wait briefly for control.sqlite initialization and record real A->B and B->C deliveries.
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) {
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-a-src', wsA, 'workspace', wsADir, Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b-ref', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-c-ref', wsC, 'workspace', wsCDir, Date.now())
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,NULL)").run(wsA, 'ses-b-ref', 'tool', 'ses-a-src', 2)
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,NULL)").run(wsB, 'ses-c-ref', 'tool', 'ses-b-ref', 2)
+    } finally {
+      cdb.close()
+    }
+
+    // Delete A -> must rebuild B in wsB (preserving B_ONLY), never create B rows/files in wsA, and clean C in wsC.
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', {
+      sessionId: 'ses-a-src',
+      scopeKey: wsA,
+    })
+    assert.equal(delRes.status, 200)
+
+    const dbA = new DatabaseSync(join(nextRoot, 'scopes', wsA, 'memories_v2_1.sqlite'), { readOnly: true })
+    const dbB = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    const dbC = new DatabaseSync(join(nextRoot, 'scopes', wsC, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      assert.equal(dbA.prepare("SELECT COUNT(*) AS c FROM stage1_outputs WHERE thread_id='ses-b-ref'").get().c, 0, 'A DB must NEVER contain B rows')
+      const aFiles = readdirSync(join(nextRoot, 'scopes', wsA, 'memories_v2', 'rollout_summaries'))
+      assert.equal(aFiles.some((f) => f.includes('b-ref') || f.includes('rebuilt')), false, 'A sidecars must NEVER contain B files')
+      assert.equal(dbB.prepare("SELECT COUNT(*) AS c FROM stage1_outputs WHERE thread_id='ses-b-only'").get().c, 1, 'B_ONLY must remain intact in B DB')
+      const bRefRow = dbB.prepare("SELECT rollout_summary, taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-ref'").get()
+      assert.ok(bRefRow, 'ses-b-ref must exist in B DB')
+      assert.equal(bRefRow.rollout_summary.includes('A_SECRET_9911'), false, 'B must be cleaned of A_SECRET_9911')
+      const cRefRow = dbC.prepare("SELECT rollout_summary, taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-c-ref'").get()
+      assert.ok(cRefRow)
+      assert.equal(cRefRow.rollout_summary.includes('B_REF_CHAIN'), false, 'C must also be cleaned via A->B->C propagation')
+    } finally {
+      dbA.close()
+      dbB.close()
+      dbC.close()
+    }
+
+    // Second scenario: B offline + first open fails -> pending propagation targets wsB, retry cleans wsB (not wsA).
+    bOnline = false
+    failOpenBOnce = true
+    const dbA2 = new DatabaseSync(join(nextRoot, 'scopes', wsA, 'memories_v2_1.sqlite'))
+    const dbB2 = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'))
+    const cdb2 = new DatabaseSync(ctrlDbPath)
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      dbA2.prepare("INSERT OR REPLACE INTO stage1_outputs(thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at, scope_key) VALUES(?,?,?,?,?,?,?)").run('ses-a-src-2', now, '', 'A2_SECRET', 'a2', now, wsA)
+      dbB2.prepare("UPDATE stage1_outputs SET rollout_summary='stale A2_SECRET', taint_reextract_pending=0 WHERE thread_id='ses-b-ref'").run()
+      cdb2.prepare("INSERT INTO turn_deliveries(scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,NULL)").run(wsA, 'ses-b-ref', 'tool', 'ses-a-src-2', 2)
+      cdb2.prepare("INSERT INTO turn_deliveries(scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,NULL)").run(wsA, 'ses-ghost-unresolved', 'tool', 'ses-a-src-2', 2)
+    } finally {
+      dbA2.close()
+      dbB2.close()
+      cdb2.close()
+    }
+    const delRes2 = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', {
+      sessionId: 'ses-a-src-2',
+      scopeKey: wsA,
+    })
+    assert.equal(delRes2.status, 502, 'offline failed rebuild must report incomplete (502)')
+    // Trigger retry by bringing persistence back & posting consolidate (or session restore).
+    await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', {})
+    const dbAChk = new DatabaseSync(join(nextRoot, 'scopes', wsA, 'memories_v2_1.sqlite'), { readOnly: true })
+    const dbBChk = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    const cdbChk = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      assert.equal(dbAChk.prepare("SELECT COUNT(*) AS c FROM stage1_outputs WHERE thread_id='ses-b-ref'").get().c, 0, 'retry must NEVER write B into A DB')
+      assert.equal(dbAChk.prepare("SELECT COUNT(*) AS c FROM stage1_outputs WHERE thread_id='ses-ghost-unresolved'").get().c, 0, 'unresolved recipient must NEVER write into A DB')
+      const bAfter = dbBChk.prepare("SELECT rollout_summary, taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-ref'").get()
+      assert.equal(bAfter.rollout_summary.includes('A2_SECRET'), false)
+      assert.equal(bAfter.taint_reextract_pending, 0)
+      const ghostRow = cdbChk.prepare("SELECT status, stage FROM pending_delete_propagations WHERE target_session_id='ses-ghost-unresolved'").get()
+      assert.ok(ghostRow, 'unresolved recipient must stay recorded in pending_delete_propagations')
+      assert.equal(ghostRow.status, 'pending')
+      assert.equal(ghostRow.stage, 'unresolved_scope')
+    } finally {
+      dbAChk.close()
+      dbBChk.close()
+      cdbChk.close()
+    }
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('PR2-8: fallback migration reruns serially when workspaceRegistry attaches mid-run', async () => {
+  const mod = await import('../src/server/reverie-recent.js')
+  assert.equal(typeof mod.createMigrationScheduler, 'function', 'createMigrationScheduler helper must exist')
+  const timers = []
+  let nowMs = 0
+  let registry = null
+  let active = 0
+  let maxConcurrent = 0
+  const calls = []
+  let releaseFirst = null
+  const firstGate = new Promise((r) => { releaseFirst = r })
+
+  const sched = mod.createMigrationScheduler({
+    isAvailable: () => true,
+    isEnabled: () => true,
+    hasMigrationWork: () => true,
+    getRegistry: () => registry,
+    buildInputs: (reg) => ({
+      workspaceMappings: reg ? { '/proj/a': 'ws_aaaa1111aaaa1111' } : {},
+    }),
+    async runMigrate(inputs) {
+      active += 1
+      if (active > maxConcurrent) maxConcurrent = active
+      calls.push({ hadMappings: Object.keys(inputs.workspaceMappings).length > 0 })
+      try {
+        if (calls.length === 1) await firstGate
+        return { ok: true }
+      } finally {
+        active -= 1
+      }
+    },
+    setTimer(fn, ms) {
+      const id = timers.length + 1
+      timers.push({ id, fn, at: nowMs + ms, cleared: false })
+      return id
+    },
+    clearTimer(id) {
+      const t = timers.find((x) => x.id === id)
+      if (t) t.cleared = true
+    },
+    now: () => nowMs,
+  })
+
+  // Trigger initial schedule without registry -> arms 8s fallback timer.
+  sched.schedule()
+  assert.equal(calls.length, 0)
+  nowMs = 8000
+  for (const t of timers.filter((x) => !x.cleared && x.at <= nowMs)) {
+    t.cleared = true
+    t.fn()
+  }
+  await new Promise((r) => setImmediate(r))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].hadMappings, false)
+
+  // Registry attaches mid-run (twice!) -> must queue exactly one serial rerun.
+  registry = { list: () => [{ id: 'wa', path: '/proj/a' }] }
+  sched.notifyRegistryAttached()
+  sched.notifyRegistryAttached()
+  assert.equal(calls.length, 1, 'must NOT run concurrently')
+
+  releaseFirst()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(calls.length, 2, 'must rerun serially once registry attached mid-run')
+  assert.equal(maxConcurrent, 1, 'max concurrency must stay 1')
+  assert.equal(calls[1].hadMappings, true)
+
+  // Control group: registry attaches before 8s -> runs exactly once.
+  const ctrlCalls = []
+  const ctrlTimers = []
+  let ctrlReg = null
+  const ctrl = mod.createMigrationScheduler({
+    isAvailable: () => true,
+    isEnabled: () => true,
+    hasMigrationWork: () => true,
+    getRegistry: () => ctrlReg,
+    buildInputs: (reg) => ({ workspaceMappings: reg ? { '/proj/a': 'ws_aaaa1111aaaa1111' } : {} }),
+    async runMigrate(inputs) {
+      ctrlCalls.push(Object.keys(inputs.workspaceMappings).length > 0)
+      return { ok: true }
+    },
+    setTimer(fn, ms) { const id = ctrlTimers.length + 1; ctrlTimers.push({ id, fn, cleared: false }); return id },
+    clearTimer(id) { const t = ctrlTimers.find((x) => x.id === id); if (t) t.cleared = true },
+  })
+  ctrl.schedule()
+  ctrlReg = { list: () => [{ id: 'wa', path: '/proj/a' }] }
+  ctrl.notifyRegistryAttached()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(ctrlCalls, [true], 'control group must run exactly once with valid mappings')
 })
