@@ -646,7 +646,7 @@ def _update_stage1_cursor_tx(
         if r_mode == 1 and old_mode == 1:
             if (r_seq, item_off) < (old_raw, old_off):
                 r_seq, item_off = old_raw, old_off
-        elif r_mode == 0 and (item_cnt, item_off) < (old_cnt, old_off):
+        elif (item_cnt, item_off) < (old_cnt, old_off):
             item_cnt, item_off = old_cnt, old_off
     if has_more:
         if cur_row is not None:
@@ -1059,10 +1059,19 @@ def _get_fact_rebuild_ver(conn: sqlite3.Connection) -> int:
         return 0
 
 
+def _get_l2_invalidation_ver(conn: sqlite3.Connection) -> int:
+    raw = get_rv_meta(conn, "l2_invalidated_pending_publish", "0")
+    try:
+        return max(0, int(raw))
+    except (ValueError, TypeError):
+        return 0
+
+
 def claim_phase2_ex(conn, lease: int = 3600) -> tuple[str | None, int, str]:
     now = int(time.time())
     has_delete_tombstone = bool(get_rv_meta(conn, "phase2_needs_rebuild_after_delete", ""))
     has_fact_rebuild = _get_fact_rebuild_ver(conn) > 0
+    has_l2_inval = _get_l2_invalidation_ver(conn) > 0
     with tx(conn):
         job = conn.execute("SELECT * FROM jobs WHERE kind=? AND job_key=?", (PHASE2, PHASE2_KEY)).fetchone()
         if job is None:
@@ -1087,7 +1096,7 @@ def claim_phase2_ex(conn, lease: int = 3600) -> tuple[str | None, int, str]:
         max_out_wm = int(max_out_row["max_updated"] or 0) if max_out_row is not None else 0
         effective_wm = max(in_wm, max_out_wm)
         has_newer_work = (in_wm > done_wm) or (max_out_wm > done_wm)
-        if not has_delete_tombstone:
+        if not has_delete_tombstone and not has_l2_inval:
             if job["retry_at"] and job["retry_at"] > now:
                 return (None, effective_wm, "retry_backoff")
             if (
@@ -2227,6 +2236,7 @@ def _extract_ex(
             "output_gen": None,
             "needs_sync": False,
             "fact_effects": {"retracted": [], "superseded": []},
+            "fact_inval_marked": False,
             "verified_spans": [],
         }
 
@@ -2235,7 +2245,14 @@ def _extract_ex(
     system = (tpl_root / ("stage_one_system_v2.md" if v2 else "stage_one_system.md")).read_text(encoding="utf-8")
     tpl = (tpl_root / ("stage_one_input_v2.md" if v2 else "stage_one_input.md")).read_text(encoding="utf-8")
 
-    use_raw_seq = any(_item_raw_seq(it) is not None for it in items)
+    # #7: Only use raw-seq pagination when EVERY item has a strictly increasing real sequence.
+    # Mixed seq / seq=None batches must paginate strictly by normalized item index + offset.
+    item_raw_seqs = [_item_raw_seq(it) for it in items]
+    all_strict_raw_seq = (
+        bool(item_raw_seqs)
+        and all(s is not None for s in item_raw_seqs)
+        and all(int(item_raw_seqs[i]) < int(item_raw_seqs[i + 1]) for i in range(len(item_raw_seqs) - 1))  # type: ignore[arg-type]
+    )
     detail = _get_stage1_cursor_detail(conn, tid)
     if force_clean_rebuild:
         prev_count, prev_offset = 0, 0
@@ -2245,13 +2262,12 @@ def _extract_ex(
         prev_count, prev_offset = 0, 0
         reset_cursor = True
         is_continuation = True
-    elif use_raw_seq and int(detail["raw_seq_mode"]) == 1:
+    elif all_strict_raw_seq and int(detail["raw_seq_mode"]) == 1 and int(detail["processed_raw_seq"]) >= 0:
         last_raw = int(detail["processed_raw_seq"])
         off = int(detail["processed_item_offset"])
         if off > 0:
             found_idx = None
-            for idx_i, it_i in enumerate(items):
-                rs_i = _item_raw_seq(it_i)
+            for idx_i, rs_i in enumerate(item_raw_seqs):
                 if rs_i == last_raw:
                     found_idx = idx_i
                     break
@@ -2259,13 +2275,13 @@ def _extract_ex(
                 prev_count, prev_offset = found_idx, off
             else:
                 prev_count = next(
-                    (idx_i for idx_i, it_i in enumerate(items) if (_item_raw_seq(it_i) or -1) > last_raw),
+                    (idx_i for idx_i, rs_i in enumerate(item_raw_seqs) if int(rs_i) > last_raw),  # type: ignore[arg-type]
                     len(items),
                 )
                 prev_offset = 0
         else:
             prev_count = next(
-                (idx_i for idx_i, it_i in enumerate(items) if (_item_raw_seq(it_i) or -1) > last_raw),
+                (idx_i for idx_i, rs_i in enumerate(item_raw_seqs) if int(rs_i) > last_raw),  # type: ignore[arg-type]
                 len(items),
             )
             prev_offset = 0
@@ -2286,18 +2302,14 @@ def _extract_ex(
         start_index=prev_count,
         start_offset=prev_offset,
     )
-    if use_raw_seq:
+    if all_strict_raw_seq:
         next_raw_seq_mode = 1
         if next_off > 0 and next_idx < len(items):
-            next_raw_seq = _item_raw_seq(items[next_idx])
-            if next_raw_seq is None:
-                next_raw_seq = int(detail["processed_raw_seq"]) if not reset_cursor else -1
+            next_raw_seq = int(item_raw_seqs[next_idx])  # type: ignore[arg-type]
         elif next_idx > 0:
-            seen_seqs = [_item_raw_seq(items[j]) for j in range(next_idx)]
-            valid_seqs = [s for s in seen_seqs if s is not None]
-            next_raw_seq = max(valid_seqs) if valid_seqs else (int(detail["processed_raw_seq"]) if not reset_cursor else -1)
+            next_raw_seq = int(item_raw_seqs[next_idx - 1])  # type: ignore[arg-type]
         else:
-            next_raw_seq = int(detail["processed_raw_seq"]) if not reset_cursor else -1
+            next_raw_seq = int(detail["processed_raw_seq"]) if (not reset_cursor and int(detail["raw_seq_mode"]) == 1) else -1
     else:
         next_raw_seq_mode = 0
         next_raw_seq = -1
@@ -2325,6 +2337,7 @@ def _extract_ex(
                 "output_gen": None,
                 "needs_sync": False,
                 "fact_effects": {"retracted": [], "superseded": []},
+                "fact_inval_marked": False,
                 "verified_spans": [],
             }
         mark_stage1_succeeded_no_output(
@@ -2349,6 +2362,7 @@ def _extract_ex(
             "output_gen": None,
             "needs_sync": False,
             "fact_effects": {"retracted": [], "superseded": []},
+            "fact_inval_marked": False,
             "verified_spans": [],
         }
 
@@ -2378,9 +2392,10 @@ def _extract_ex(
         now_ms = int(time.time() * 1000)
         captured_effects: dict[str, list[dict[str, Any]]] = {"retracted": [], "superseded": []}
         captured_spans: list[dict[str, Any]] = []
+        fact_inval_marked = False
 
         def _ev_hook(tx_conn: sqlite3.Connection) -> None:
-            nonlocal captured_effects, captured_spans
+            nonlocal captured_effects, captured_spans, fact_inval_marked
             if v2 and not is_session_denied(tx_conn, tid):
                 ev_res = _persist_evidence_and_facts_tx(
                     tx_conn,
@@ -2393,6 +2408,23 @@ def _extract_ex(
                 )
                 captured_effects = ev_res.get("effects") or {"retracted": [], "superseded": []}
                 captured_spans = ev_res.get("verified_spans") or []
+                # #5: persist Phase 2 rebuild marker, lineage taint, and enqueue atomically in the SAME tx as fact mutations.
+                if captured_effects.get("retracted") or captured_effects.get("superseded"):
+                    has_l2_pub = False
+                    if _has_table(tx_conn, "l2_publications"):
+                        pub_row = tx_conn.execute("SELECT 1 FROM l2_publications LIMIT 1").fetchone()
+                        has_l2_pub = pub_row is not None
+                    if has_l2_pub or summary_has_content(cfg):
+                        if _has_table(tx_conn, "l2_source_lineage"):
+                            tx_conn.execute(
+                                "INSERT INTO l2_source_lineage(thread_id, first_pub_epoch, removed_pub_epoch) "
+                                "VALUES('__fact_retraction__', 1, NULL) "
+                                "ON CONFLICT(thread_id) DO UPDATE SET removed_pub_epoch=NULL"
+                            )
+                        next_ver = _get_fact_rebuild_ver(tx_conn) + 1
+                        set_rv_meta(tx_conn, "phase2_fact_rebuild_ver", str(next_ver))
+                        enqueue_phase2(tx_conn, int(time.time()))
+                        fact_inval_marked = True
 
         if (not v2 and raw_memory == "") or summary == "":
             # RV-025: persist valid claims/evidence atomically inside the same tx even when rollout_summary is empty!
@@ -2437,6 +2469,7 @@ def _extract_ex(
                 "output_gen": None,
                 "needs_sync": False,
                 "fact_effects": captured_effects,
+                "fact_inval_marked": fact_inval_marked,
                 "verified_spans": captured_spans,
             }
         # RV-024: single transaction covers job done + stage1_outputs + cursor + evidence_spans + verified_facts.
@@ -2470,6 +2503,7 @@ def _extract_ex(
             "output_gen": out_gen,
             "needs_sync": out_needs_sync,
             "fact_effects": captured_effects,
+            "fact_inval_marked": fact_inval_marked,
             "verified_spans": captured_spans,
         }
     except ConfigError:
@@ -2781,6 +2815,7 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                 tombstone_tids = _get_delete_tombstone_threads(conn)
                 has_delete_tombstone = bool(get_rv_meta(conn, "phase2_needs_rebuild_after_delete", ""))
                 claimed_fact_ver = _get_fact_rebuild_ver(conn)
+                claimed_inval_ver = _get_l2_invalidation_ver(conn)
                 rows = select_phase2_inputs(conn, cfg)
                 if any("needs_sync" in r.keys() and int(r["needs_sync"] or 0) == 1 for r in rows):
                     _sync_state_and_clear_flags(cfg, conn)
@@ -2796,7 +2831,7 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                 ok, why = validate_artifacts(cfg)
                 print(f"[phase2] inputs={len(rows)} diff_changes={len(diff.changes)} artifacts={why}")
 
-                if not diff.has_changes and ok and not has_delete_tombstone and claimed_fact_ver <= 0:
+                if not diff.has_changes and ok and not has_delete_tombstone and claimed_fact_ver <= 0 and claimed_inval_ver <= 0:
                     completed = max([watermark] + [r["source_updated_at"] for r in rows])
                     mark_phase2_succeeded(
                         conn,
@@ -2833,17 +2868,21 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                         "SELECT subject_display, attribute_norm, value_text FROM verified_facts "
                         "WHERE status='verified' ORDER BY updated_at_ms DESC LIMIT 40"
                     ).fetchall()
+                    # #2: NEVER select or emit value_text/quote of revoked, retracted, or superseded facts into model prompt!
                     vf_inval = conn.execute(
-                        "SELECT subject_display, attribute_norm, value_text, status FROM verified_facts "
-                        "WHERE status IN ('revoked', 'retracted', 'superseded') ORDER BY updated_at_ms DESC LIMIT 40"
+                        "SELECT DISTINCT subject_display, attribute_norm, status, source_session_id FROM verified_facts "
+                        "WHERE status IN ('revoked', 'retracted', 'superseded') ORDER BY subject_display, attribute_norm LIMIT 40"
                     ).fetchall()
                     if vf_active or vf_inval:
                         fact_notice.append("## 已校验事实状态更新")
-                        fact_notice.append("以下事实刚刚发生撤回或更正；请重新生成 memory_summary.md，保留有效事实并移除已撤回/被替代的旧值：")
+                        fact_notice.append("以下事实刚刚发生撤回或更正；请重新生成 memory_summary.md，保留有效事实并移除已失效属性中未由有效事实支撑的旧陈述：")
                         for vr in vf_active:
                             fact_notice.append(f"- [有效] {vr['subject_display']} {vr['attribute_norm']} = {vr['value_text']}")
                         for vr in vf_inval:
-                            fact_notice.append(f"- [{vr['status']}] {vr['subject_display']} {vr['attribute_norm']} = {vr['value_text']}")
+                            fact_notice.append(
+                                f"- [已失效:{vr['status']}] {vr['subject_display']} {vr['attribute_norm']}"
+                                f"（来源 {vr['source_session_id']}；旧值已省略，请移除摘要中该属性未由上方有效事实支撑的旧陈述）"
+                            )
                         fact_notice.append("")
                 goal = "\n".join([
                     f"记忆库根目录: {root}",
@@ -2933,6 +2972,9 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                             "WHERE thread_id='__fact_retraction__' AND removed_pub_epoch IS NULL",
                             (pub_epoch,),
                         )
+                    cur_inval_ver = _get_l2_invalidation_ver(conn)
+                    if claimed_inval_ver > 0 and cur_inval_ver == claimed_inval_ver:
+                        conn.execute("DELETE FROM rv_meta WHERE key='l2_invalidated_pending_publish'")
                     if has_delete_tombstone:
                         conn.execute("DELETE FROM rv_meta WHERE key='phase2_needs_rebuild_after_delete'")
                 print(

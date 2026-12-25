@@ -40,7 +40,9 @@ import {
   isValidScopeKey,
   resolveScopeKey,
   scopeKeyForSessionId,
+  seqRangesEqualJs,
   truncateUtf8Safe,
+  unionSeqRangesJs,
 } from './reverie-recent.js'
 
 export const LEDGER_NAME = 'immersive-companion'
@@ -858,6 +860,56 @@ export function registerLedger(ctx) {
     return Array.from(out)
   }
 
+  function isCleanRebuildComplete(resRe) {
+    return Boolean(
+      resRe &&
+      resRe.outcome === 'Claimed' &&
+      resRe.has_more !== true &&
+      resRe.taint_reextract_pending !== true,
+    )
+  }
+
+  async function runCleanReextractToCompletion(sourceObj, { scopeKey, excludeSeqRanges }) {
+    let lastRes = null
+    for (let i = 0; i < 20; i += 1) {
+      lastRes = await mempipe.reextractClean(sourceObj, {
+        scopeKey,
+        excludeSeqRanges,
+      })
+      if (!lastRes || lastRes.outcome !== 'Claimed' || lastRes.has_more !== true) {
+        break
+      }
+    }
+    return lastRes
+  }
+
+  function sessionMatchesScopeHint(targetSid, targetScopeKey) {
+    if (!targetSid || !isValidScopeKey(targetScopeKey)) return false
+    const live = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(targetSid) : null
+    if (live) {
+      const liveInfo = resolveScopeKey({
+        sessionId: targetSid,
+        session: live,
+        workspaceRegistry,
+        trackedRootCwd: reverieRecent.getTrackedWorkspaceRoot(targetSid),
+      })
+      if (liveInfo.scopeKey === targetScopeKey) return true
+    }
+    if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
+      try {
+        for (const ws of workspaceRegistry.list() || []) {
+          if (!ws || !ws.path || !Array.isArray(ws.sessionIds)) continue
+          if (!ws.sessionIds.includes(targetSid)) continue
+          const wsInfo = resolveScopeKey({ sessionId: '', session: { header: { cwd: ws.path } }, workspaceRegistry })
+          if (wsInfo.scopeKey === targetScopeKey) return true
+        }
+      } catch {
+        /* ignore registry errors */
+      }
+    }
+    return false
+  }
+
   async function runDeletePropagationBfs({
     initialItems = [],
     rootDeniedId = '',
@@ -867,7 +919,10 @@ export function registerLedger(ctx) {
     incompleteReasons = [],
   }) {
     let ok = true
-    const visitedPairs = new Set()
+    const rebuiltRecipientScopes = new Set()
+    const processedWindowsByPair = new Map()
+    const capturedMetaByPair = new Map()
+    const expandedHops = new Set()
     const queue = initialItems.slice()
     while (queue.length > 0) {
       const cur = queue.shift()
@@ -875,39 +930,6 @@ export function registerLedger(ctx) {
       if (!isValidScopeKey(srcScope)) continue
       const directPairs = reverieRecent.findDirectTaintedTargetsWithScopes(srcScope, cur.sourceId)
       const l2Pairs = reverieRecent.findActiveL2RecipientsForLineageWithScopes(srcScope, cur.lineage)
-      const l2CandidateIds = Array.from(new Set(l2Pairs.map((p) => p.targetSessionId)))
-      let l2TaintedIds = new Set()
-      if (l2CandidateIds.length > 0) {
-        try {
-          const l2TaintedRes = await mempipe.findL2TaintedSessions(
-            srcScope,
-            cur.sourceId,
-            cur.fingerprint,
-            Array.from(new Set([cur.sourceId, ...directPairs.map((p) => p.targetSessionId)])),
-            l2CandidateIds,
-          )
-          l2TaintedIds = new Set(
-            l2TaintedRes && Array.isArray(l2TaintedRes.tainted_session_ids)
-              ? l2TaintedRes.tainted_session_ids
-              : [],
-          )
-        } catch (screenErr) {
-          ok = false
-          incompleteReasons.push('tier2_screening_failed')
-          reverieRecent.enqueueDeletePropagation({
-            scopeKey: srcScope,
-            sourceThreadId: cur.sourceId,
-            sourceScopeKey: srcScope,
-            targetScopeKey: '',
-            targetSessionId: '',
-            excludeRanges: [],
-            stage: 'propagate',
-            lineage: cur.lineage,
-            fingerprint: cur.fingerprint || {},
-            lastError: safeErrorCode(screenErr, 'tier2_screening_failed'),
-          })
-        }
-      }
 
       // Sweep active sessions whose nodes reference this source or tainted L2 lineage.
       for (const s of listActiveSessions()) {
@@ -925,6 +947,7 @@ export function registerLedger(ctx) {
         }
       }
 
+      const directTargetIds = new Set(directPairs.map((p) => p.targetSessionId))
       const recordedByTarget = new Map()
       const addRecorded = (sid, tgtScope) => {
         if (!sid) return
@@ -934,23 +957,96 @@ export function registerLedger(ctx) {
         }
       }
       for (const p of directPairs) addRecorded(p.targetSessionId, p.targetScopeKey)
+
+      // #4a: Screen L2 recipients in each recipient's OWN target scope DB (never only srcScope).
+      const l2ByTarget = new Map()
       for (const p of l2Pairs) {
-        if (l2TaintedIds.has(p.targetSessionId)) addRecorded(p.targetSessionId, p.targetScopeKey)
+        if (!p.targetSessionId || deniedSet.has(p.targetSessionId) || directTargetIds.has(p.targetSessionId)) continue
+        if (!l2ByTarget.has(p.targetSessionId)) l2ByTarget.set(p.targetSessionId, new Set())
+        if (isValidScopeKey(p.targetScopeKey) && p.targetScopeKey !== '_legacy_unassigned') {
+          l2ByTarget.get(p.targetSessionId).add(p.targetScopeKey)
+        }
+      }
+      const l2CandidatesByScope = new Map()
+      for (const [candSid, recSet] of l2ByTarget.entries()) {
+        const tgtScopes = await resolveRecipientScopeKeysAsync(candSid, Array.from(recSet))
+        if (tgtScopes.length === 0) {
+          ok = false
+          incompleteReasons.push('unresolved_recipient_scope')
+          const l2Win = reverieRecent.getL2TaintWindowsForTarget(candSid, cur.lineage, srcScope)
+          reverieRecent.enqueueDeletePropagation({
+            scopeKey: srcScope,
+            sourceThreadId: candSid,
+            sourceScopeKey: srcScope,
+            targetScopeKey: '',
+            targetSessionId: candSid,
+            originSourceId: cur.sourceId,
+            excludeRanges: l2Win,
+            stage: 'unresolved_l2_scope',
+            lineage: cur.lineage || [],
+            fingerprint: cur.fingerprint || {},
+            lastError: 'unresolved_recipient_scope',
+          })
+          continue
+        }
+        for (const tScope of tgtScopes) {
+          if (!l2CandidatesByScope.has(tScope)) l2CandidatesByScope.set(tScope, new Set())
+          l2CandidatesByScope.get(tScope).add(candSid)
+        }
+      }
+      for (const [tScope, candSet] of l2CandidatesByScope.entries()) {
+        const candList = Array.from(candSet)
+        if (candList.length === 0) continue
+        try {
+          const l2TaintedRes = await mempipe.findL2TaintedSessions(
+            tScope,
+            cur.sourceId,
+            cur.fingerprint,
+            Array.from(new Set([cur.sourceId, ...directTargetIds])),
+            candList,
+          )
+          const taintedIds =
+            l2TaintedRes && Array.isArray(l2TaintedRes.tainted_session_ids)
+              ? l2TaintedRes.tainted_session_ids
+              : []
+          for (const tSid of taintedIds) addRecorded(tSid, tScope)
+        } catch (screenErr) {
+          ok = false
+          incompleteReasons.push('tier2_screening_failed')
+          reverieRecent.enqueueDeletePropagation({
+            scopeKey: tScope,
+            sourceThreadId: cur.sourceId,
+            sourceScopeKey: srcScope,
+            targetScopeKey: tScope,
+            targetSessionId: '',
+            originSourceId: cur.sourceId,
+            excludeRanges: [],
+            stage: 'propagate',
+            lineage: cur.lineage,
+            fingerprint: cur.fingerprint || {},
+            lastError: safeErrorCode(screenErr, 'tier2_screening_failed'),
+          })
+        }
       }
 
       for (const [bSid, recScopes] of recordedByTarget.entries()) {
         if (deniedSet.has(bSid)) continue
+        const directWindows = reverieRecent.getTaintWindowsForTarget(bSid, cur.sourceId, srcScope)
+        const l2Windows = reverieRecent.getL2TaintWindowsForTarget(bSid, cur.lineage, srcScope)
+        const windows = unionSeqRangesJs(directWindows, l2Windows)
         const tgtScopes = await resolveRecipientScopeKeysAsync(bSid, Array.from(recScopes))
         if (tgtScopes.length === 0) {
           ok = false
           incompleteReasons.push('unresolved_recipient_scope')
+          // #4b: persist originSourceId + origin exclusion windows when recipient scope is unresolved.
           reverieRecent.enqueueDeletePropagation({
             scopeKey: srcScope,
             sourceThreadId: bSid,
             sourceScopeKey: srcScope,
             targetScopeKey: '',
             targetSessionId: bSid,
-            excludeRanges: [],
+            originSourceId: cur.sourceId,
+            excludeRanges: windows,
             stage: 'unresolved_scope',
             lineage: cur.lineage || [],
             fingerprint: cur.fingerprint || {},
@@ -959,28 +1055,37 @@ export function registerLedger(ctx) {
           continue
         }
         allTainted.add(bSid)
-        const directWindows = reverieRecent.getTaintWindowsForTarget(bSid, cur.sourceId, srcScope)
-        const l2Windows = reverieRecent.getL2TaintWindowsForTarget(bSid, cur.lineage, srcScope)
-        const windows = [...directWindows, ...l2Windows]
 
         for (const tgtScope of tgtScopes) {
           const pairKey = tgtScope + '|' + bSid
-          if (visitedPairs.has(pairKey)) continue
-          visitedPairs.add(pairKey)
-
-          // Capture B's fingerprint & lineage strictly from recipient's own DB BEFORE quarantine.
-          let bFingerprint = null
-          let bLineage = []
-          try {
-            bFingerprint = await mempipe.extractDeleteFingerprint(tgtScope, bSid)
-            const bLinRes = await mempipe.queryAffectedL2Epochs(tgtScope, [bSid])
-            bLineage = bLinRes && Array.isArray(bLinRes.lineage) ? bLinRes.lineage : []
-          } catch {
-            /* continue with empty fingerprint */
+          // #4c: union fan-in windows and reprocess whenever a new path expands excluded ranges.
+          const prevWindows = processedWindowsByPair.has(pairKey) ? processedWindowsByPair.get(pairKey) : null
+          const mergedWindows = unionSeqRangesJs(prevWindows || [], windows)
+          if (prevWindows !== null && seqRangesEqualJs(prevWindows, mergedWindows)) {
+            continue
           }
+          processedWindowsByPair.set(pairKey, mergedWindows)
+
+          // Capture B's fingerprint & lineage strictly from recipient's own DB BEFORE first quarantine.
+          let meta = capturedMetaByPair.get(pairKey) || null
+          if (!meta) {
+            let bFingerprint = null
+            let bLineage = []
+            try {
+              bFingerprint = await mempipe.extractDeleteFingerprint(tgtScope, bSid)
+              const bLinRes = await mempipe.queryAffectedL2Epochs(tgtScope, [bSid])
+              bLineage = bLinRes && Array.isArray(bLinRes.lineage) ? bLinRes.lineage : []
+            } catch {
+              /* continue with empty fingerprint */
+            }
+            meta = { fingerprint: bFingerprint, lineage: bLineage }
+            capturedMetaByPair.set(pairKey, meta)
+          }
+          const bFingerprint = meta.fingerprint
+          const bLineage = meta.lineage
 
           try {
-            const qRes = await mempipe.markTaintReextract(tgtScope, bSid, true, windows)
+            const qRes = await mempipe.markTaintReextract(tgtScope, bSid, true, mergedWindows)
             if (!qRes || qRes.ok === false) {
               ok = false
               incompleteReasons.push('quarantine_failed')
@@ -990,7 +1095,8 @@ export function registerLedger(ctx) {
                 sourceScopeKey: srcScope,
                 targetScopeKey: tgtScope,
                 targetSessionId: bSid,
-                excludeRanges: windows,
+                originSourceId: cur.sourceId,
+                excludeRanges: mergedWindows,
                 stage: 'quarantine',
                 lineage: bLineage,
                 fingerprint: bFingerprint || {},
@@ -1007,7 +1113,8 @@ export function registerLedger(ctx) {
               sourceScopeKey: srcScope,
               targetScopeKey: tgtScope,
               targetSessionId: bSid,
-              excludeRanges: windows,
+              originSourceId: cur.sourceId,
+              excludeRanges: mergedWindows,
               stage: 'quarantine',
               lineage: bLineage,
               fingerprint: bFingerprint || {},
@@ -1036,7 +1143,8 @@ export function registerLedger(ctx) {
                 sourceScopeKey: srcScope,
                 targetScopeKey: tgtScope,
                 targetSessionId: bSid,
-                excludeRanges: windows,
+                originSourceId: cur.sourceId,
+                excludeRanges: mergedWindows,
                 stage: 'reextract',
                 lineage: bLineage,
                 fingerprint: bFingerprint || {},
@@ -1047,27 +1155,31 @@ export function registerLedger(ctx) {
               const sourceObj = bSession || bHandle
               if (sourceObj) {
                 try {
-                  const resRe = await mempipe.reextractClean(sourceObj, {
+                  const resRe = await runCleanReextractToCompletion(sourceObj, {
                     scopeKey: tgtScope,
-                    excludeSeqRanges: windows,
+                    excludeSeqRanges: mergedWindows,
                   })
                   const outcome = (resRe && resRe.outcome) || 'unknown'
                   reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome })
-                  if (outcome === 'error' || outcome === 'skipped-unavailable') {
+                  // #4d: require actual completed clean rebuild (not skipped/backoff/has_more/still quarantined).
+                  if (!isCleanRebuildComplete(resRe)) {
                     ok = false
-                    incompleteReasons.push('reextract_failed')
+                    incompleteReasons.push('reextract_incomplete')
                     reverieRecent.enqueueDeletePropagation({
                       scopeKey: tgtScope,
                       sourceThreadId: bSid,
                       sourceScopeKey: srcScope,
                       targetScopeKey: tgtScope,
                       targetSessionId: bSid,
-                      excludeRanges: windows,
+                      originSourceId: cur.sourceId,
+                      excludeRanges: mergedWindows,
                       stage: 'reextract',
                       lineage: bLineage,
                       fingerprint: bFingerprint || {},
-                      lastError: outcome,
+                      lastError: (resRe && (resRe.reason || resRe.outcome)) || 'reextract_incomplete',
                     })
+                  } else {
+                    rebuiltRecipientScopes.add(tgtScope)
                   }
                 } catch (reErr) {
                   ok = false
@@ -1078,7 +1190,8 @@ export function registerLedger(ctx) {
                     sourceScopeKey: srcScope,
                     targetScopeKey: tgtScope,
                     targetSessionId: bSid,
-                    excludeRanges: windows,
+                    originSourceId: cur.sourceId,
+                    excludeRanges: mergedWindows,
                     stage: 'reextract',
                     lineage: bLineage,
                     fingerprint: bFingerprint || {},
@@ -1087,6 +1200,7 @@ export function registerLedger(ctx) {
                   reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'error' })
                 }
               } else {
+                rebuiltRecipientScopes.add(tgtScope)
                 reextracted.push({ sessionId: bSid, scopeKey: tgtScope, outcome: 'isolated_no_source_log' })
               }
             }
@@ -1096,16 +1210,19 @@ export function registerLedger(ctx) {
             }
           }
 
-          queue.push({
-            sourceScopeKey: tgtScope,
-            sourceId: bSid,
-            lineage: bLineage,
-            fingerprint: bFingerprint,
-          })
+          if (!expandedHops.has(pairKey)) {
+            expandedHops.add(pairKey)
+            queue.push({
+              sourceScopeKey: tgtScope,
+              sourceId: bSid,
+              lineage: bLineage,
+              fingerprint: bFingerprint,
+            })
+          }
         }
       }
     }
-    return { ok }
+    return { ok, rebuiltRecipientScopes }
   }
 
   async function retryPendingDeletePropagations({ sessionId = '' } = {}) {
@@ -1119,31 +1236,67 @@ export function registerLedger(ctx) {
           (r) =>
             r.targetSessionId === sessionId ||
             r.sourceThreadId === sessionId ||
-            r.stage === 'unresolved_scope',
+            r.stage === 'unresolved_scope' ||
+            r.stage === 'unresolved_l2_scope',
         )
       : allPending
     if (rows.length === 0) return { ok: true, retried: 0, remaining: allPending.length }
 
     retryPendingInFlight = true
     let retried = 0
+    const rebuiltAnyScopes = new Set()
     const deniedSet = new Set(reverieRecent.listDeniedIds('session'))
     try {
       for (const r of rows) {
-        if (r.stage === 'unresolved_scope') {
+        if (r.stage === 'unresolved_scope' || r.stage === 'unresolved_l2_scope') {
           const tgtSid = r.targetSessionId || r.sourceThreadId
           const scopes = await resolveRecipientScopeKeysAsync(tgtSid, r.targetScopeKey ? [r.targetScopeKey] : [])
           if (scopes.length === 0) continue
           retried += 1
           let rowOk = true
+          // #4b: reconstruct windows strictly from origin source ID(s), never from tgtSid!
+          const originIds =
+            Array.isArray(r.originSourceIds) && r.originSourceIds.length > 0
+              ? r.originSourceIds
+              : r.originSourceId
+                ? [r.originSourceId]
+                : []
+          const originDirectWins = []
+          for (const oid of originIds) {
+            for (const w of reverieRecent.getTaintWindowsForTarget(tgtSid, oid, r.sourceScopeKey)) {
+              originDirectWins.push(w)
+            }
+          }
+          const l2Wins = reverieRecent.getL2TaintWindowsForTarget(tgtSid, r.lineage, r.sourceScopeKey)
+          const windows = unionSeqRangesJs(
+            unionSeqRangesJs(originDirectWins, l2Wins),
+            Array.isArray(r.excludeRanges) ? r.excludeRanges : [],
+          )
           for (const tgtScope of scopes) {
-            const windows = [
-              ...reverieRecent.getTaintWindowsForTarget(tgtSid, r.sourceThreadId, r.sourceScopeKey),
-              ...reverieRecent.getL2TaintWindowsForTarget(tgtSid, r.lineage, r.sourceScopeKey),
-              ...(Array.isArray(r.excludeRanges) ? r.excludeRanges : []),
-            ]
+            if (r.stage === 'unresolved_l2_scope') {
+              try {
+                const screenRes = await mempipe.findL2TaintedSessions(
+                  tgtScope,
+                  originIds[0] || '',
+                  r.fingerprint,
+                  Array.from(new Set(originIds)),
+                  [tgtSid],
+                )
+                const isTainted =
+                  screenRes &&
+                  Array.isArray(screenRes.tainted_session_ids) &&
+                  screenRes.tainted_session_ids.includes(tgtSid)
+                if (!isTainted) continue
+              } catch {
+                rowOk = false
+                continue
+              }
+            }
             const bSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(tgtSid) : null
             let bHandle = null
             try {
+              const bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
+              const bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
               const qRes = await mempipe.markTaintReextract(tgtScope, tgtSid, true, windows)
               if (!qRes || qRes.ok === false) { rowOk = false; continue }
               if (!bSession && sessionPersistence && typeof sessionPersistence.open === 'function') {
@@ -1151,11 +1304,13 @@ export function registerLedger(ctx) {
               }
               const srcObj = bSession || bHandle
               if (srcObj) {
-                const resRe = await mempipe.reextractClean(srcObj, { scopeKey: tgtScope, excludeSeqRanges: windows })
-                if (!resRe || resRe.outcome === 'error' || resRe.outcome === 'skipped-unavailable') { rowOk = false; continue }
+                const resRe = await runCleanReextractToCompletion(srcObj, {
+                  scopeKey: tgtScope,
+                  excludeSeqRanges: windows,
+                })
+                if (!isCleanRebuildComplete(resRe)) { rowOk = false; continue }
               }
-              const bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
-              const bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
+              rebuiltAnyScopes.add(tgtScope)
               const bfs = await runDeletePropagationBfs({
                 initialItems: [{
                   sourceScopeKey: tgtScope,
@@ -1166,6 +1321,7 @@ export function registerLedger(ctx) {
                 deniedSet,
               })
               if (!bfs.ok) rowOk = false
+              for (const rs of bfs.rebuiltRecipientScopes || []) rebuiltAnyScopes.add(rs)
             } catch {
               rowOk = false
             } finally {
@@ -1187,6 +1343,7 @@ export function registerLedger(ctx) {
             }],
             deniedSet,
           })
+          for (const rs of bfs.rebuiltRecipientScopes || []) rebuiltAnyScopes.add(rs)
           if (bfs.ok) reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
           continue
         }
@@ -1199,6 +1356,8 @@ export function registerLedger(ctx) {
         const bSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(tgtSid) : null
         let bHandle = null
         try {
+          let bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
+          let bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
           if (r.stage === 'quarantine') {
             const qRes = await mempipe.markTaintReextract(tgtScope, tgtSid, true, r.excludeRanges)
             if (!qRes || qRes.ok === false) continue
@@ -1208,14 +1367,13 @@ export function registerLedger(ctx) {
           }
           const srcObj = bSession || bHandle
           if (srcObj) {
-            const resRe = await mempipe.reextractClean(srcObj, {
+            const resRe = await runCleanReextractToCompletion(srcObj, {
               scopeKey: tgtScope,
               excludeSeqRanges: r.excludeRanges,
             })
-            if (!resRe || resRe.outcome === 'error' || resRe.outcome === 'skipped-unavailable') continue
+            if (!isCleanRebuildComplete(resRe)) continue
           }
-          const bFp = await mempipe.extractDeleteFingerprint(tgtScope, tgtSid).catch(() => null)
-          const bLin = await mempipe.queryAffectedL2Epochs(tgtScope, [tgtSid]).catch(() => null)
+          rebuiltAnyScopes.add(tgtScope)
           const bfs = await runDeletePropagationBfs({
             initialItems: [{
               sourceScopeKey: tgtScope,
@@ -1225,12 +1383,19 @@ export function registerLedger(ctx) {
             }],
             deniedSet,
           })
+          for (const rs of bfs.rebuiltRecipientScopes || []) rebuiltAnyScopes.add(rs)
           if (bfs.ok) reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
         } catch {
           /* keep pending for subsequent retry */
         } finally {
           if (bHandle && typeof bHandle.close === 'function') await bHandle.close().catch(() => {})
         }
+      }
+      if (rebuiltAnyScopes.size > 0) {
+        for (const rs of rebuiltAnyScopes) {
+          void mempipe.triggerConsolidate({ scopeKey: rs })
+        }
+        buildCrossProjectProfileForHost({ persist: true })
       }
       return { ok: true, retried, remaining: reverieRecent.listPendingDeletePropagations().length }
     } finally {
@@ -2820,6 +2985,44 @@ export function registerLedger(ctx) {
     return scopeKey + '#doc:' + Number(docId)
   }
 
+  function encodeMultiScopeCursor(offsets) {
+    return 'mv1:' + Buffer.from(JSON.stringify({ v: 1, o: offsets }), 'utf8').toString('base64url')
+  }
+
+  function decodeMultiScopeCursor(raw, orderedScopes) {
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+      const init = {}
+      for (const sk of orderedScopes) init[sk] = 0
+      return { ok: true, offsets: init }
+    }
+    const s = String(raw).trim()
+    if (!s.startsWith('mv1:')) {
+      return { ok: false, error: 'invalid_cursor', message: 'invalid pagination cursor' }
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(s.slice(4), 'base64url').toString('utf8'))
+      if (!parsed || parsed.v !== 1 || !parsed.o || typeof parsed.o !== 'object') {
+        return { ok: false, error: 'invalid_cursor', message: 'invalid pagination cursor' }
+      }
+      const offsets = {}
+      for (const sk of orderedScopes) {
+        const val = parsed.o[sk]
+        if (val === null) {
+          offsets[sk] = null
+        } else if (val === undefined) {
+          offsets[sk] = 0
+        } else if (Number.isInteger(val) && val >= 0) {
+          offsets[sk] = val
+        } else {
+          return { ok: false, error: 'invalid_cursor', message: 'invalid pagination cursor' }
+        }
+      }
+      return { ok: true, offsets }
+    } catch {
+      return { ok: false, error: 'invalid_cursor', message: 'invalid pagination cursor' }
+    }
+  }
+
   function parseDocRef(raw) {
     if (typeof raw !== 'string') return null
     const trimmed = raw.trim()
@@ -2927,12 +3130,23 @@ export function registerLedger(ctx) {
             let effScope = scopeKey
             let boundDocRef = ''
             const hasDocRef = params.doc_ref !== undefined && params.doc_ref !== null && String(params.doc_ref).trim() !== ''
+            const hasDocId = params.doc_id !== undefined && params.doc_id !== null
+            const hasEvidenceRef = typeof params.evidence_ref === 'string' && params.evidence_ref.trim() !== ''
+            const hasPath = typeof params.path === 'string' && params.path.trim() !== ''
+            // #1: Explicitly reject conflicting reference combinations before any storage or persistence access.
+            if ((hasDocRef || hasDocId) && hasEvidenceRef) {
+              return { ok: false, error: 'reference_conflict', message: 'cannot combine doc_ref/doc_id with evidence_ref' }
+            }
+            if ((hasDocRef || hasDocId || hasEvidenceRef) && hasPath) {
+              return { ok: false, error: 'reference_conflict', message: 'cannot combine path with doc_ref/doc_id/evidence_ref' }
+            }
+            const curSettings = loadPluginSettings()
             if (hasDocRef) {
               const parsed = parseDocRef(params.doc_ref)
               if (!parsed) {
                 return { ok: false, error: 'invalid_doc_ref', message: 'invalid doc_ref format' }
               }
-              if (params.doc_id !== undefined && params.doc_id !== null && Number(params.doc_id) !== parsed.docId) {
+              if (hasDocId && Number(params.doc_id) !== parsed.docId) {
                 return { ok: false, error: 'doc_ref_conflict', message: 'doc_ref does not match doc_id' }
               }
               const refAuth = computeAuthorizedReadScopes({
@@ -2940,6 +3154,7 @@ export function registerLedger(ctx) {
                 actor,
                 scopeKey,
                 requestedScope: actor.role === 'subagent' ? 'current' : 'all_authorized',
+                settings: curSettings,
               })
               if (!refAuth.ok) {
                 return { ok: false, error: refAuth.error, message: refAuth.message }
@@ -2955,14 +3170,32 @@ export function registerLedger(ctx) {
               delete params.doc_ref
               boundDocRef = formatDocRef(parsed.scopeKey, parsed.docId)
             } else {
-              const curAuth = computeAuthorizedReadScopes({ callerSid, actor, scopeKey, requestedScope: 'current' })
+              const curAuth = computeAuthorizedReadScopes({ callerSid, actor, scopeKey, requestedScope: 'current', settings: curSettings })
               if (!curAuth.ok) return { ok: false, error: curAuth.error, message: curAuth.message }
               effScope = curAuth.scopes[0] || ''
             }
             if (effScope) params.scope_key = effScope
 
+            // Pre-check `<session_id>:<seq>` evidence_ref deny & session-mode isolation (#1).
+            if (hasEvidenceRef) {
+              const refTrim = params.evidence_ref.trim()
+              if (!refTrim.startsWith('span:') && refTrim.includes(':')) {
+                const idxColon = refTrim.lastIndexOf(':')
+                const refSid = refTrim.slice(0, idxColon)
+                const refSeqPart = refTrim.slice(idxColon + 1)
+                if (refSid && /^\d+$/.test(refSeqPart)) {
+                  if (reverieRecent.isDenied(refSid, 'session')) {
+                    return { ok: false, error: 'retrieval_error', message: safeToolErrorMessage({ code: 'retrieval_error' }) }
+                  }
+                  if (curSettings.memoryScopeMode === 'session' && refSid !== callerSid) {
+                    return { ok: false, error: 'scope_forbidden', message: 'cannot read another session evidence in session scope mode' }
+                  }
+                }
+              }
+            }
+
             // v0.4.0 raw evidence lookup branch
-            if ((params.doc_id !== undefined && params.doc_id !== null) || (typeof params.evidence_ref === 'string' && params.evidence_ref.trim())) {
+            if ((params.doc_id !== undefined && params.doc_id !== null) || hasEvidenceRef) {
               if (actor.role === 'subagent' && params.scope_key && scopeKey && params.scope_key !== scopeKey) {
                 return { ok: false, error: 'scope_forbidden', message: 'subagent cannot access cross-project evidence' }
               }
@@ -2972,14 +3205,42 @@ export function registerLedger(ctx) {
               }
               let finalRes = evRes
               if (evRes && evRes.needs_cold_lookup && evRes.session_id && Number.isInteger(evRes.seq)) {
+                const coldSid = String(evRes.session_id)
+                if (reverieRecent.isDenied(coldSid, 'session')) {
+                  return { ok: false, error: 'retrieval_error', message: safeToolErrorMessage({ code: 'retrieval_error' }) }
+                }
+                if (curSettings.memoryScopeMode === 'session' && coldSid !== callerSid) {
+                  return { ok: false, error: 'scope_forbidden', message: 'cold evidence session is outside current session scope' }
+                }
+                // #1: Require positive scope ownership before invoking global sessionPersistence.
+                const inScope =
+                  (callerSid && coldSid === callerSid) ||
+                  Boolean(evRes.session_in_scope) ||
+                  (effScope && reverieRecent.listSessionScopes(coldSid).includes(effScope)) ||
+                  (effScope && sessionMatchesScopeHint(coldSid, effScope))
+                if (!inScope) {
+                  return { ok: false, error: 'scope_forbidden', message: 'cold evidence session is outside authorized scope' }
+                }
                 const cold = await mempipe.readColdEvidenceFromPersistence(
                   sessionPersistence,
-                  evRes.session_id,
+                  coldSid,
                   evRes.seq,
-                  { timeoutMs: 5000, maxTokens: params.max_tokens },
+                  {
+                    timeoutMs: 5000,
+                    maxTokens: params.max_tokens,
+                    excludeSeqRanges: Array.isArray(evRes.exclude_seq_ranges) ? evRes.exclude_seq_ranges : [],
+                  },
                 )
+                if (cold && cold.blocked) {
+                  return { ok: false, error: 'evidence_excluded', message: 'requested evidence event is excluded or removed' }
+                }
                 if (cold && cold.ok) {
-                  finalRes = Object.assign({}, evRes, cold, { needs_cold_lookup: undefined, summary_fallback: undefined })
+                  finalRes = Object.assign({}, evRes, cold, {
+                    needs_cold_lookup: undefined,
+                    summary_fallback: undefined,
+                    session_in_scope: undefined,
+                    exclude_seq_ranges: undefined,
+                  })
                 } else {
                   const fb = typeof evRes.summary_fallback === 'string' ? evRes.summary_fallback : ''
                   finalRes = Object.assign({}, evRes, {
@@ -2988,6 +3249,8 @@ export function registerLedger(ctx) {
                     cold_lookup_reason: (cold && cold.reason) || 'unavailable',
                     needs_cold_lookup: undefined,
                     summary_fallback: undefined,
+                    session_in_scope: undefined,
+                    exclude_seq_ranges: undefined,
                   })
                 }
               }
@@ -3009,6 +3272,7 @@ export function registerLedger(ctx) {
                   finalRes,
                   resScope ? { scope_key: resScope } : {},
                   outDocRef ? { doc_ref: outDocRef } : {},
+                  { session_in_scope: undefined, exclude_seq_ranges: undefined },
                 ),
               )
             }
@@ -3134,37 +3398,80 @@ export function registerLedger(ctx) {
                 index_stats: lastIndexStats,
               }
             } else if (targetScopes.length > 1) {
+              // #9: Multi-scope literal search pagination via deterministic cursor vector.
+              const orderedScopes = Array.from(new Set(targetScopes)).sort()
+              const decoded = decodeMultiScopeCursor(params.cursor, orderedScopes)
+              if (!decoded.ok) {
+                return { ok: false, error: decoded.error, message: decoded.message }
+              }
+              const nextOffsets = Object.assign({}, decoded.offsets)
               const combinedMatches = []
               const combinedRefs = []
+              const seenRefKeys = new Set()
               const limit = Math.max(1, Math.min(Number(params.max_results) || 20, 200))
               let lastPart = null
-              for (const skey of targetScopes) {
-                const subParams = Object.assign({}, params)
-                if (skey) subParams.scope_key = skey
+              let hasMore = false
+              for (let idx = 0; idx < orderedScopes.length; idx += 1) {
+                const skey = orderedScopes[idx]
+                const off = nextOffsets[skey]
+                if (off === null) continue
+                const remaining = limit - combinedMatches.length
+                if (remaining <= 0) {
+                  // Peek to confirm at least 1 unreturned match remains in subsequent scopes (no empty trailing page).
+                  const peekParams = Object.assign({}, params, {
+                    scope_key: skey,
+                    cursor: String(off),
+                    max_results: 1,
+                  })
+                  const peek = await mempipe.search(peekParams)
+                  const peekHits = peek && Array.isArray(peek.matches) ? peek.matches : []
+                  if (peekHits.length > 0) {
+                    hasMore = true
+                    break
+                  }
+                  nextOffsets[skey] = null
+                  continue
+                }
+                const subParams = Object.assign({}, params, {
+                  scope_key: skey,
+                  cursor: String(off),
+                  max_results: remaining,
+                })
                 const part = await mempipe.search(subParams)
                 lastPart = part
-                if (part && Array.isArray(part.matches)) {
-                  for (const m of part.matches) {
-                    const docRef = skey && m && Number.isInteger(Number(m.doc_id)) ? formatDocRef(skey, m.doc_id) : ''
-                    combinedMatches.push(
-                      Object.assign(
-                        skey ? { scope_key: skey } : {},
-                        docRef ? { doc_ref: docRef } : {},
-                        m,
-                      ),
-                    )
+                const partMatches = part && Array.isArray(part.matches) ? part.matches : []
+                for (const m of partMatches) {
+                  const docRef = skey && m && Number.isInteger(Number(m.doc_id)) ? formatDocRef(skey, m.doc_id) : ''
+                  const enriched = Object.assign(
+                    skey ? { scope_key: skey } : {},
+                    docRef ? { doc_ref: docRef } : {},
+                    m,
+                  )
+                  combinedMatches.push(enriched)
+                  if (m && m.source_id) {
+                    const rk = skey + '|' + m.source_id
+                    if (!seenRefKeys.has(rk)) {
+                      seenRefKeys.add(rk)
+                      combinedRefs.push({ source_id: String(m.source_id), scope_key: skey })
+                    }
                   }
                 }
-                if (part && Array.isArray(part.source_refs)) {
-                  for (const r of part.source_refs) {
-                    combinedRefs.push(Object.assign(skey ? { scope_key: skey } : {}, r))
+                if (part && part.next_cursor !== null && part.next_cursor !== undefined && /^\d+$/.test(String(part.next_cursor))) {
+                  nextOffsets[skey] = Number(part.next_cursor)
+                  if (combinedMatches.length >= limit) {
+                    hasMore = true
+                    break
                   }
+                } else {
+                  nextOffsets[skey] = null
                 }
               }
               res = Object.assign({}, lastPart || {}, {
                 mode: 'literal',
-                matches: combinedMatches.slice(0, limit),
+                matches: combinedMatches,
                 source_refs: combinedRefs,
+                next_cursor: hasMore ? encodeMultiScopeCursor(nextOffsets) : null,
+                truncated: hasMore,
               })
             } else {
               const onlyScope = targetScopes[0] || ''
@@ -4046,6 +4353,16 @@ export function registerLedger(ctx) {
 
             if (lastRemaining > 0 && overallOk) {
               void mempipe.triggerConsolidate({ scopeKey })
+            }
+            // #3: Consolidate every recipient scope whose Stage 1 was cleanly rebuilt (even when deleted source scope is now empty).
+            if (bfs.rebuiltRecipientScopes) {
+              for (const rScope of bfs.rebuiltRecipientScopes) {
+                if (rScope && rScope !== scopeKey) {
+                  void mempipe.triggerConsolidate({ scopeKey: rScope })
+                } else if (rScope === scopeKey && !(lastRemaining > 0 && overallOk)) {
+                  void mempipe.triggerConsolidate({ scopeKey: rScope })
+                }
+              }
             }
           }
 

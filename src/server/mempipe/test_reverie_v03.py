@@ -873,6 +873,124 @@ class ReverieV03KernelTests(unittest.TestCase):
                 finally:
                     eng2.close()
 
+    def test_adjacent_open_exclusion_range_seals_at_original_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_adj_open"
+            prompts: list[str] = []
+
+            def fake_call_model(cfg, model, dev, user, schema=None, schema_name="mempipe"):
+                prompts.append(user)
+                return json.dumps({
+                    "rollout_summary": f"sum_{len(prompts)}",
+                    "rollout_slug": "adj-open",
+                    "fact_claims": [],
+                })
+
+            with mock.patch.object(mempipe, "call_model", side_effect=fake_call_model):
+                eng = engine.MemoryEngine(
+                    home=home,
+                    base_url="http://127.0.0.1:1/v1",
+                    api_key="k",
+                    extract_model="m",
+                    consolidation_model="m",
+                    scope_key="ws_6666111166661111",
+                )
+                try:
+                    # Union [1, 2] and [3, None] MUST preserve original open boundary 3!
+                    merged = engine._union_seq_ranges([[1, 2]], [[3, None]])
+                    self.assertIn([1, 2], merged)
+                    self.assertIn([3, None], merged)
+
+                    eng.mark_taint_reextract("t-adj", True, exclude_seq_ranges=[[1, 2]])
+                    eng.mark_taint_reextract("t-adj", True, exclude_seq_ranges=[[3, None]])
+                    stored = engine._load_exclude_ranges(eng.conn, "t-adj")
+                    self.assertEqual(stored, [[1, 2], [3, None]])
+
+                    # Seal open range [3, None] using confirmed boundary [3, 5].
+                    seal_res = eng.seal_taint_exclude_ranges("t-adj", seal_ranges=[[3, 5]])
+                    self.assertTrue(seal_res["ok"])
+                    self.assertEqual(seal_res["ranges"], [[1, 5]])
+
+                    evs = [
+                        _make_assistant_ev(2, "EXCLUDED_OLD_2"),
+                        _make_assistant_ev(4, "EXCLUDED_OLD_4"),
+                        {
+                            "type": "tool/result",
+                            "seq": 6,
+                            "time": "2026-12-01T00:00:06Z",
+                            "data": {"message": {"role": "tool", "toolCallId": "c-6", "content": [{"type": "text", "text": "ALLOWED_TOOL_6"}]}},
+                        },
+                        _make_assistant_ev(7, "ALLOWED_ASSISTANT_7"),
+                    ]
+                    r = eng.record(adapter.from_dsh_v4_events(evs, thread_id="t-adj", cwd="/ws"))
+                    self.assertEqual(r["outcome"], "Claimed")
+                    joined = "\n".join(prompts)
+                    self.assertNotIn("EXCLUDED_OLD_2", joined)
+                    self.assertNotIn("EXCLUDED_OLD_4", joined)
+                    self.assertIn("ALLOWED_TOOL_6", joined)
+                    self.assertIn("ALLOWED_ASSISTANT_7", joined)
+                finally:
+                    eng.close()
+
+    def test_long_seqless_item_is_not_skipped_in_mixed_raw_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_mixed_cur"
+            prompts: list[str] = []
+
+            def fake_call_model(cfg, model, dev, user, schema=None, schema_name="mempipe"):
+                prompts.append(user)
+                return json.dumps({
+                    "rollout_summary": f"mixed_{len(prompts)}",
+                    "rollout_slug": "mixed",
+                    "fact_claims": [],
+                })
+
+            with mock.patch.object(mempipe, "call_model", side_effect=fake_call_model):
+                eng = engine.MemoryEngine(
+                    home=home,
+                    base_url="http://127.0.0.1:1/v1",
+                    api_key="k",
+                    extract_model="m",
+                    consolidation_model="m",
+                    scope_key="ws_7777111177771111",
+                )
+                try:
+                    eng.cfg.rollout_token_limit = 60  # 240 char window
+                    long_body = "SEQLESS_HEAD_111 " + ("M" * 420) + " SEQLESS_TAIL_999"
+                    payload = {
+                        "thread_id": "t-mixed-seq",
+                        "cwd": "/ws",
+                        "updated_at": 200,
+                        "updated_at_ms": 200_000,
+                        "last_event_seq": 2,
+                        "items": [
+                            {"type": "message", "role": "user", "seq": 1, "ts_ms": 1000, "content": [{"type": "input_text", "text": "FIRST_SEQ1_MSG"}]},
+                            {"type": "message", "role": "user", "seq": None, "ts_ms": 2000, "content": [{"type": "input_text", "text": long_body}]},
+                            {"type": "message", "role": "assistant", "seq": 2, "ts_ms": 3000, "content": [{"type": "output_text", "text": "LAST_SEQ2_MSG"}]},
+                        ],
+                    }
+                    r = eng.record(payload)
+                    self.assertEqual(r["outcome"], "Claimed")
+                    for _ in range(20):
+                        if not r.get("has_more"):
+                            break
+                        r = eng.record(payload)
+                        self.assertEqual(r["outcome"], "Claimed")
+                    self.assertFalse(r.get("has_more"))
+
+                    joined = "\n".join(prompts)
+                    self.assertEqual(joined.count("FIRST_SEQ1_MSG"), 1)
+                    self.assertEqual(joined.count("SEQLESS_HEAD_111"), 1)
+                    self.assertEqual(joined.count("SEQLESS_TAIL_999"), 1)
+                    self.assertEqual(joined.count("LAST_SEQ2_MSG"), 1)
+
+                    # Re-running same payload is SkippedUpToDate (idempotent).
+                    r_again = eng.record(payload)
+                    self.assertEqual(r_again["outcome"], "SkippedUpToDate")
+                finally:
+                    eng.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()

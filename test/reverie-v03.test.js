@@ -1072,3 +1072,712 @@ test('PR2-8: fallback migration reruns serially when workspaceRegistry attaches 
   await new Promise((r) => setImmediate(r))
   assert.deepEqual(ctrlCalls, [true], 'control group must run exactly once with valid mappings')
 })
+
+function seedSimpleScopeDb(nextRoot, skey, { rows = [], summary = '', pubEpoch = 0, digest = '', lineage = [] } = {}) {
+  const scDir = join(nextRoot, 'scopes', skey)
+  mkdirSync(join(scDir, 'memories_v2', 'rollout_summaries'), { recursive: true })
+  const db = new DatabaseSync(join(scDir, 'memories_v2_1.sqlite'))
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS stage1_outputs(
+        thread_id TEXT PRIMARY KEY, source_updated_at INTEGER NOT NULL,
+        raw_memory TEXT NOT NULL, rollout_summary TEXT NOT NULL, rollout_slug TEXT,
+        generated_at INTEGER NOT NULL, usage_count INTEGER, last_usage INTEGER,
+        selected_for_phase2 INTEGER NOT NULL DEFAULT 0,
+        selected_for_phase2_source_updated_at INTEGER,
+        needs_sync INTEGER NOT NULL DEFAULT 0, sync_cwd TEXT NOT NULL DEFAULT '',
+        sync_rollout_path TEXT NOT NULL DEFAULT '', output_gen INTEGER NOT NULL DEFAULT 1,
+        retention_state TEXT NOT NULL DEFAULT 'active', scope_key TEXT NOT NULL DEFAULT '',
+        archived_at INTEGER, taint_reextract_pending INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS thread_state(thread_id TEXT PRIMARY KEY, memory_mode TEXT NOT NULL DEFAULT 'enabled');
+      CREATE TABLE IF NOT EXISTS l2_publications(pub_epoch INTEGER PRIMARY KEY AUTOINCREMENT, pub_digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS l2_source_lineage(thread_id TEXT PRIMARY KEY, first_pub_epoch INTEGER NOT NULL, removed_pub_epoch INTEGER);
+      CREATE TABLE IF NOT EXISTS rv_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS rv_deny(kind TEXT NOT NULL, target_id TEXT NOT NULL, denied_at_ms INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT 'user_delete', PRIMARY KEY(kind, target_id));
+    `)
+    const now = Math.floor(Date.now() / 1000)
+    for (const r of rows) {
+      db.prepare(
+        'INSERT OR REPLACE INTO stage1_outputs(thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at, scope_key) VALUES(?,?,?,?,?,?,?)',
+      ).run(r.id, now, '', r.summary, r.slug, now, skey)
+      db.prepare('INSERT OR REPLACE INTO thread_state(thread_id, memory_mode) VALUES(?, ?)').run(r.id, 'enabled')
+      writeFileSync(join(scDir, 'memories_v2', 'rollout_summaries', r.slug + '.md'), `thread_id: ${r.id}\n${r.summary}\n`, 'utf8')
+    }
+    if (summary) {
+      writeFileSync(join(scDir, 'memories_v2', 'memory_summary.md'), summary, 'utf8')
+    }
+    if (pubEpoch > 0) {
+      db.prepare('INSERT INTO l2_publications(pub_epoch, pub_digest, created_at_ms) VALUES(?, ?, ?)').run(pubEpoch, digest, Date.now())
+    }
+    for (const ln of lineage) {
+      db.prepare('INSERT OR REPLACE INTO l2_source_lineage(thread_id, first_pub_epoch, removed_pub_epoch) VALUES(?, ?, ?)').run(ln.threadId, ln.first, ln.removed ?? null)
+    }
+    db.prepare('INSERT OR REPLACE INTO rv_meta(key, value) VALUES(?, ?)').run('scope_key', skey)
+  } finally {
+    db.close()
+  }
+}
+
+test('test_delete_invalidates_recipient_l2_before_new_session_injection', async () => {
+  const { createHash } = await import('node:crypto')
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-3-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  const badSummaryB = 'v1\n\n## User Profile\n- contains A_SENTINEL_3344\n\n## User preferences\n\n## General Tips\n\n## What\'s in Memory\n'
+  seedSimpleScopeDb(nextRoot, wsA, { rows: [{ id: 'ses-a-3', summary: 'A_SENTINEL_3344', slug: 'a3' }] })
+  seedSimpleScopeDb(nextRoot, wsB, {
+    rows: [{ id: 'ses-b-3', summary: 'uses A_SENTINEL_3344', slug: 'b3' }],
+    summary: badSummaryB,
+    pubEpoch: 1,
+    digest: createHash('sha256').update(badSummaryB, 'utf8').digest('hex'),
+    lineage: [{ threadId: 'ses-b-3', first: 1, removed: null }],
+  })
+
+  const makePlugin = () => {
+    const routes = {}
+    const listeners = {}
+    const disposers = []
+    const sessB = {
+      id: 'ses-b-3',
+      header: { id: 'ses-b-3', cwd: wsBDir },
+      surface: { nodes: [] },
+      log: [
+        { type: 'session', id: 'ses-b-3', cwd: wsBDir, createdAt: 1700000001000 },
+        { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B_CLEAN_USER' }] } },
+        { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'A_SENTINEL_3344' }] } } },
+      ],
+      isOwnSeq: () => true,
+      readEvents: async (f = 0, t = 10) => sessB.log.slice(f, t),
+    }
+    let llmConsolidateCalls = 0
+    const fakeLlm = {
+      listProviders: () => [{ id: 'p', name: 'P' }],
+      listModels: async () => [{ id: 'm', name: 'M' }],
+      async *stream(opts) {
+        const joined = JSON.stringify(opts || {})
+        if (joined.includes('memory_summary.md')) {
+          llmConsolidateCalls += 1
+          yield {
+            type: 'tool-call-delta',
+            index: 0,
+            id: 'call_w',
+            name: 'write',
+            argumentsDelta: JSON.stringify({
+              path: 'memory_summary.md',
+              content: 'v1\n\n## User Profile\n- B_CLEAN_PUBLISHED\n\n## User preferences\n\n## General Tips\n\n## What\'s in Memory\n',
+            }),
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield {
+          type: 'text-delta',
+          text: JSON.stringify({ rollout_summary: 'B_CLEAN_REBUILT', rollout_slug: 'b3-clean', fact_claims: [] }),
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    plugin.apply({
+      effect(fn) {
+        const d = fn()
+        if (typeof d === 'function') disposers.push(d)
+      },
+      on(n, fn) { listeners[n] = fn; return () => {} },
+      inject(deps, cb) {
+        const k = deps[0]
+        if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (s) => { routes[s.path] = s.handler; return () => {} } } })
+        if (k === 'llm') cb({ llm: fakeLlm })
+        if (k === 'sessions') cb({ on: (n, fn) => { listeners[n] = fn }, sessions: { list: () => [sessB], get: (id) => (id === sessB.id ? sessB : null) } })
+        if (k === 'workspaceRegistry') {
+          cb({
+            workspaceRegistry: {
+              list: () => [
+                { id: 'wa', title: 'a', path: wsADir, sessionIds: ['ses-a-3'] },
+                { id: 'wb', title: 'b', path: wsBDir, sessionIds: ['ses-b-3'] },
+              ],
+              get: () => undefined,
+            },
+          })
+        }
+      },
+    })
+    return { routes, listeners, disposers, getConsolidateCalls: () => llmConsolidateCalls }
+  }
+
+  process.env.DSH_HOME = tempHome
+  let inst = makePlugin()
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-a-3', wsA, 'workspace', wsADir, Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b-3', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,NULL)").run(wsA, wsB, 'ses-b-3', 'tool', 'ses-a-3', 2)
+    } finally {
+      cdb.close()
+    }
+
+    const delRes = await callRoute(inst.routes['/plugins/immersive-companion/memory/session'], 'DELETE', {
+      sessionId: 'ses-a-3',
+      scopeKey: wsA,
+    })
+    assert.equal(delRes.status, 200)
+    // Wait briefly for recipient background consolidation to kick or settle; test stale-summary invalidation BEFORE restart.
+    const dbB = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      const invalRow = dbB.prepare("SELECT value FROM rv_meta WHERE key='l2_invalidated_pending_publish'").get()
+      // Either still invalidated (and skeleton on disk) or already republished cleanly without A_SENTINEL_3344.
+      const sumDisk = readFileSync(join(nextRoot, 'scopes', wsB, 'memories_v2', 'memory_summary.md'), 'utf8')
+      assert.equal(sumDisk.includes('A_SENTINEL_3344'), false, 'old sentinel must be scrubbed immediately')
+      if (!invalRow) {
+        assert.ok(sumDisk.includes('B_CLEAN_PUBLISHED') || !sumDisk.includes('A_SENTINEL_3344'))
+      }
+    } finally {
+      dbB.close()
+    }
+
+    // Restart plugin and simulate a brand new session B-new BEFORE any new publish completes (force pending flag to test gate directly).
+    for (const d of inst.disposers) { try { await d() } catch {} }
+    const dbBSet = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'))
+    try {
+      dbBSet.prepare("INSERT OR REPLACE INTO rv_meta(key, value) VALUES('l2_invalidated_pending_publish', '1')").run()
+      writeFileSync(join(nextRoot, 'scopes', wsB, 'memories_v2', 'memory_summary.md'), badSummaryB, 'utf8')
+    } finally {
+      dbBSet.close()
+    }
+    inst = makePlugin()
+    const sessBNew = { id: 'ses-b-new', header: { id: 'ses-b-new', cwd: wsBDir }, surface: { nodes: [] }, log: [] }
+    const dBefore = await inst.listeners['agent/pre-step'](
+      { agent: { id: sessBNew.id, session: sessBNew }, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }] }),
+    )
+    assert.equal(JSON.stringify(dBefore.messages).includes('A_SENTINEL_3344'), false, 'invalidated L2 must NEVER inject even if stale file exists')
+
+    // Now simulate clean publish clearing invalidation flag -> new session receives B_CLEAN_PUBLISHED.
+    const cleanSum = 'v1\n\n## User Profile\n- B_CLEAN_PUBLISHED\n\n## User preferences\n\n## General Tips\n\n## What\'s in Memory\n'
+    const dbBClear = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'))
+    try {
+      dbBClear.prepare("DELETE FROM rv_meta WHERE key='l2_invalidated_pending_publish'").run()
+      writeFileSync(join(nextRoot, 'scopes', wsB, 'memories_v2', 'memory_summary.md'), cleanSum, 'utf8')
+      dbBClear.prepare('INSERT INTO l2_publications(pub_digest, created_at_ms) VALUES(?, ?)').run(
+        createHash('sha256').update(cleanSum, 'utf8').digest('hex'),
+        Date.now(),
+      )
+    } finally {
+      dbBClear.close()
+    }
+    const dAfter = await inst.listeners['agent/pre-step'](
+      { agent: { id: 'ses-b-new-2', session: { id: 'ses-b-new-2', header: { id: 'ses-b-new-2', cwd: wsBDir }, surface: { nodes: [] }, log: [] } }, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi again' }], source: { kind: 'user' } }] }),
+    )
+    assert.equal(JSON.stringify(dAfter.messages).includes('B_CLEAN_PUBLISHED'), true, 'clean published L2 resumes injection')
+    assert.equal(JSON.stringify(dAfter.messages).includes('A_SENTINEL_3344'), false)
+  } finally {
+    for (const d of inst.disposers) { try { await d() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_delete_bfs_screens_l2_recipient_scope', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-4a-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  seedSimpleScopeDb(nextRoot, wsA, {
+    rows: [{ id: 'ses-a-l2', summary: 'contains TOKEN_L2_ALPHA_55', slug: 'al2' }],
+    pubEpoch: 1,
+    digest: 'd1',
+    lineage: [{ threadId: 'ses-a-l2', first: 1, removed: null }],
+  })
+  // B's Stage 1 exists ONLY in wsB DB (NOT in wsA)!
+  seedSimpleScopeDb(nextRoot, wsB, {
+    rows: [{ id: 'ses-b-l2-rec', summary: 'learned TOKEN_L2_ALPHA_55 from profile', slug: 'bl2' }],
+  })
+
+  const routes = {}
+  const disposers = []
+  const sessB = {
+    id: 'ses-b-l2-rec',
+    header: { id: 'ses-b-l2-rec', cwd: wsBDir },
+    surface: { nodes: [] },
+    log: [
+      { type: 'session', id: 'ses-b-l2-rec', cwd: wsBDir, createdAt: 1700000001000 },
+      { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B_OWN_L2_KEEP' }] } },
+      { type: 'user/message', seq: 2, time: 1700000003000, data: { source: { kind: 'reverie-profile', scopeKey: wsA }, content: [{ type: 'text', text: 'TOKEN_L2_ALPHA_55' }] } },
+    ],
+    isOwnSeq: () => true,
+    readEvents: async (f = 0, t = 10) => sessB.log.slice(f, t),
+  }
+  const fakeLlm = {
+    listProviders: () => [{ id: 'p', name: 'P' }],
+    listModels: async () => [{ id: 'm', name: 'M' }],
+    async *stream() {
+      yield { type: 'text-delta', text: JSON.stringify({ rollout_summary: 'B_REBUILT_CLEAN_ONLY', rollout_slug: 'bl2-clean', fact_claims: [] }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (s) => { routes[s.path] = s.handler; return () => {} } } })
+      if (k === 'llm') cb({ llm: fakeLlm })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => [sessB], get: (id) => (id === sessB.id ? sessB : null) } })
+      if (k === 'workspaceRegistry') {
+        cb({ workspaceRegistry: { list: () => [{ id: 'wa', title: 'a', path: wsADir, sessionIds: ['ses-a-l2'] }, { id: 'wb', title: 'b', path: wsBDir, sessionIds: ['ses-b-l2-rec'] }], get: () => undefined } })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b-l2-rec', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,NULL)").run(wsA, wsB, 'ses-b-l2-rec', 'profile', 'l2:1', 2)
+    } finally {
+      cdb.close()
+    }
+
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', { sessionId: 'ses-a-l2', scopeKey: wsA })
+    assert.equal(delRes.status, 200)
+    assert.equal(delRes.json.taintedSessions.includes('ses-b-l2-rec'), true, 'B in recipient DB must be screened and tainted')
+
+    const dbA = new DatabaseSync(join(nextRoot, 'scopes', wsA, 'memories_v2_1.sqlite'), { readOnly: true })
+    const dbB = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      assert.equal(dbA.prepare("SELECT COUNT(*) AS c FROM stage1_outputs WHERE thread_id='ses-b-l2-rec'").get().c, 0)
+      const rowB = dbB.prepare("SELECT rollout_summary, taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-l2-rec'").get()
+      assert.ok(rowB)
+      assert.equal(rowB.rollout_summary.includes('TOKEN_L2_ALPHA_55'), false)
+      assert.equal(rowB.taint_reextract_pending, 0)
+    } finally {
+      dbA.close()
+      dbB.close()
+    }
+  } finally {
+    for (const d of disposers) { try { await d() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_delete_retry_keeps_origin_window_after_scope_resolution', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-4b-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  seedSimpleScopeDb(nextRoot, wsA, { rows: [{ id: 'ses-a-orig', summary: 'ORIGIN_SECRET_4411', slug: 'a-orig' }] })
+
+  const routes = {}
+  const disposers = []
+  const capturedPrompts = []
+  let bResolved = false
+  const sessB = {
+    id: 'ses-b-later',
+    header: { id: 'ses-b-later', cwd: wsBDir },
+    surface: { nodes: [] },
+    log: [
+      { type: 'session', id: 'ses-b-later', cwd: wsBDir, createdAt: 1700000001000 },
+      { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B_LOCAL_KEEP_1' }] } },
+      { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'ORIGIN_SECRET_4411' }] } } },
+      { type: 'assistant/message', seq: 3, time: 1700000004000, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'B_LOCAL_REPLY_3' }] } } },
+    ],
+    isOwnSeq: () => true,
+    readEvents: async (f = 0, t = 10) => sessB.log.slice(f, t),
+  }
+  const fakeLlm = {
+    listProviders: () => [{ id: 'p', name: 'P' }],
+    listModels: async () => [{ id: 'm', name: 'M' }],
+    async *stream(opts) {
+      capturedPrompts.push(JSON.stringify(opts || {}))
+      yield { type: 'text-delta', text: JSON.stringify({ rollout_summary: 'B_ONLY_CLEAN', rollout_slug: 'b-only', fact_claims: [] }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (s) => { routes[s.path] = s.handler; return () => {} } } })
+      if (k === 'llm') cb({ llm: fakeLlm })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => (bResolved ? [sessB] : []), get: (id) => (bResolved && id === sessB.id ? sessB : null) } })
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-a-orig', wsA, 'workspace', wsADir, Date.now())
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,?)").run(wsA, '', 'ses-b-later', 'tool', 'ses-a-orig', 2, 2)
+    } finally {
+      cdb.close()
+    }
+
+    // Delete A while B scope is completely unresolved -> pending unresolved_scope with origin_source_id='ses-a-orig'.
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', { sessionId: 'ses-a-orig', scopeKey: wsA })
+    assert.equal(delRes.status, 502)
+    const cdb1 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      const row = cdb1.prepare("SELECT stage, origin_source_id, exclude_ranges_json FROM pending_delete_propagations WHERE target_session_id='ses-b-later'").get()
+      assert.equal(row.stage, 'unresolved_scope')
+      assert.equal(row.origin_source_id, 'ses-a-orig')
+      assert.ok(row.exclude_ranges_json.includes('[2,2]'))
+    } finally {
+      cdb1.close()
+    }
+
+    // Resolve B scope and trigger retry -> seq=2 from A MUST stay excluded while seq=1 & seq=3 remain!
+    seedSimpleScopeDb(nextRoot, wsB, { rows: [{ id: 'ses-b-later', summary: 'stale ORIGIN_SECRET_4411', slug: 'b-later' }] })
+    bResolved = true
+    await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', {})
+    const joined = capturedPrompts.join('\n')
+    assert.equal(joined.includes('ORIGIN_SECRET_4411'), false, 'origin window seq=2 must be excluded on retry')
+    assert.equal(joined.includes('B_LOCAL_KEEP_1'), true)
+    assert.equal(joined.includes('B_LOCAL_REPLY_3'), true)
+
+    const cdb2 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      const row2 = cdb2.prepare("SELECT status FROM pending_delete_propagations WHERE target_session_id='ses-b-later'").get()
+      assert.equal(row2.status, 'done')
+    } finally {
+      cdb2.close()
+    }
+  } finally {
+    for (const d of disposers) { try { await d() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_delete_bfs_unions_fanin_taint_windows', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-4c-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  const wsCDir = join(tempHome, 'proj-c')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  mkdirSync(wsCDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  const wsC = scopeKeyForWorkspacePath(wsCDir)
+  seedSimpleScopeDb(nextRoot, wsA, { rows: [{ id: 'ses-a-fan', summary: 'A_FAN', slug: 'af' }] })
+  seedSimpleScopeDb(nextRoot, wsB, {
+    rows: [
+      { id: 'ses-b1', summary: 'B1_REF', slug: 'b1' },
+      { id: 'ses-b2', summary: 'B2_REF', slug: 'b2' },
+    ],
+  })
+  seedSimpleScopeDb(nextRoot, wsC, { rows: [{ id: 'ses-c-fan', summary: 'C_OLD_BOTH', slug: 'cf' }] })
+
+  const mk = (id, cwd, log) => ({ id, header: { id, cwd }, surface: { nodes: [] }, log, isOwnSeq: () => true, readEvents: async (f = 0, t = 20) => log.slice(f, t) })
+  const sB1 = mk('ses-b1', wsBDir, [
+    { type: 'session', id: 'ses-b1', cwd: wsBDir, createdAt: 1700000001000 },
+    { type: 'user/message', seq: 1, time: 1700000001500, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B1_KEEP_USER' }] } },
+    { type: 'tool/result', seq: 2, time: 1700000002000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'FROM_A' }] } } },
+  ])
+  const sB2 = mk('ses-b2', wsBDir, [
+    { type: 'session', id: 'ses-b2', cwd: wsBDir, createdAt: 1700000001000 },
+    { type: 'user/message', seq: 1, time: 1700000001500, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B2_KEEP_USER' }] } },
+    { type: 'tool/result', seq: 2, time: 1700000002000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'FROM_A' }] } } },
+  ])
+  const sC = mk('ses-c-fan', wsCDir, [
+    { type: 'session', id: 'ses-c-fan', cwd: wsCDir, createdAt: 1700000001000 },
+    { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'C_KEEP_START_1' }] } },
+    { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'TAINT_FROM_B1_SEQ2' }] } } },
+    { type: 'assistant/message', seq: 3, time: 1700000004000, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'C_CLEAN_MID_3' }] } } },
+    { type: 'tool/result', seq: 4, time: 1700000005000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'TAINT_FROM_B2_SEQ4' }] } } },
+    { type: 'assistant/message', seq: 5, time: 1700000006000, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'C_CLEAN_TAIL_5' }] } } },
+  ])
+
+  const routes = {}
+  const disposers = []
+  const cPrompts = []
+  const fakeLlm = {
+    listProviders: () => [{ id: 'p', name: 'P' }],
+    listModels: async () => [{ id: 'm', name: 'M' }],
+    async *stream(opts) {
+      const txt = JSON.stringify(opts || {})
+      if (txt.includes('C_KEEP_START_1')) cPrompts.push(txt)
+      yield { type: 'text-delta', text: JSON.stringify({ rollout_summary: 'CLEAN_FANIN', rollout_slug: 'clean', fact_claims: [] }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (s) => { routes[s.path] = s.handler; return () => {} } } })
+      if (k === 'llm') cb({ llm: fakeLlm })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => [sB1, sB2, sC], get: (id) => ({ 'ses-b1': sB1, 'ses-b2': sB2, 'ses-c-fan': sC }[id] || null) } })
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'a', path: wsADir, sessionIds: ['ses-a-fan'] },
+              { id: 'wb', title: 'b', path: wsBDir, sessionIds: ['ses-b1', 'ses-b2'] },
+              { id: 'wc', title: 'c', path: wsCDir, sessionIds: ['ses-c-fan'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b1', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b2', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-c-fan', wsC, 'workspace', wsCDir, Date.now())
+      // A -> B1, A -> B2; B1 -> C (bounded seq 2..2), B2 -> C (bounded seq 4..4)
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,NULL)").run(wsA, wsB, 'ses-b1', 'tool', 'ses-a-fan', 2)
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,NULL)").run(wsA, wsB, 'ses-b2', 'tool', 'ses-a-fan', 2)
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,?)").run(wsB, wsC, 'ses-c-fan', 'tool', 'ses-b1', 2, 2)
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,?)").run(wsB, wsC, 'ses-c-fan', 'tool', 'ses-b2', 4, 4)
+    } finally {
+      cdb.close()
+    }
+
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', { sessionId: 'ses-a-fan', scopeKey: wsA })
+    assert.equal(delRes.status, 200)
+    // Last rebuild prompt for C MUST exclude BOTH seq 2 AND seq 4 while preserving seq 1, 3, and 5!
+    const lastC = cPrompts[cPrompts.length - 1]
+    assert.ok(lastC, 'C must be rebuilt')
+    assert.equal(lastC.includes('TAINT_FROM_B1_SEQ2'), false)
+    assert.equal(lastC.includes('TAINT_FROM_B2_SEQ4'), false)
+    assert.equal(lastC.includes('C_CLEAN_MID_3'), true)
+    assert.equal(lastC.includes('C_CLEAN_TAIL_5'), true)
+    const dbC = new DatabaseSync(join(nextRoot, 'scopes', wsC, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      const ex = JSON.parse(dbC.prepare("SELECT value FROM rv_meta WHERE key='taint_exclude_ranges:ses-c-fan'").get().value)
+      assert.deepEqual(ex, [[2, 2], [4, 4]])
+    } finally {
+      dbC.close()
+    }
+  } finally {
+    for (const d of disposers) { try { await d() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_delete_retry_keeps_skipped_work_pending', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r2-4d-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  seedSimpleScopeDb(nextRoot, wsA, { rows: [{ id: 'ses-a-skip', summary: 'A_SKIP_SECRET', slug: 'as' }] })
+  seedSimpleScopeDb(nextRoot, wsB, { rows: [{ id: 'ses-b-skip', summary: 'stale A_SKIP_SECRET', slug: 'bs' }] })
+
+  let llmEnabled = false
+  const routes = {}
+  const disposers = []
+  const sessB = {
+    id: 'ses-b-skip',
+    header: { id: 'ses-b-skip', cwd: wsBDir },
+    surface: { nodes: [] },
+    log: [
+      { type: 'session', id: 'ses-b-skip', cwd: wsBDir, createdAt: 1700000001000 },
+      { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B_SURVIVE' }] } },
+      { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'A_SKIP_SECRET' }] } } },
+    ],
+    isOwnSeq: () => true,
+    readEvents: async (f = 0, t = 10) => sessB.log.slice(f, t),
+  }
+  const dynamicLlm = {
+    listProviders: () => (llmEnabled ? [{ id: 'p', name: 'P' }] : []),
+    listModels: async () => (llmEnabled ? [{ id: 'm', name: 'M' }] : []),
+    async *stream() {
+      yield { type: 'text-delta', text: JSON.stringify({ rollout_summary: 'B_RECOVERED', rollout_slug: 'bs-ok', fact_claims: [] }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (s) => { routes[s.path] = s.handler; return () => {} } } })
+      if (k === 'llm') cb({ llm: dynamicLlm })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => [sessB], get: (id) => (id === sessB.id ? sessB : null) } })
+      if (k === 'workspaceRegistry') {
+        cb({ workspaceRegistry: { list: () => [{ id: 'wa', title: 'a', path: wsADir, sessionIds: ['ses-a-skip'] }, { id: 'wb', title: 'b', path: wsBDir, sessionIds: ['ses-b-skip'] }], get: () => undefined } })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b-skip', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,NULL)").run(wsA, wsB, 'ses-b-skip', 'tool', 'ses-a-skip', 2)
+    } finally {
+      cdb.close()
+    }
+
+    // Provider unavailable -> reextractClean returns { outcome: 'skipped', reason: 'provider_unavailable' } -> MUST stay pending & return 502!
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', { sessionId: 'ses-a-skip', scopeKey: wsA })
+    assert.equal(delRes.status, 502)
+    const cdb1 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      const r1 = cdb1.prepare("SELECT status FROM pending_delete_propagations WHERE target_session_id='ses-b-skip'").get()
+      assert.ok(r1)
+      assert.equal(r1.status, 'pending')
+    } finally {
+      cdb1.close()
+    }
+
+    // Still unavailable on retry -> MUST remain pending!
+    await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', {})
+    const cdb2 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      assert.equal(cdb2.prepare("SELECT status FROM pending_delete_propagations WHERE target_session_id='ses-b-skip'").get().status, 'pending')
+    } finally {
+      cdb2.close()
+    }
+
+    // Restore LLM provider and retry -> completes cleanly & clears pending row!
+    llmEnabled = true
+    await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', {})
+    const cdb3 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    const dbB3 = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      assert.equal(cdb3.prepare("SELECT status FROM pending_delete_propagations WHERE target_session_id='ses-b-skip'").get().status, 'done')
+      const bRow = dbB3.prepare("SELECT rollout_summary, taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-skip'").get()
+      assert.equal(bRow.rollout_summary.includes('A_SKIP_SECRET'), false)
+      assert.equal(bRow.taint_reextract_pending, 0)
+    } finally {
+      cdb3.close()
+      dbB3.close()
+    }
+  } finally {
+    for (const d of disposers) { try { await d() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('test_deferred_compaction_surface_replace_is_scope_exact', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'rv-pr2r2-8-'))
+  const rr = createReverieRecent({ nextRootDir: work })
+  const wsA = 'ws_aaaa0000aaaa0000'
+  const wsC = 'ws_cccc0000cccc0000'
+  const events = []
+  const sess = {
+    id: 'ses-comp-exact',
+    header: { id: 'ses-comp-exact' },
+    surface: { nodes: [] },
+    log: events,
+    readEvents: async (f = 0, t = events.length) => events.slice(f, t),
+    append(type, data, opts = {}) {
+      const seq = events.length
+      const ev = { type, seq, time: Date.now(), data }
+      events.push(ev)
+      if (opts.surfaceOp === 'append') sess.surface.nodes.push(seq)
+      else if (opts.surfaceOp && opts.surfaceOp.op === 'replace') {
+        const idx = sess.surface.nodes.indexOf(opts.surfaceOp.startSeq)
+        if (idx >= 0) sess.surface.nodes.splice(idx, 1, seq)
+      }
+      return ev
+    },
+  }
+  try {
+    const evA = sess.append('user/message', { role: 'user', content: [{ type: 'text', text: 'A_PROFILE_7' }], source: { kind: 'reverie-profile', scopeKey: wsA } }, { surfaceOp: 'append' })
+    const evC = sess.append('user/message', { role: 'user', content: [{ type: 'text', text: 'C_PROFILE_7' }], source: { kind: 'reverie-profile', scopeKey: wsC } }, { surfaceOp: 'append' })
+    rr.recordDelivery({ scopeKey: wsA, targetScopeKey: wsC, targetSessionId: sess.id, deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: evA.seq })
+    rr.recordDelivery({ scopeKey: wsC, targetScopeKey: wsC, targetSessionId: sess.id, deliveryKind: 'profile', sourceRef: 'l2:7', injectSeq: evC.seq })
+
+    // Queue replacement of ONLY A's node during active compaction.
+    rr.onCompactionStart(sess.id)
+    const queuedApplied = await rr.applySurfaceReplacesAsync(sess, [evA.seq], { reason: 'memory_deleted' })
+    assert.equal(queuedApplied, 0)
+
+    const taintedByScope = new Map([
+      [wsA, [{ thread_id: 'a-src', first_pub_epoch: 1, removed_pub_epoch: 8 }]],
+      [wsC, []],
+    ])
+    rr.onCompactionEnd(sess.id, sess, { taintedLineageByScope: taintedByScope })
+    for (let i = 0; i < 20 && sess.surface.nodes.includes(evA.seq); i += 1) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    assert.equal(sess.surface.nodes.includes(evA.seq), false, 'A l2:7 node must be replaced after compaction')
+    assert.equal(sess.surface.nodes.includes(evC.seq), true, 'C l2:7 node must stay intact')
+
+    const db = new DatabaseSync(join(work, 'control.sqlite'), { readOnly: true })
+    try {
+      const activeC = db.prepare("SELECT * FROM turn_deliveries WHERE target_session_id = ? AND scope_key = ? AND source_ref = 'l2:7' AND evict_seq IS NULL").all(sess.id, wsC)
+      const activeA = db.prepare("SELECT * FROM turn_deliveries WHERE target_session_id = ? AND scope_key = ? AND source_ref = 'l2:7' AND evict_seq IS NULL").all(sess.id, wsA)
+      assert.equal(activeC.length, 1, 'C active delivery must remain open')
+      assert.equal(activeA.length, 0, 'A delivery must be evicted')
+    } finally {
+      db.close()
+    }
+  } finally {
+    rr.close()
+    rmSync(work, { recursive: true, force: true })
+  }
+})

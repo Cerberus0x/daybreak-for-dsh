@@ -2774,11 +2774,27 @@ export function createMempipeRuntime({
     return writeWorker.call('rebuild_index', params, resolveLocalWriteConfig)
   }
 
+  function _seqInRangesRuntime(seq, ranges) {
+    if (!Number.isInteger(seq) || !Array.isArray(ranges)) return false
+    for (const r of ranges) {
+      if (!Array.isArray(r) || r.length < 1) continue
+      const lo = r[0]
+      const hi = r.length > 1 ? r[1] : null
+      if (!Number.isInteger(lo)) continue
+      if (hi === null || hi === undefined) {
+        if (seq >= lo) return true
+      } else if (Number.isInteger(hi) && seq >= lo && seq <= hi) {
+        return true
+      }
+    }
+    return false
+  }
+
   async function readColdEvidenceFromPersistence(
     sessionPersistence,
     sessionId,
     targetSeq,
-    { timeoutMs = 5000, maxTokens = DEFAULT_READ_MAX_TOKENS } = {},
+    { timeoutMs = 5000, maxTokens = DEFAULT_READ_MAX_TOKENS, excludeSeqRanges = [] } = {},
   ) {
     if (!sessionPersistence || typeof sessionPersistence.open !== 'function' || !sessionId || !Number.isInteger(targetSeq)) {
       return { ok: false, provenance_level: 'summary_only', reason: 'persistence_unavailable' }
@@ -2842,6 +2858,16 @@ export function createMempipeRuntime({
         for (const ev of batch) {
           if (!ev || ev.seq !== targetSeq) continue
           const msg = ev.data && ev.data.message
+          const src = (ev.data && ev.data.source) || (msg && msg.source) || null
+          if (src && src.removed === true) {
+            return { ok: false, blocked: true, provenance_level: 'summary_only', reason: 'removed_event' }
+          }
+          if (Array.isArray(excludeSeqRanges) && excludeSeqRanges.length > 0 && _seqInRangesRuntime(targetSeq, excludeSeqRanges)) {
+            const isHumanUser = ev.type === 'user/message' && (!src || !src.kind || src.kind === 'user')
+            if (!isHumanUser) {
+              return { ok: false, blocked: true, provenance_level: 'summary_only', reason: 'excluded_taint_seq' }
+            }
+          }
           const content = (msg && msg.content) || (ev.data && ev.data.content)
           const text = typeof content === 'string'
             ? content
@@ -2950,7 +2976,9 @@ export function createMempipeRuntime({
     const params = { thread_id: threadId, pending: Boolean(pending) }
     if (scopeKey) params.scope_key = scopeKey
     if (Array.isArray(excludeSeqRanges) && excludeSeqRanges.length > 0) params.exclude_seq_ranges = excludeSeqRanges
-    return writeWorker.call('mark_taint_reextract', params, resolveLocalWriteConfig)
+    const res = await writeWorker.call('mark_taint_reextract', params, resolveLocalWriteConfig)
+    invalidateSummaryCache(scopeKey)
+    return res
   }
 
   async function sealExcludeRanges(scopeKey, threadId, sealRanges = [], sealOpenAt = undefined) {
