@@ -2972,8 +2972,16 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                             "WHERE thread_id='__fact_retraction__' AND removed_pub_epoch IS NULL",
                             (pub_epoch,),
                         )
+                    has_still_quarantined = False
+                    if _has_table(conn, "stage1_outputs"):
+                        s1_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+                        if "taint_reextract_pending" in s1_cols:
+                            q_row = conn.execute(
+                                "SELECT 1 FROM stage1_outputs WHERE taint_reextract_pending != 0 LIMIT 1"
+                            ).fetchone()
+                            has_still_quarantined = q_row is not None
                     cur_inval_ver = _get_l2_invalidation_ver(conn)
-                    if claimed_inval_ver > 0 and cur_inval_ver == claimed_inval_ver:
+                    if claimed_inval_ver > 0 and cur_inval_ver == claimed_inval_ver and not has_still_quarantined:
                         conn.execute("DELETE FROM rv_meta WHERE key='l2_invalidated_pending_publish'")
                     if has_delete_tombstone:
                         conn.execute("DELETE FROM rv_meta WHERE key='phase2_needs_rebuild_after_delete'")

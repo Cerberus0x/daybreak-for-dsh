@@ -1185,3 +1185,198 @@ test('test_all_authorized_literal_search_paginates_across_scope_vector', async (
     rmSync(tempHome, { recursive: true, force: true })
   }
 })
+
+test('test_memory_read_unscoped_cold_ref_fails_closed', async () => {
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r3-1-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  seedScopeWithIndex(nextRoot, wsA, { threadId: 'ses-a-own', summary: 'ALPHA_LOCAL_DOC', slug: 'a-own' })
+
+  // Seed legacy unscoped rows, a quarantined span, and an excluded seq range inside wsA's DB.
+  const dbA = new DatabaseSync(join(nextRoot, 'scopes', wsA, 'memories_v2_1.sqlite'))
+  try {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const nowMs = Date.now()
+    dbA.prepare(
+      "INSERT INTO stage1_outputs(thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at, scope_key) VALUES('ses-b-legacy', ?, '', 'UNSCOPED_LEGACY_SUMMARY', 'b-leg', ?, '')",
+    ).run(nowSec, nowSec)
+    dbA.prepare(
+      "INSERT INTO evidence_spans(dedupe_key, scope_key, session_id, seq, role, ts_ms, text, content_hash, state) VALUES('dk-leg-span-1', '', 'ses-b-legacy-span', 1, 'user', ?, 'UNSCOPED_SPAN_TEXT', 'h-leg-1', 'active')",
+    ).run(nowMs)
+    dbA.prepare(
+      "INSERT INTO evidence_spans(dedupe_key, scope_key, session_id, seq, role, ts_ms, text, content_hash, state) VALUES('dk-a-q-4', ?, 'ses-a-own', 4, 'user', ?, 'QUARANTINED_EVENT_4', 'h-a-q-4', 'quarantined')",
+    ).run(wsA, nowMs)
+    dbA.prepare(
+      "INSERT OR REPLACE INTO rv_meta(key, value) VALUES('taint_exclude_ranges:ses-a-own', '[[5,5]]')",
+    ).run()
+  } finally {
+    dbA.close()
+  }
+
+  const tools = {}
+  const disposers = []
+  const openCalls = []
+  const readCalls = []
+  const sessA = {
+    id: 'ses-a-own',
+    header: { id: 'ses-a-own', cwd: wsADir },
+    surface: { nodes: [] },
+    log: [],
+  }
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'tools') cb({ effect: (fn) => void fn(), tools: { register: (spec) => { tools[spec.name] = spec; return () => {} } } })
+      if (k === 'sessions') cb({ on: () => {}, sessions: { list: () => [sessA], get: (id) => (id === sessA.id ? sessA : null) } })
+      if (k === 'sessionPersistence') {
+        cb({
+          sessionPersistence: {
+            async open(id) {
+              openCalls.push(id)
+              return {
+                inheritedEventCount: 0,
+                async read(offset, length) {
+                  readCalls.push({ id, offset, length })
+                  if (id === 'ses-a-own') {
+                    return {
+                      events: [
+                        { seq: 3, type: 'user/message', data: { content: [{ type: 'text', text: 'ALPHA_OWN_COLD_3' }] } },
+                        { seq: 4, type: 'user/message', data: { content: [{ type: 'text', text: 'QUARANTINED_EVENT_4' }] } },
+                        { seq: 5, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'EXCLUDED_TAINT_5' }] } } },
+                      ].filter((e) => e.seq >= offset && e.seq < offset + length),
+                    }
+                  }
+                  return {
+                    events: [{ seq: 7, type: 'user/message', data: { content: [{ type: 'text', text: 'LEGACY_B_SECRET_7' }] } }],
+                  }
+                },
+                async close() {},
+              }
+            },
+          },
+        })
+      }
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'alpha', path: wsADir, sessionIds: ['ses-a-own'] },
+              { id: 'wb', title: 'beta', path: wsBDir, sessionIds: ['ses-b-unindexed', 'ses-b-legacy'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdbWrite = new DatabaseSync(ctrlDbPath)
+    try {
+      cdbWrite.prepare(
+        "INSERT OR REPLACE INTO rv_deny(kind, target_id, scope_key, denied_at_ms, reason) VALUES('session', 'ses-denied', ?, ?, 'user_delete')",
+      ).run(wsB, Date.now())
+    } finally {
+      cdbWrite.close()
+    }
+
+    // 1. Completely unindexed cross-project session:seq must fail closed without persistence access.
+    const rUnidx = await tools.memory_read.execute(
+      { evidence_ref: 'ses-b-unindexed:7' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-1' },
+    )
+    assert.equal(rUnidx.ok, false)
+    assert.equal(rUnidx.error, 'scope_forbidden')
+    assert.equal(String(rUnidx.content || '').includes('LEGACY_B_SECRET_7'), false)
+
+    // 2. Legacy stage1_outputs row with empty scope_key in A's DB must fail closed without leaking summary or opening persistence.
+    const rLegS1 = await tools.memory_read.execute(
+      { evidence_ref: 'ses-b-legacy:7' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-2' },
+    )
+    assert.equal(rLegS1.ok, false)
+    assert.equal(rLegS1.error, 'scope_forbidden')
+    assert.equal(String(rLegS1.content || '').includes('UNSCOPED_LEGACY_SUMMARY'), false)
+    assert.equal(String(rLegS1.content || '').includes('LEGACY_B_SECRET_7'), false)
+
+    // 3. Legacy evidence_spans row with empty scope_key in A's DB must fail closed without opening persistence.
+    const rLegSp = await tools.memory_read.execute(
+      { evidence_ref: 'ses-b-legacy-span:9' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-3' },
+    )
+    assert.equal(rLegSp.ok, false)
+    assert.equal(rLegSp.error, 'scope_forbidden')
+
+    // 4. Denied session must fail closed without opening persistence.
+    const rDenied = await tools.memory_read.execute(
+      { evidence_ref: 'ses-denied:1' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-4' },
+    )
+    assert.equal(rDenied.ok, false)
+
+    assert.equal(openCalls.length, 0, 'persistence open must NOT be called for rejected refs')
+    assert.equal(readCalls.length, 0, 'persistence read must NOT be called for rejected refs')
+
+    const cdb = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    try {
+      const badCnt = cdb.prepare(
+        "SELECT COUNT(*) AS c FROM turn_deliveries WHERE source_ref IN ('ses-b-unindexed', 'ses-b-legacy', 'ses-b-legacy-span', 'ses-denied')",
+      ).get().c
+      assert.equal(badCnt, 0, 'must NOT create deliveries for rejected cold refs')
+    } finally {
+      cdb.close()
+    }
+
+    // 5. Positive control: A's own legal cold ref succeeds.
+    const rOwn = await tools.memory_read.execute(
+      { evidence_ref: 'ses-a-own:3' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-5' },
+    )
+    assert.equal(rOwn.ok, true)
+    assert.equal(rOwn.content, 'ALPHA_OWN_COLD_3')
+    assert.equal(rOwn.provenance_level, 'raw_event')
+
+    // 6. Quarantined seq in A's own session must stay rejected without falling back to cold read.
+    const readsBeforeQ = readCalls.length
+    const rQuar = await tools.memory_read.execute(
+      { evidence_ref: 'ses-a-own:4' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-6' },
+    )
+    assert.equal(rQuar.ok, false)
+    assert.equal(String(rQuar.content || '').includes('QUARANTINED_EVENT_4'), false)
+    assert.equal(readCalls.length, readsBeforeQ, 'quarantined seq must NOT fall back to cold persistence read')
+
+    // 7. Excluded taint range seq in A's own session must fail closed.
+    const rExcl = await tools.memory_read.execute(
+      { evidence_ref: 'ses-a-own:5' },
+      { agent: { id: sessA.id, session: sessA }, callId: 'u-7' },
+    )
+    assert.equal(rExcl.ok, false)
+    assert.equal(rExcl.error, 'evidence_excluded')
+    assert.equal(String(rExcl.content || '').includes('EXCLUDED_TAINT_5'), false)
+  } finally {
+    for (const d of disposers) {
+      try { await d() } catch {}
+    }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})

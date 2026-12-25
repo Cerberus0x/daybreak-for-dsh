@@ -1018,6 +1018,92 @@ class ReverieV04Tests(unittest.TestCase):
             finally:
                 eng2.close()
 
+    def test_read_evidence_unscoped_rows_never_authorize_current_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "scope_unscoped"
+            scope = "ws_1111aaaa1111aaaa"
+            eng = engine.MemoryEngine(
+                home=home,
+                base_url="http://127.0.0.1:1/v1",
+                api_key="k",
+                extract_model="m",
+                consolidation_model="m",
+                scope_key=scope,
+            )
+            try:
+                now = int(time.time())
+                now_ms = now * 1000
+                with mempipe.tx(eng.conn):
+                    eng.conn.execute(
+                        "INSERT INTO stage1_outputs(thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at, scope_key) "
+                        "VALUES('ses-legacy-s1', ?, '', 'LEGACY_SECRET_SUMMARY', 'leg-s1', ?, '')",
+                        (now, now),
+                    )
+                    eng.conn.execute(
+                        "INSERT INTO stage1_outputs(thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at, scope_key) "
+                        "VALUES('ses-scoped-s1', ?, '', 'SCOPED_OK_SUMMARY', 'sc-s1', ?, ?)",
+                        (now, now, scope),
+                    )
+                    eng.conn.execute(
+                        "INSERT INTO evidence_spans(dedupe_key, scope_key, session_id, seq, role, ts_ms, text, content_hash, state) "
+                        "VALUES('dk-leg-sp-7', '', 'ses-legacy-sp', 7, 'user', ?, 'LEGACY_SECRET_SPAN', 'hash-leg-7', 'active')",
+                        (now_ms,),
+                    )
+                span_id = int(
+                    eng.conn.execute(
+                        "SELECT span_id FROM evidence_spans WHERE session_id='ses-legacy-sp' AND seq=7"
+                    ).fetchone()[0]
+                )
+
+                # Empty scope_key in stage1_outputs must NOT authorize current scope or leak summary_fallback.
+                r_s1 = eng.read_evidence(evidence_ref="ses-legacy-s1:5")
+                self.assertFalse(r_s1["session_in_scope"])
+                self.assertEqual(r_s1["summary_fallback"], "")
+                self.assertEqual(r_s1["content"], "")
+
+                # Empty scope_key in evidence_spans must NOT authorize cold lookup of another seq in that session.
+                r_sp_cold = eng.read_evidence(evidence_ref="ses-legacy-sp:9")
+                self.assertFalse(r_sp_cold["session_in_scope"])
+                self.assertEqual(r_sp_cold["summary_fallback"], "")
+
+                # Direct lookup of empty-scope evidence_spans row (by sid:seq or span:<id>) must fail closed.
+                with self.assertRaises(retrieval.RetrievalError):
+                    eng.read_evidence(evidence_ref="ses-legacy-sp:7")
+                with self.assertRaises(retrieval.RetrievalError):
+                    eng.read_evidence(evidence_ref=f"span:{span_id}")
+
+                # Empty caller scope_key must never authorize session_in_scope either.
+                r_empty_caller = retrieval.read_evidence(home, eng.conn, evidence_ref="ses-legacy-s1:5", scope_key="")
+                self.assertFalse(r_empty_caller["session_in_scope"])
+
+                # Properly scoped row still authorizes and returns summary_fallback.
+                r_ok = eng.read_evidence(evidence_ref="ses-scoped-s1:5")
+                self.assertTrue(r_ok["session_in_scope"])
+                self.assertEqual(r_ok["summary_fallback"], "SCOPED_OK_SUMMARY")
+            finally:
+                eng.close()
+
+            # Legacy DB whose stage1_outputs table lacks a scope_key column must fail closed when scope_key is set.
+            legacy_home = Path(tmp) / "legacy_no_col"
+            legacy_home.mkdir(parents=True, exist_ok=True)
+            lconn = sqlite3.connect(legacy_home / "memories_v2_1.sqlite")
+            lconn.row_factory = sqlite3.Row
+            try:
+                lconn.execute(
+                    "CREATE TABLE stage1_outputs(thread_id TEXT PRIMARY KEY, rollout_summary TEXT NOT NULL)"
+                )
+                lconn.execute(
+                    "INSERT INTO stage1_outputs(thread_id, rollout_summary) VALUES('ses-nocol', 'NOCOL_SECRET')"
+                )
+                lconn.commit()
+                r_nocol = retrieval.read_evidence(
+                    legacy_home, lconn, evidence_ref="ses-nocol:3", scope_key=scope
+                )
+                self.assertFalse(r_nocol["session_in_scope"])
+                self.assertEqual(r_nocol["summary_fallback"], "")
+            finally:
+                lconn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

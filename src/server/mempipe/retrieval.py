@@ -379,13 +379,23 @@ def _is_ineligible_session(conn, session_id: str) -> bool:
     return False
 
 
-def _eligible_summary_fallback(conn, session_id: str) -> str:
+def _eligible_summary_fallback(conn, session_id: str, *, scope_key: str = "") -> str:
     if not session_id or _is_ineligible_session(conn, session_id) or not _table_exists(conn, "stage1_outputs"):
         return ""
-    row = conn.execute(
-        "SELECT rollout_summary FROM stage1_outputs WHERE thread_id=?",
-        (str(session_id),),
-    ).fetchone()
+    scope_key_str = str(scope_key or "").strip()
+    if scope_key_str:
+        s_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+        if "scope_key" not in s_cols:
+            return ""
+        row = conn.execute(
+            "SELECT rollout_summary FROM stage1_outputs WHERE thread_id=? AND scope_key=?",
+            (str(session_id), scope_key_str),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT rollout_summary FROM stage1_outputs WHERE thread_id=?",
+            (str(session_id),),
+        ).fetchone()
     if row is None:
         return ""
     return str(row["rollout_summary"] or "").strip()
@@ -407,6 +417,12 @@ def read_evidence(
     home_p = Path(os.path.realpath(home))
     cat_p = home_p / "catalog.sqlite"
     budget_bytes = max(1, int(max_tokens or DEFAULT_READ_MAX_TOKENS)) * APPROX_BYTES_PER_TOKEN
+    scope_key_str = str(scope_key or "").strip()
+
+    def _scope_matches(row_scope) -> bool:
+        if not scope_key_str:
+            return True
+        return bool(str(row_scope or "").strip()) and str(row_scope).strip() == scope_key_str
 
     def _clip(text: str) -> tuple[str, bool]:
         raw = str(text or "")
@@ -436,7 +452,7 @@ def read_evidence(
                     sid = str(row["session_id"])
                     if str(row["state"]) != "active" or _is_ineligible_session(conn, sid):
                         raise RetrievalError("evidence denied or unavailable")
-                    if scope_key and row["scope_key"] and str(row["scope_key"]) != scope_key:
+                    if not _scope_matches(row["scope_key"]):
                         raise RetrievalError("scope mismatch")
                     txt, trunc = _clip(str(row["text"] or ""))
                     return {
@@ -456,19 +472,12 @@ def read_evidence(
                     raise RetrievalError("evidence denied or unavailable")
                 seq_val = int(seq_part)
                 session_in_scope = False
-                if _table_exists(conn, "stage1_outputs"):
+                if scope_key_str and _table_exists(conn, "stage1_outputs"):
                     s_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
                     if "scope_key" in s_cols:
                         s_row = conn.execute(
-                            "SELECT scope_key FROM stage1_outputs WHERE thread_id=? LIMIT 1",
-                            (sid_part,),
-                        ).fetchone()
-                        if s_row is not None and (not scope_key or not s_row["scope_key"] or str(s_row["scope_key"]) == scope_key):
-                            session_in_scope = True
-                    else:
-                        s_row = conn.execute(
-                            "SELECT 1 FROM stage1_outputs WHERE thread_id=? LIMIT 1",
-                            (sid_part,),
+                            "SELECT 1 FROM stage1_outputs WHERE thread_id=? AND scope_key=? LIMIT 1",
+                            (sid_part, scope_key_str),
                         ).fetchone()
                         if s_row is not None:
                             session_in_scope = True
@@ -485,7 +494,7 @@ def read_evidence(
                         (sid_part, seq_val),
                     ).fetchone()
                     if row is not None:
-                        if scope_key and row["scope_key"] and str(row["scope_key"]) != scope_key:
+                        if not _scope_matches(row["scope_key"]):
                             raise RetrievalError("scope mismatch")
                         txt, trunc = _clip(str(row["text"] or ""))
                         return {
@@ -498,12 +507,12 @@ def read_evidence(
                             "truncated": trunc,
                             "provenance_level": "raw_event",
                         }
-                    if not session_in_scope:
+                    if scope_key_str and not session_in_scope:
                         act_row = conn.execute(
-                            "SELECT scope_key FROM evidence_spans WHERE session_id=? AND state='active' LIMIT 1",
-                            (sid_part,),
+                            "SELECT 1 FROM evidence_spans WHERE session_id=? AND state='active' AND scope_key=? LIMIT 1",
+                            (sid_part, scope_key_str),
                         ).fetchone()
-                        if act_row is not None and (not scope_key or not act_row["scope_key"] or str(act_row["scope_key"]) == scope_key):
+                        if act_row is not None:
                             session_in_scope = True
                 excl_ranges: list = []
                 if _table_exists(conn, "rv_meta"):
@@ -519,7 +528,9 @@ def read_evidence(
                         except (TypeError, ValueError):
                             excl_ranges = []
                 # Not present in evidence_spans: return summary_fallback + pointer for bounded cold lookup (RV-032/#1).
-                fallback_summary, fb_trunc = _clip(_eligible_summary_fallback(conn, sid_part))
+                fallback_summary, fb_trunc = _clip(
+                    _eligible_summary_fallback(conn, sid_part, scope_key=scope_key_str)
+                )
                 return {
                     "evidence_ref": ref,
                     "session_id": sid_part,
@@ -542,7 +553,7 @@ def read_evidence(
             row = c_conn.execute("SELECT * FROM docs WHERE doc_id=?", (int(doc_id),)).fetchone()
             if row is None or str(row["state"]) == "denied":
                 raise RetrievalError("document not found")
-            if scope_key and row["scope_key"] and str(row["scope_key"]) != scope_key:
+            if not _scope_matches(row["scope_key"]):
                 raise RetrievalError("scope mismatch")
             sid = str(row["source_id"] or "")
             if _is_ineligible_session(conn, sid):

@@ -1781,3 +1781,245 @@ test('test_deferred_compaction_surface_replace_is_scope_exact', async () => {
     rmSync(work, { recursive: true, force: true })
   }
 })
+
+test('test_delete_propagation_waits_for_recipient_log_and_retries', async () => {
+  const { createHash } = await import('node:crypto')
+  const prevHome = process.env.DSH_HOME
+  const tempHome = mkdtempSync(join(tmpdir(), 'rv-pr2r3-2-'))
+  const storage = join(tempHome, 'storages', 'immersive-companion')
+  const nextRoot = join(storage, 'memory', 'next')
+  const wsADir = join(tempHome, 'proj-a')
+  const wsBDir = join(tempHome, 'proj-b')
+  mkdirSync(storage, { recursive: true })
+  mkdirSync(wsADir, { recursive: true })
+  mkdirSync(wsBDir, { recursive: true })
+  writeFileSync(join(storage, 'settings.json'), JSON.stringify({ memoryBoardEnabled: true, memoryScopeMode: 'project' }), 'utf8')
+
+  const wsA = scopeKeyForWorkspacePath(wsADir)
+  const wsB = scopeKeyForWorkspacePath(wsBDir)
+  const badSummaryB = "v1\n\n## User Profile\n- learned A_WAIT_SECRET\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n"
+  seedSimpleScopeDb(nextRoot, wsA, { rows: [{ id: 'ses-a-wait', summary: 'A_WAIT_SECRET', slug: 'aw' }] })
+  seedSimpleScopeDb(nextRoot, wsB, {
+    rows: [{ id: 'ses-b-wait', summary: 'uses A_WAIT_SECRET', slug: 'bw' }],
+    summary: badSummaryB,
+    pubEpoch: 1,
+    digest: createHash('sha256').update(badSummaryB, 'utf8').digest('hex'),
+    lineage: [{ threadId: 'ses-b-wait', first: 1, removed: null }],
+  })
+
+  const routes = {}
+  const listeners = {}
+  const disposers = []
+  let persistenceAvailable = false
+  const reextractPrompts = []
+  const bEvents = [
+    { type: 'session', seq: 0, id: 'ses-b-wait', cwd: wsBDir, createdAt: 1700000001000 },
+    { type: 'user/message', seq: 1, time: 1700000002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'B_OWN_KEEP' }] } },
+    { type: 'tool/result', seq: 2, time: 1700000003000, data: { message: { role: 'tool', content: [{ type: 'text', text: 'A_WAIT_SECRET' }] } } },
+    { type: 'assistant/message', seq: 3, time: 1700000004000, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'B_OWN_REPLY' }] } } },
+  ]
+  const fakeLlm = {
+    listProviders: () => [{ id: 'p', name: 'P' }],
+    listModels: async () => [{ id: 'm', name: 'M' }],
+    async *stream(opts) {
+      const joined = JSON.stringify(opts || {})
+      if (joined.includes('memory_summary.md')) {
+        yield {
+          type: 'tool-call-delta',
+          index: 0,
+          id: 'call_w',
+          name: 'write',
+          argumentsDelta: JSON.stringify({
+            path: 'memory_summary.md',
+            content: "v1\n\n## User Profile\n- B_OWN_KEEP\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n",
+          }),
+        }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      reextractPrompts.push(joined)
+      yield {
+        type: 'text-delta',
+        text: JSON.stringify({ rollout_summary: 'B_CLEAN_KEEPS_OWN_ONLY', rollout_slug: 'bw-clean', fact_claims: [] }),
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+
+  process.env.DSH_HOME = tempHome
+  plugin.apply({
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    on(n, fn) { listeners[n] = fn; return () => {} },
+    inject(deps, cb) {
+      const k = deps[0]
+      if (k === 'webServer') cb({ effect: (fn) => void fn(), webServer: { register: (s) => { routes[s.path] = s.handler; return () => {} } } })
+      if (k === 'llm') cb({ llm: fakeLlm })
+      // B is offline (not in session store).
+      if (k === 'sessions') cb({ on: (n, fn) => { listeners[n] = fn }, sessions: { list: () => [], get: () => null } })
+      if (k === 'sessionPersistence') {
+        cb({
+          sessionPersistence: {
+            async open(id) {
+              if (!persistenceAvailable || id !== 'ses-b-wait') return null
+              return {
+                id: 'ses-b-wait',
+                header: { id: 'ses-b-wait', cwd: wsBDir },
+                inheritedEventCount: 0,
+                async read(offset = 0, length = 10) {
+                  return { events: bEvents.slice(offset, offset + length) }
+                },
+                async close() {},
+              }
+            },
+          },
+        })
+      }
+      if (k === 'workspaceRegistry') {
+        cb({
+          workspaceRegistry: {
+            list: () => [
+              { id: 'wa', title: 'a', path: wsADir, sessionIds: ['ses-a-wait'] },
+              { id: 'wb', title: 'b', path: wsBDir, sessionIds: ['ses-b-wait'] },
+            ],
+            get: () => undefined,
+          },
+        })
+      }
+    },
+  })
+
+  try {
+    const ctrlDbPath = join(nextRoot, 'control.sqlite')
+    for (let i = 0; i < 20 && !existsSync(ctrlDbPath); i += 1) await new Promise((r) => setTimeout(r, 30))
+    const cdb = new DatabaseSync(ctrlDbPath)
+    try {
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-a-wait', wsA, 'workspace', wsADir, Date.now())
+      cdb.prepare("INSERT OR REPLACE INTO session_scopes(session_id, scope_key, kind, root_path, recorded_at_ms) VALUES(?,?,?,?,?)").run('ses-b-wait', wsB, 'workspace', wsBDir, Date.now())
+      cdb.prepare("INSERT INTO turn_deliveries(scope_key, target_scope_key, target_session_id, delivery_kind, source_ref, inject_seq, evict_seq) VALUES(?,?,?,?,?,?,?)").run(wsA, wsB, 'ses-b-wait', 'tool', 'ses-a-wait', 2, 2)
+    } finally {
+      cdb.close()
+    }
+
+    // 1. Delete A while B is offline and persistence.open returns null -> MUST be incomplete (502) and stay pending.
+    const delRes = await callRoute(routes['/plugins/immersive-companion/memory/session'], 'DELETE', { sessionId: 'ses-a-wait', scopeKey: wsA })
+    assert.equal(delRes.status, 502)
+    assert.equal(delRes.json.ok, false)
+    assert.equal(delRes.json.incomplete, true)
+    assert.equal(delRes.json.reasons.includes('missing_source_log'), true)
+    assert.equal(
+      delRes.json.reextracted.some((x) => x.sessionId === 'ses-b-wait' && x.scopeKey === wsB && x.outcome === 'isolated_no_source_log'),
+      true,
+    )
+
+    const cdb1 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    const dbB1 = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      const p1 = cdb1.prepare("SELECT status, origin_source_id, source_scope_key, target_scope_key, exclude_ranges_json FROM pending_delete_propagations WHERE target_session_id='ses-b-wait'").get()
+      assert.ok(p1)
+      assert.equal(p1.status, 'pending')
+      assert.equal(p1.origin_source_id, 'ses-a-wait')
+      assert.equal(p1.source_scope_key, wsA)
+      assert.equal(p1.target_scope_key, wsB)
+      assert.deepEqual(JSON.parse(p1.exclude_ranges_json), [[2, 2]])
+      assert.equal(dbB1.prepare("SELECT taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-wait'").get().taint_reextract_pending, 1)
+      const inv1 = dbB1.prepare("SELECT value FROM rv_meta WHERE key='l2_invalidated_pending_publish'").get()
+      assert.ok(inv1 && Number(inv1.value) > 0, 'L2 invalidation flag must be active')
+    } finally {
+      cdb1.close()
+      dbB1.close()
+    }
+
+    // 2. While log is still unavailable: new session must NOT receive A_WAIT_SECRET, and consolidate must keep task pending.
+    const sessBNew = { id: 'ses-b-new', header: { id: 'ses-b-new', cwd: wsBDir }, surface: { nodes: [] }, log: [] }
+    const preDec = await listeners['agent/pre-step'](
+      { agent: { id: sessBNew.id, session: sessBNew }, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }] }),
+    )
+    assert.equal(JSON.stringify(preDec.messages).includes('A_WAIT_SECRET'), false, 'must NOT re-inject invalidated secret while log is unavailable')
+
+    const consWhileMissing = await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', { scopeKey: wsB })
+    assert.equal(consWhileMissing.json.scopeResults[wsB].reason, 'delete_propagation_pending')
+    const cdb2 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    const dbB2 = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      const p2 = cdb2.prepare("SELECT status, exclude_ranges_json FROM pending_delete_propagations WHERE target_session_id='ses-b-wait'").get()
+      assert.equal(p2.status, 'pending')
+      assert.deepEqual(JSON.parse(p2.exclude_ranges_json), [[2, 2]])
+      assert.ok(Number((dbB2.prepare("SELECT value FROM rv_meta WHERE key='l2_invalidated_pending_publish'").get() || {}).value) > 0)
+    } finally {
+      cdb2.close()
+      dbB2.close()
+    }
+
+    // 3. Restore persistence log, force SkippedRetryBackoff on stage1 -> retry MUST keep task pending, taint=1, L2 invalidated, origin & [2,2] intact.
+    persistenceAvailable = true
+    const dbBBackoff = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'))
+    try {
+      dbBBackoff.exec(
+        'CREATE TABLE IF NOT EXISTS jobs(kind TEXT NOT NULL, job_key TEXT NOT NULL, status TEXT NOT NULL, worker_id TEXT, ownership_token TEXT, started_at INTEGER, finished_at INTEGER, lease_until INTEGER, retry_at INTEGER, retry_remaining INTEGER NOT NULL, last_error TEXT, input_watermark INTEGER, last_success_watermark INTEGER, PRIMARY KEY(kind, job_key))',
+      )
+      dbBBackoff.exec(
+        'CREATE TABLE IF NOT EXISTS stage1_cursors(thread_id TEXT PRIMARY KEY, input_sec INTEGER NOT NULL DEFAULT -1, input_ms INTEGER NOT NULL DEFAULT -1, input_seq INTEGER NOT NULL DEFAULT 0, last_success_sec INTEGER NOT NULL DEFAULT 0, last_success_ms INTEGER NOT NULL DEFAULT 0, last_success_seq INTEGER NOT NULL DEFAULT 0, processed_item_count INTEGER NOT NULL DEFAULT 0, processed_item_offset INTEGER NOT NULL DEFAULT 0, processed_raw_seq INTEGER NOT NULL DEFAULT -1, raw_seq_mode INTEGER NOT NULL DEFAULT 0, has_more INTEGER NOT NULL DEFAULT 0, needs_replay INTEGER NOT NULL DEFAULT 0, cursor_schema_v INTEGER NOT NULL DEFAULT 0)',
+      )
+      const futureSec = Math.floor(Date.now() / 1000) + 3600
+      dbBBackoff.prepare(
+        "INSERT OR REPLACE INTO jobs(kind, job_key, status, retry_at, retry_remaining, last_error, input_watermark) VALUES('memory_stage1', 'ses-b-wait', 'error', ?, 2, 'simulated_backoff', 1700000004)",
+      ).run(futureSec)
+      dbBBackoff.prepare(
+        "INSERT OR REPLACE INTO stage1_cursors(thread_id, input_sec, input_ms, input_seq, processed_item_count, processed_item_offset, has_more, cursor_schema_v) VALUES('ses-b-wait', 1700000004, 1700000004000, 3, 0, 0, 1, 2)",
+      ).run()
+      dbBBackoff.prepare(
+        "INSERT OR REPLACE INTO rv_meta(key, value) VALUES('clean_rebuild_started:ses-b-wait', '1')",
+      ).run()
+    } finally {
+      dbBBackoff.close()
+    }
+
+    await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', { scopeKey: wsB })
+    const cdb3 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    const dbB3 = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      assert.equal(reextractPrompts.length, 0, 'SkippedRetryBackoff must block LLM call during backoff')
+      const p3 = cdb3.prepare("SELECT status, origin_source_id, exclude_ranges_json FROM pending_delete_propagations WHERE target_session_id='ses-b-wait'").get()
+      assert.equal(p3.status, 'pending')
+      assert.equal(p3.origin_source_id, 'ses-a-wait')
+      assert.deepEqual(JSON.parse(p3.exclude_ranges_json), [[2, 2]])
+      assert.equal(dbB3.prepare("SELECT taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-wait'").get().taint_reextract_pending, 1)
+      assert.ok(Number((dbB3.prepare("SELECT value FROM rv_meta WHERE key='l2_invalidated_pending_publish'").get() || {}).value) > 0)
+    } finally {
+      cdb3.close()
+      dbB3.close()
+    }
+
+    // 4. Clear backoff -> retry succeeds cleanly: excludes seq 2 (A_WAIT_SECRET), keeps B_OWN_KEEP & B_OWN_REPLY, clears taint & resolves pending.
+    const dbBClear = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'))
+    try {
+      dbBClear.prepare("UPDATE jobs SET retry_at = NULL WHERE kind = 'memory_stage1' AND job_key = 'ses-b-wait'").run()
+    } finally {
+      dbBClear.close()
+    }
+
+    await callRoute(routes['/plugins/immersive-companion/memory/consolidate'], 'POST', { scopeKey: wsB })
+    const cdb4 = new DatabaseSync(ctrlDbPath, { readOnly: true })
+    const dbB4 = new DatabaseSync(join(nextRoot, 'scopes', wsB, 'memories_v2_1.sqlite'), { readOnly: true })
+    try {
+      assert.equal(cdb4.prepare("SELECT status FROM pending_delete_propagations WHERE target_session_id='ses-b-wait'").get().status, 'done')
+      const bRow = dbB4.prepare("SELECT rollout_summary, taint_reextract_pending FROM stage1_outputs WHERE thread_id='ses-b-wait'").get()
+      assert.equal(bRow.taint_reextract_pending, 0)
+      assert.equal(bRow.rollout_summary.includes('A_WAIT_SECRET'), false)
+      assert.ok(reextractPrompts.length >= 1, 'expected clean re-extract LLM invocation')
+      const lastPrompt = reextractPrompts[reextractPrompts.length - 1]
+      assert.equal(lastPrompt.includes('A_WAIT_SECRET'), false, 'seq 2 must be excluded from re-extract prompt')
+      assert.equal(lastPrompt.includes('B_OWN_KEEP'), true, 'uncontaminated seq 1 must be retained')
+      assert.equal(lastPrompt.includes('B_OWN_REPLY'), true, 'uncontaminated seq 3 must be retained')
+    } finally {
+      cdb4.close()
+      dbB4.close()
+    }
+  } finally {
+    for (const d of disposers) { try { await d() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+})
