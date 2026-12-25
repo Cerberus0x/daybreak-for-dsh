@@ -1048,7 +1048,7 @@ test('P2-2: uiDensity & devDiagnostics work end-to-end across settings.js, ledge
 
   // 6. v0.1.0 anti-regression & package version
   const pkg = JSON.parse(read('package.json'))
-  assert.match(pkg.version, /^0\.2\.\d+$/)
+  assert.match(pkg.version, /^0\.3\.\d+$/)
   const panelSrc = read('src/panel.jsx')
   assert.ok(panelSrc.includes('width:384px'), 'panel 384px width preserved')
   assert.ok(panelSrc.includes('.ic-launcher.is-vertical{width:38px'), '38px .ic-launcher preserved')
@@ -1511,7 +1511,7 @@ test('REVERIE-3: projectMemorySnapshotToAssets maps health error/warning to ambe
   })
   assert.equal(authAssets._badge.value, '需要检查模型')
   assert.equal(authAssets._tone.value, 'amber')
-  assert.equal(authAssets._subtitle.value, '模型授权异常，暂未更新')
+  assert.equal(authAssets._subtitle.value, '模型授权未通过，暂未更新')
 
   const invalidAssets = projectMemorySnapshotToAssets({
     enabled: true,
@@ -1758,7 +1758,7 @@ test('REVERIE-6: all 6 new i18n keys, localizeMemoryLabel mappings, consumer-gra
   const expectedMappings = [
     ['需要检查模型', 'Model Check Needed'],
     ['模型额度不足，暂未更新', 'Model quota reached, paused for now'],
-    ['模型授权异常，暂未更新', 'Model authorization failed, paused for now'],
+    ['模型授权未通过，暂未更新', 'Model authorization failed, paused for now'],
     ['当前模型暂不兼容，请更换', 'Current model incompatible, switch models'],
     ['最近整理未完成，请检查模型', 'Recent run incomplete, check your model'],
     ['跨对话长期记忆', 'Cross-chat long-term memory'],
@@ -1771,7 +1771,7 @@ test('REVERIE-6: all 6 new i18n keys, localizeMemoryLabel mappings, consumer-gra
       'Your selected memory model is out of quota — switch to another model in Settings',
     ],
     [
-      '当前选用的整理模型鉴权未通过，请在设置里检查或换一个模型',
+      '当前选用的整理模型授权未通过，请在设置里检查或换一个模型',
       'Your selected memory model failed authorization — check it or switch models in Settings',
     ],
     [
@@ -2773,4 +2773,64 @@ test('SYNC-V022-1..4: lossless JSON outputs, Option A dual-board batch sync, nat
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
   }
+})
+
+test('REVERIE-9: 5-item REVERIE board never duplicates sections and 1-section board omits duplicate overview bullets', () => {
+  // Exact live screenshot scenario: User preferences empty -> 5 visible items (memory_summary + 3 mem_* + memory_stats)
+  const fiveItemAssets = projectMemorySnapshotToAssets({
+    enabled: true,
+    useMemories: true,
+    updateMemories: true,
+    label: 'REVERIE 记忆板',
+    summaryText: 'User Profile：用户使用中文 | General Tips：运行前先检查状态',
+    sections: [
+      { id: 'sec_1', title: 'User Profile', items: ['用户使用中文'] },
+      { id: 'sec_2', title: 'General Tips', items: ['运行前先检查状态'] },
+      { id: 'sec_3', title: "What's in Memory", items: ['12/25 · 完成阶段收尾'] },
+    ],
+    stats: { total: 16, rollouts: 4, lastConsolidatedAt: new Date().toISOString() },
+    scopeName: 'res',
+  })
+  const prog5 = buildProgram({ revision: 5, assets: fiveItemAssets }, { locale: 'zh', readOnly: true })
+  assert.ok(prog5.includes('SegmentedControl($tab,'), '5-item REVERIE board must tab into 概览 | 清单')
+  assert.equal((openuiParser.parse(prog5).meta?.errors ?? []).length, 0)
+
+  // Single mem_* section (3 visible items total) -> NOT tabbed, and must NOT duplicate section bullets in overview
+  const threeItemAssets = projectMemorySnapshotToAssets({
+    enabled: true,
+    useMemories: true,
+    updateMemories: true,
+    label: 'REVERIE 记忆板',
+    summaryText: 'User Profile：仅一条画像',
+    sections: [
+      { id: 'sec_1', title: 'User Profile', items: ['仅一条画像'] },
+    ],
+    stats: { total: 1, rollouts: 1 },
+  })
+  const prog3 = buildProgram({ revision: 3, assets: threeItemAssets }, { locale: 'zh', readOnly: true })
+  assert.equal(prog3.includes('SegmentedControl($tab,'), false)
+  const occurrences = prog3.split('仅一条画像').length - 1
+  assert.equal(occurrences, 1, 'single section bullet must render exactly once, got ' + occurrences)
+  assert.equal((openuiParser.parse(prog3).meta?.errors ?? []).length, 0)
+
+  // English mode with scopeName & crossProjectItems -> zero CJK leakage
+  const enAssets = projectMemorySnapshotToAssets({
+    enabled: true,
+    useMemories: true,
+    updateMemories: true,
+    label: 'REVERIE 记忆板',
+    summaryText: 'User Profile：English note',
+    sections: [
+      { id: 'sec_1', title: 'User Profile', items: ['English note'] },
+    ],
+    crossProjectItems: ['colab (12/24): personal inference'],
+    scopeName: 'alpha',
+    stats: { total: 2, rollouts: 1, lastConsolidatedAt: new Date().toISOString() },
+  })
+  const enProg = buildProgram({ revision: 2, assets: enAssets }, { locale: 'en', readOnly: true })
+  assert.equal(/[\u4e00-\u9fff]/.test(enProg), false, 'English board must emit zero CJK chars: ' + enProg)
+  assert.ok(enProg.includes('Project · alpha'))
+  assert.ok(enProg.includes('Cross-Project Profile'))
+  assert.ok(enProg.includes('SegmentedControl($tab,'))
+  assert.equal((openuiParser.parse(enProg).meta?.errors ?? []).length, 0)
 })

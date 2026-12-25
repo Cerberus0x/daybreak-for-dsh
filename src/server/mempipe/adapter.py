@@ -10,11 +10,54 @@ mempipe 内核只认「response_item 列表」：每项形如
 """
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+MEMORY_TOOL_NAMES = frozenset({"memory_list", "memory_read", "memory_search"})
+MAX_ZSTD_DECOMPRESS_BYTES = 64 * 1024 * 1024
+
+
+def _is_noise_user_text(s: str) -> bool:
+    return (
+        s.startswith("<system-reminder>")
+        or s.startswith("<available_skills>")
+        or s.startswith("Time sampled while preparing turn")
+    )
+
+
+def _seq_in_ranges(seq: int | None, ranges: list[tuple[int, int | None]] | None) -> bool:
+    if seq is None or not ranges:
+        return False
+    for entry in ranges:
+        if not entry or len(entry) < 1:
+            continue
+        lo = entry[0]
+        hi = entry[1] if len(entry) > 1 else None
+        if not isinstance(lo, int) or isinstance(lo, bool):
+            continue
+        if seq < lo:
+            continue
+        if hi is None or (isinstance(hi, int) and not isinstance(hi, bool) and seq <= hi):
+            return True
+    return False
+
+
+def _read_stream_capped(stream: io.BufferedIOBase | Any, limit: int = MAX_ZSTD_DECOMPRESS_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"zstd stream exceeds {limit} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _clip(text: str, limit: int = 2000) -> str:
@@ -125,14 +168,18 @@ def from_dsh_v4_events(
     header: dict[str, Any] | None = None,
     thread_id: str | None = None,
     cwd: str | None = None,
+    exclude_seq_ranges: list[tuple[int, int | None]] | None = None,
 ) -> dict[str, Any]:
     """Convert DSH session v4 event log + header into mempipe's extraction payload."""
     hdr = header if isinstance(header, dict) else {}
     resolved_tid = thread_id or hdr.get("id") or ""
     resolved_cwd = cwd or hdr.get("cwd") or ""
+    explicit_ws_root_seen = False
     last_ts_ms = _to_epoch_ms(hdr.get("createdAt")) or 0
     last_event_seq = 0
     items: list[dict[str, Any]] = []
+    memory_call_ids: set[str] = set()
+    sealed_exclude_ranges: list[list[int]] = []
 
     for idx, ev in enumerate(events or []):
         if not isinstance(ev, dict):
@@ -149,19 +196,52 @@ def from_dsh_v4_events(
             continue
 
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-        if etype == "working-directory/change":
-            if isinstance(data.get("cwd"), str) and not cwd:
+        if etype == "workspace-root/change":
+            # RV-033: authoritative workspace-root/change overrides stale header.cwd.
+            if isinstance(data.get("cwd"), str) and data["cwd"].strip():
                 resolved_cwd = data["cwd"]
+                explicit_ws_root_seen = True
+            continue
+        if etype == "working-directory/change":
+            # RV-033: deprecated working-directory/change is ignored in DSH v4 resolver.
             continue
 
         raw_ts = ev.get("time") if ev.get("time") is not None else ev.get("timestamp")
         ev_ms = _to_epoch_ms(raw_ts)
         raw_seq = ev.get("seq") if ev.get("seq") is not None else ev.get("eventSeq")
-        ev_seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0 else (idx + 1)
+        has_real_seq = isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0
+        real_seq: int | None = raw_seq if has_real_seq else None
+        ev_seq = real_seq if real_seq is not None else (idx + 1)
+
+        if etype in ("user/message", "tool/result"):
+            msg_chk = data.get("message") if isinstance(data.get("message"), dict) else data
+            src_chk = data.get("source") if isinstance(data.get("source"), dict) else (
+                msg_chk.get("source") if isinstance(msg_chk.get("source"), dict) else {}
+            )
+            if src_chk.get("removed") is True and real_seq is not None:
+                src_seqs = ev.get("sourceEventSeqs")
+                if not isinstance(src_seqs, list):
+                    src_seqs = data.get("sourceEventSeqs") if isinstance(data.get("sourceEventSeqs"), list) else []
+                for old_s in src_seqs:
+                    if isinstance(old_s, int) and not isinstance(old_s, bool) and old_s <= real_seq:
+                        sealed_exclude_ranges.append([old_s, real_seq])
+                sop = ev.get("surfaceOp") if isinstance(ev.get("surfaceOp"), dict) else (
+                    data.get("surfaceOp") if isinstance(data.get("surfaceOp"), dict) else {}
+                )
+                sop_start = sop.get("startSeq")
+                if isinstance(sop_start, int) and not isinstance(sop_start, bool) and sop_start <= real_seq:
+                    sealed_exclude_ranges.append([sop_start, real_seq])
+                if ev_ms and ev_ms > last_ts_ms:
+                    last_ts_ms = ev_ms
+                if ev_seq > last_event_seq:
+                    last_event_seq = ev_seq
+                continue
 
         if etype == "user/message":
             msg = data.get("message") if isinstance(data.get("message"), dict) else data
-            source = msg.get("source") if isinstance(msg.get("source"), dict) else {}
+            source = data.get("source") if isinstance(data.get("source"), dict) else (
+                msg.get("source") if isinstance(msg.get("source"), dict) else {}
+            )
             kind = source.get("kind")
             if kind and kind != "user":
                 continue
@@ -169,35 +249,37 @@ def from_dsh_v4_events(
             parts: list[dict[str, Any]] = []
             if isinstance(raw_parts, str):
                 s = raw_parts.strip()
-                if s and not s.startswith("<system-reminder>") and not s.startswith("Time sampled while preparing turn"):
+                if s and not _is_noise_user_text(s):
                     parts.append({"type": "input_text", "text": s})
             elif isinstance(raw_parts, list):
                 for p in raw_parts:
                     if isinstance(p, str):
                         s = p.strip()
-                        if s and not s.startswith("<system-reminder>"):
+                        if s and not _is_noise_user_text(s):
                             parts.append({"type": "input_text", "text": s})
                     elif isinstance(p, dict) and p.get("type") in ("text", "input_text"):
                         s = str(p.get("text") or "").strip()
-                        if not s:
-                            continue
-                        if (
-                            s.startswith("<system-reminder>")
-                            or s.startswith("<available_skills>")
-                            or s.startswith("Time sampled while preparing turn")
-                        ):
+                        if not s or _is_noise_user_text(s):
                             continue
                         parts.append({"type": "input_text", "text": s})
                     elif isinstance(p, dict) and p.get("type") in ("image", "input_image"):
                         parts.append({"type": "input_image"})
             if parts:
-                items.append({"type": "message", "role": "user", "content": parts})
+                items.append({
+                    "type": "message",
+                    "role": "user",
+                    "content": parts,
+                    "seq": real_seq,
+                    "ts_ms": ev_ms,
+                })
                 if ev_ms and ev_ms > last_ts_ms:
                     last_ts_ms = ev_ms
                 if ev_seq > last_event_seq:
                     last_event_seq = ev_seq
 
         elif etype == "assistant/message":
+            if _seq_in_ranges(real_seq, exclude_seq_ranges):
+                continue
             msg = data.get("message") if isinstance(data.get("message"), dict) else data
             raw_parts = msg.get("content")
             parts = []
@@ -211,7 +293,13 @@ def from_dsh_v4_events(
                         if s:
                             parts.append({"type": "input_text", "text": s})
             if parts:
-                items.append({"type": "message", "role": "assistant", "content": parts})
+                items.append({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": parts,
+                    "seq": real_seq,
+                    "ts_ms": ev_ms,
+                })
                 if ev_ms and ev_ms > last_ts_ms:
                     last_ts_ms = ev_ms
                 if ev_seq > last_event_seq:
@@ -219,6 +307,13 @@ def from_dsh_v4_events(
 
         elif etype == "tool/call":
             name = str(data.get("name") or "tool")
+            call_id = data.get("callId")
+            if name in MEMORY_TOOL_NAMES:
+                if isinstance(call_id, str) and call_id:
+                    memory_call_ids.add(call_id)
+                continue
+            if _seq_in_ranges(real_seq, exclude_seq_ranges):
+                continue
             raw_args = data.get("arguments")
             if name == "render_ui":
                 args_str = '{"summary":"rendered interactive UI"}'
@@ -226,7 +321,13 @@ def from_dsh_v4_events(
                 args_str = _clip(raw_args, 2000)
             else:
                 args_str = _clip(json.dumps(raw_args or {}, ensure_ascii=False), 2000)
-            items.append({"type": "function_call", "name": name, "arguments": args_str})
+            items.append({
+                "type": "function_call",
+                "name": name,
+                "arguments": args_str,
+                "seq": real_seq,
+                "ts_ms": ev_ms,
+            })
             if ev_ms and ev_ms > last_ts_ms:
                 last_ts_ms = ev_ms
             if ev_seq > last_event_seq:
@@ -234,6 +335,13 @@ def from_dsh_v4_events(
 
         elif etype == "tool/result":
             msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+            msg_src = msg.get("source") if isinstance(msg.get("source"), dict) else {}
+            call_id = msg.get("toolCallId") or msg_src.get("callId") or data.get("callId")
+            tool_name = data.get("name") or msg_src.get("name")
+            if (isinstance(call_id, str) and call_id in memory_call_ids) or tool_name in MEMORY_TOOL_NAMES:
+                continue
+            if _seq_in_ranges(real_seq, exclude_seq_ranges):
+                continue
             raw_parts = msg.get("content") if isinstance(msg, dict) else []
             texts: list[str] = []
             if isinstance(raw_parts, list):
@@ -241,7 +349,12 @@ def from_dsh_v4_events(
                     if isinstance(p, dict) and isinstance(p.get("text"), str):
                         texts.append(p["text"])
             out = _clip("\n".join(texts).strip(), 2000)
-            items.append({"type": "function_call_output", "output": out})
+            items.append({
+                "type": "function_call_output",
+                "output": out,
+                "seq": real_seq,
+                "ts_ms": ev_ms,
+            })
             if ev_ms and ev_ms > last_ts_ms:
                 last_ts_ms = ev_ms
             if ev_seq > last_event_seq:
@@ -252,7 +365,7 @@ def from_dsh_v4_events(
     last_ts = last_ts_ms // 1000
     if not resolved_tid:
         resolved_tid = "dsh-unknown"
-    return {
+    out_payload: dict[str, Any] = {
         "thread_id": resolved_tid,
         "cwd": resolved_cwd,
         "updated_at": last_ts,
@@ -260,19 +373,53 @@ def from_dsh_v4_events(
         "last_event_seq": last_event_seq,
         "items": items,
     }
+    if sealed_exclude_ranges:
+        out_payload["sealed_exclude_ranges"] = sealed_exclude_ranges
+    return out_payload
 
 
-def from_dsh_v4_file(path: Path | str, *, thread_id: str | None = None) -> dict[str, Any]:
-    """Read DSH session.v4.jsonl or session.v4.jsonl.zstd -> extraction payload."""
+def _decompress_zstd_bytes(p: Path) -> bytes:
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore
+
+        with _stdlib_zstd.open(p, "rb") as fh:
+            return _read_stream_capped(fh)
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore
+
+        dctx = zstandard.ZstdDecompressor()
+        with p.open("rb") as raw_fh:
+            with dctx.stream_reader(raw_fh) as reader:
+                return _read_stream_capped(reader)
+    except ImportError:
+        pass
+    proc = subprocess.Popen(["zstd", "-dc", str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    try:
+        data = _read_stream_capped(proc.stdout)
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    err = proc.stderr.read() if proc.stderr is not None else b""
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, ["zstd", "-dc", str(p)], stderr=err)
+    return data
+
+
+def from_dsh_v4_file(
+    path: Path | str,
+    *,
+    thread_id: str | None = None,
+    exclude_seq_ranges: list[tuple[int, int | None]] | None = None,
+) -> dict[str, Any]:
+    """Read DSH session.v4.jsonl or session.v4.jsonl.zstd/.zst -> extraction payload."""
     p = Path(path).expanduser()
-    if p.suffix == ".zstd" or p.name.endswith(".jsonl.zstd"):
-        try:
-            import zstandard  # type: ignore
-
-            raw_text = zstandard.ZstdDecompressor().decompress(p.read_bytes()).decode("utf-8", errors="replace")
-        except ImportError:
-            proc = subprocess.run(["zstd", "-dc", str(p)], check=True, capture_output=True, text=True)
-            raw_text = proc.stdout
+    if p.suffix in (".zstd", ".zst") or p.name.endswith(".jsonl.zstd") or p.name.endswith(".jsonl.zst"):
+        raw_text = _decompress_zstd_bytes(p).decode("utf-8", errors="replace")
     else:
         raw_text = p.read_text(encoding="utf-8", errors="replace")
 
@@ -287,7 +434,7 @@ def from_dsh_v4_file(path: Path | str, *, thread_id: str | None = None) -> dict[
             continue
 
     fallback_tid = thread_id or (p.parent.name if p.name.startswith("session.") else p.stem)
-    payload = from_dsh_v4_events(events)
+    payload = from_dsh_v4_events(events, exclude_seq_ranges=exclude_seq_ranges)
     if payload["thread_id"] == "dsh-unknown":
         payload["thread_id"] = fallback_tid
     elif thread_id:

@@ -1,6 +1,6 @@
 {
   "name": "dsh-immersive-companion",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "description": "Daybreak for DSH — 把长段回复变成可点选的交互卡片，在屏幕边缘实时伴生对话与项目状态，并由 REVERIE 跨会话记住你的习惯与约定。",
   "author": "Built by Cerberus0x",
@@ -30,6 +30,7 @@
     "locale/*.json",
     "cordis.patch.yml",
     "install.sh",
+    "scripts/rollback-to-v022.mjs",
     "README.md",
     "README.en.md",
     "LICENSE"
@@ -56,7 +57,7 @@
   "license": "MIT",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/",
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
     "render": "node scripts/render-program.mjs"
   },
   "devDependencies": {

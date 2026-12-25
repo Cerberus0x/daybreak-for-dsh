@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,8 @@ from pathlib import Path
 
 import agent as agent_mod
 import baseline as baseline_mod
+import fact_governance as fg_mod
+import search_index as search_index_mod
 
 ConfigError = agent_mod.ConfigError
 UpstreamError = agent_mod.UpstreamError
@@ -75,6 +78,19 @@ class Config:
     def state_path(self) -> Path:
         return self.home / "mempipe-state.json"
 
+    @property
+    def archive_dir(self) -> Path:
+        """Cold rollout archive placed OUTSIDE memories_v2/ so baseline._scan() ignores it."""
+        return self.home / "rollout_archive"
+
+    @property
+    def catalog_path(self) -> Path:
+        return self.home / "catalog.sqlite"
+
+    @property
+    def index_path(self) -> Path:
+        return self.home / "index.sqlite"
+
 
 def _templates_dir(cfg: Config) -> Path:
     return Path(cfg.templates_dir) if cfg.templates_dir is not None else REPO
@@ -117,7 +133,10 @@ CREATE TABLE IF NOT EXISTS stage1_cursors (
   last_success_seq INTEGER NOT NULL DEFAULT 0,
   processed_item_count INTEGER NOT NULL DEFAULT 0,
   processed_item_offset INTEGER NOT NULL DEFAULT 0,
+  processed_raw_seq INTEGER NOT NULL DEFAULT -1,
+  raw_seq_mode INTEGER NOT NULL DEFAULT 0,
   has_more INTEGER NOT NULL DEFAULT 0,
+  needs_replay INTEGER NOT NULL DEFAULT 0,
   cursor_schema_v INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stage1_output_gens (
   thread_id TEXT PRIMARY KEY,
@@ -126,6 +145,25 @@ CREATE TABLE IF NOT EXISTS stage1_output_gens (
 
 STAGE1, PHASE2, PHASE2_KEY = "memory_stage1", "memory_consolidate_global", "global"
 PHASE2_COOLDOWN, RETRY_REMAINING = 6 * 3600, 3
+PHASE2_EARLY_COOLDOWN = 60
+PHASE2_MID_COOLDOWN = 600
+
+
+def _effective_phase2_cooldown(conn: sqlite3.Connection) -> int:
+    """Adaptive Phase 2 cooldown: faster while a workspace is still young, longer once mature."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM stage1_outputs AS so "
+        "LEFT JOIN thread_state AS ts ON ts.thread_id = so.thread_id "
+        "WHERE COALESCE(ts.memory_mode, 'enabled') = 'enabled' "
+        "AND COALESCE(so.retention_state, 'active') = 'active' "
+        "AND (length(trim(so.raw_memory)) > 0 OR length(trim(so.rollout_summary)) > 0)"
+    ).fetchone()
+    active_cnt = int(row["cnt"] or 0) if row is not None else 0
+    if active_cnt < 5:
+        return PHASE2_EARLY_COOLDOWN
+    if active_cnt < 15:
+        return PHASE2_MID_COOLDOWN
+    return PHASE2_COOLDOWN
 
 
 def _ensure_columns(conn: sqlite3.Connection) -> None:
@@ -137,12 +175,19 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE stage1_cursors ADD COLUMN has_more INTEGER NOT NULL DEFAULT 0")
         if "cursor_schema_v" not in cursor_cols:
             conn.execute("ALTER TABLE stage1_cursors ADD COLUMN cursor_schema_v INTEGER NOT NULL DEFAULT 0")
-        # Legacy cursors (cursor_schema_v < 2 or upgraded without cursor_schema_v) could have dropped
+        if "processed_raw_seq" not in cursor_cols:
+            conn.execute("ALTER TABLE stage1_cursors ADD COLUMN processed_raw_seq INTEGER NOT NULL DEFAULT -1")
+        if "raw_seq_mode" not in cursor_cols:
+            conn.execute("ALTER TABLE stage1_cursors ADD COLUMN raw_seq_mode INTEGER NOT NULL DEFAULT 0")
+        if "needs_replay" not in cursor_cols:
+            conn.execute("ALTER TABLE stage1_cursors ADD COLUMN needs_replay INTEGER NOT NULL DEFAULT 0")
+        # Legacy cursors (cursor_schema_v < 2 without explicit migrated needs_replay=1) could have dropped
         # middle items; mark them for a one-time contiguous replay while preserving stage1_outputs.
         conn.execute(
             "UPDATE stage1_cursors "
-            "SET processed_item_count=0, processed_item_offset=0, has_more=1, cursor_schema_v=2 "
-            "WHERE cursor_schema_v < 2"
+            "SET processed_item_count=0, processed_item_offset=0, processed_raw_seq=-1, raw_seq_mode=0, "
+            "    has_more=1, cursor_schema_v=2 "
+            "WHERE cursor_schema_v < 2 AND needs_replay = 0"
         )
         out_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
         if "needs_sync" not in out_cols:
@@ -162,6 +207,98 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             "INSERT INTO stage1_output_gens (thread_id, last_gen) "
             "SELECT thread_id, COALESCE(output_gen, 1) FROM stage1_outputs WHERE 1 "
             "ON CONFLICT(thread_id) DO UPDATE SET last_gen = MAX(stage1_output_gens.last_gen, excluded.last_gen)"
+        )
+        # v0.3.0 additive retention, deny, ack, lineage & metadata extensions (safe for v0.2.2 readers).
+        if "retention_state" not in out_cols:
+            conn.execute("ALTER TABLE stage1_outputs ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'active'")
+        if "scope_key" not in out_cols:
+            conn.execute("ALTER TABLE stage1_outputs ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''")
+        if "archived_at" not in out_cols:
+            conn.execute("ALTER TABLE stage1_outputs ADD COLUMN archived_at INTEGER")
+        if "taint_reextract_pending" not in out_cols:
+            conn.execute("ALTER TABLE stage1_outputs ADD COLUMN taint_reextract_pending INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS usage_ack ("
+            "  ack_id TEXT PRIMARY KEY,"
+            "  thread_id TEXT NOT NULL,"
+            "  ts_sec INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS rv_deny ("
+            "  kind TEXT NOT NULL,"
+            "  target_id TEXT NOT NULL,"
+            "  denied_at_ms INTEGER NOT NULL,"
+            "  reason TEXT NOT NULL DEFAULT 'user_delete',"
+            "  PRIMARY KEY (kind, target_id))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS rv_meta ("
+            "  key TEXT PRIMARY KEY,"
+            "  value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS l2_publications ("
+            "  pub_epoch INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  pub_digest TEXT NOT NULL,"
+            "  created_at_ms INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS l2_source_lineage ("
+            "  thread_id TEXT PRIMARY KEY,"
+            "  first_pub_epoch INTEGER NOT NULL,"
+            "  removed_pub_epoch INTEGER)"
+        )
+        # v0.4.0 pure-additive tables (ignored cleanly by v0.3.0 readers for zero-migration D->C rollback).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS evidence_spans ("
+            "  span_id      INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  dedupe_key   TEXT NOT NULL UNIQUE,"
+            "  scope_key    TEXT NOT NULL,"
+            "  session_id   TEXT NOT NULL,"
+            "  seq          INTEGER,"
+            "  role         TEXT NOT NULL,"
+            "  ts_ms        INTEGER NOT NULL,"
+            "  text         TEXT NOT NULL,"
+            "  content_hash TEXT NOT NULL,"
+            "  state        TEXT NOT NULL DEFAULT 'active')"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS verified_facts ("
+            "  fact_id           INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  scope_key         TEXT NOT NULL,"
+            "  subject_norm      TEXT NOT NULL,"
+            "  subject_display   TEXT NOT NULL,"
+            "  attribute_norm    TEXT NOT NULL,"
+            "  value_text        TEXT NOT NULL,"
+            "  value_norm        TEXT NOT NULL,"
+            "  status            TEXT NOT NULL,"
+            "  authority         TEXT NOT NULL,"
+            "  source_session_id TEXT NOT NULL,"
+            "  source_seq        INTEGER,"
+            "  source_ts_ms      INTEGER NOT NULL,"
+            "  confirmed_by_seq  INTEGER,"
+            "  quote             TEXT NOT NULL,"
+            "  superseded_by     INTEGER,"
+            "  created_at_ms     INTEGER NOT NULL,"
+            "  updated_at_ms     INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vf_lookup "
+            "ON verified_facts(scope_key, subject_norm, attribute_norm, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vf_source "
+            "ON verified_facts(source_session_id)"
+        )
+        # Persistent doc_id mapping so doc_id stays stable across rebuilds (RV-022).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS catalog_doc_ids ("
+            "  doc_id       INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  kind         TEXT NOT NULL,"
+            "  source_key   TEXT NOT NULL,"
+            "  content_hash TEXT NOT NULL DEFAULT '',"
+            "  doc_rev      INTEGER NOT NULL DEFAULT 1,"
+            "  UNIQUE(kind, source_key))"
         )
 
 
@@ -227,9 +364,19 @@ def _cursor_tuple(sec: int, ms: int | None, seq: int | None) -> tuple[int, int, 
     return s, m, q
 
 
-def _get_stage1_cursor_info(conn: sqlite3.Connection, thread_id: str) -> dict[str, int | bool]:
+def _item_raw_seq(it: dict) -> int | None:
+    if not isinstance(it, dict):
+        return None
+    s = it.get("seq")
+    if isinstance(s, int) and not isinstance(s, bool) and s >= 0:
+        return s
+    return None
+
+
+def _get_stage1_cursor_detail(conn: sqlite3.Connection, thread_id: str) -> dict[str, int | bool]:
     row = conn.execute(
-        "SELECT processed_item_count, processed_item_offset, has_more, cursor_schema_v "
+        "SELECT processed_item_count, processed_item_offset, processed_raw_seq, raw_seq_mode, "
+        "       has_more, needs_replay, cursor_schema_v "
         "FROM stage1_cursors WHERE thread_id=?",
         (thread_id,),
     ).fetchone()
@@ -237,14 +384,30 @@ def _get_stage1_cursor_info(conn: sqlite3.Connection, thread_id: str) -> dict[st
         return {
             "processed_item_count": 0,
             "processed_item_offset": 0,
+            "processed_raw_seq": -1,
+            "raw_seq_mode": 0,
             "has_more": False,
+            "needs_replay": False,
             "cursor_schema_v": 2,
         }
     return {
         "processed_item_count": max(0, int(row["processed_item_count"] or 0)),
         "processed_item_offset": max(0, int(row["processed_item_offset"] or 0)),
+        "processed_raw_seq": int(row["processed_raw_seq"]) if row["processed_raw_seq"] is not None else -1,
+        "raw_seq_mode": 1 if int(row["raw_seq_mode"] or 0) != 0 else 0,
         "has_more": bool(int(row["has_more"] or 0)),
+        "needs_replay": bool(int(row["needs_replay"] or 0)),
         "cursor_schema_v": int(row["cursor_schema_v"] or 0),
+    }
+
+
+def _get_stage1_cursor_info(conn: sqlite3.Connection, thread_id: str) -> dict[str, int | bool]:
+    detail = _get_stage1_cursor_detail(conn, thread_id)
+    return {
+        "processed_item_count": int(detail["processed_item_count"]),
+        "processed_item_offset": int(detail["processed_item_offset"]),
+        "has_more": bool(detail["has_more"]),
+        "cursor_schema_v": int(detail["cursor_schema_v"]),
     }
 
 
@@ -320,13 +483,15 @@ def _upsert_claimed_cursor_tx(
     conn: sqlite3.Connection, thread_id: str, wm_sec: int, wm_ms: int, ev_seq: int
 ) -> None:
     conn.execute(
-        "INSERT INTO stage1_cursors(thread_id,input_sec,input_ms,input_seq,cursor_schema_v) "
-        "VALUES(?,?,?,?,2) ON CONFLICT(thread_id) DO UPDATE SET "
+        "INSERT INTO stage1_cursors(thread_id,input_sec,input_ms,input_seq,cursor_schema_v,needs_replay) "
+        "VALUES(?,?,?,?,2,0) ON CONFLICT(thread_id) DO UPDATE SET "
         "input_sec=excluded.input_sec,input_ms=excluded.input_ms,input_seq=excluded.input_seq,"
-        "processed_item_count=CASE WHEN stage1_cursors.cursor_schema_v < 2 THEN 0 ELSE stage1_cursors.processed_item_count END,"
-        "processed_item_offset=CASE WHEN stage1_cursors.cursor_schema_v < 2 THEN 0 ELSE stage1_cursors.processed_item_offset END,"
-        "has_more=CASE WHEN stage1_cursors.cursor_schema_v < 2 THEN 1 ELSE stage1_cursors.has_more END,"
-        "cursor_schema_v=2",
+        "processed_item_count=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 0 ELSE stage1_cursors.processed_item_count END,"
+        "processed_item_offset=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 0 ELSE stage1_cursors.processed_item_offset END,"
+        "processed_raw_seq=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN -1 ELSE stage1_cursors.processed_raw_seq END,"
+        "raw_seq_mode=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 0 ELSE stage1_cursors.raw_seq_mode END,"
+        "has_more=CASE WHEN stage1_cursors.cursor_schema_v < 2 OR stage1_cursors.needs_replay != 0 THEN 1 ELSE stage1_cursors.has_more END,"
+        "cursor_schema_v=CASE WHEN stage1_cursors.needs_replay != 0 THEN stage1_cursors.cursor_schema_v ELSE 2 END",
         (thread_id, wm_sec, wm_ms, ev_seq),
     )
 
@@ -339,6 +504,7 @@ def claim_stage1(
     *,
     watermark_ms: int | None = None,
     event_seq: int | None = None,
+    force_clean_rebuild: bool = False,
 ) -> tuple[str, str | None]:
     """五态 claim，整个判定+占锁在 BEGIN IMMEDIATE 内完成；支持秒+毫秒+序号精确水位。"""
     now = int(time.time())
@@ -378,10 +544,12 @@ def claim_stage1(
         cur_has_more = bool(int(cur_row["has_more"] or 0)) if (cur_row is not None and "has_more" in cur_keys) else False
         cur_needs_replay = (
             cur_row is not None
-            and "cursor_schema_v" in cur_keys
-            and int(cur_row["cursor_schema_v"] or 0) < 2
+            and (
+                ("cursor_schema_v" in cur_keys and int(cur_row["cursor_schema_v"] or 0) < 2)
+                or ("needs_replay" in cur_keys and int(cur_row["needs_replay"] or 0) != 0)
+            )
         )
-        if has_success and not cur_has_more and not cur_needs_replay and (wm_ms, ev_seq) <= (prev_success_ms, prev_success_seq):
+        if not force_clean_rebuild and has_success and not cur_has_more and not cur_needs_replay and (wm_ms, ev_seq) <= (prev_success_ms, prev_success_seq):
             return ("SkippedUpToDate", None)
 
         prev_in_sec = int(job["input_watermark"]) if (job is not None and job["input_watermark"] is not None) else -1
@@ -392,7 +560,7 @@ def claim_stage1(
             prev_input_ms = prev_in_sec * 1000 if prev_in_sec >= 0 else -1
             prev_input_seq = 0
 
-        is_newer_input = (wm_ms, ev_seq) > (prev_input_ms, prev_input_seq)
+        is_newer_input = force_clean_rebuild or (wm_ms, ev_seq) > (prev_input_ms, prev_input_seq)
         token = str(uuid.uuid4())
 
         if job is None:
@@ -455,20 +623,31 @@ def _update_stage1_cursor_tx(
     *,
     processed_item_count: int | None,
     processed_item_offset: int,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool,
     reset_cursor: bool,
 ) -> None:
     cur_row = conn.execute(
-        "SELECT last_success_sec, last_success_ms, last_success_seq, processed_item_count, processed_item_offset "
+        "SELECT last_success_sec, last_success_ms, last_success_seq, processed_item_count, "
+        "       processed_item_offset, processed_raw_seq, raw_seq_mode "
         "FROM stage1_cursors WHERE thread_id=?",
         (thread_id,),
     ).fetchone()
     item_cnt = max(0, int(processed_item_count)) if processed_item_count is not None else 0
     item_off = max(0, int(processed_item_offset))
+    r_seq = int(processed_raw_seq) if processed_raw_seq is not None else -1
+    r_mode = 1 if raw_seq_mode else 0
     if cur_row is not None and not reset_cursor:
-        old_tuple = (int(cur_row["processed_item_count"] or 0), int(cur_row["processed_item_offset"] or 0))
-        if (item_cnt, item_off) < old_tuple:
-            item_cnt, item_off = old_tuple
+        old_mode = 1 if int(cur_row["raw_seq_mode"] or 0) != 0 else 0
+        old_raw = int(cur_row["processed_raw_seq"]) if cur_row["processed_raw_seq"] is not None else -1
+        old_off = int(cur_row["processed_item_offset"] or 0)
+        old_cnt = int(cur_row["processed_item_count"] or 0)
+        if r_mode == 1 and old_mode == 1:
+            if (r_seq, item_off) < (old_raw, old_off):
+                r_seq, item_off = old_raw, old_off
+        elif (item_cnt, item_off) < (old_cnt, old_off):
+            item_cnt, item_off = old_cnt, old_off
     if has_more:
         if cur_row is not None:
             succ_sec = int(cur_row["last_success_sec"] or 0)
@@ -481,14 +660,17 @@ def _update_stage1_cursor_tx(
     conn.execute(
         "INSERT INTO stage1_cursors(thread_id,input_sec,input_ms,input_seq,"
         "last_success_sec,last_success_ms,last_success_seq,"
-        "processed_item_count,processed_item_offset,has_more,cursor_schema_v) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,2) ON CONFLICT(thread_id) DO UPDATE SET "
+        "processed_item_count,processed_item_offset,processed_raw_seq,raw_seq_mode,has_more,needs_replay,cursor_schema_v) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,2) ON CONFLICT(thread_id) DO UPDATE SET "
         "input_sec=excluded.input_sec,input_ms=excluded.input_ms,input_seq=excluded.input_seq,"
         "last_success_sec=excluded.last_success_sec,last_success_ms=excluded.last_success_ms,"
         "last_success_seq=excluded.last_success_seq,"
         "processed_item_count=excluded.processed_item_count,"
         "processed_item_offset=excluded.processed_item_offset,"
+        "processed_raw_seq=excluded.processed_raw_seq,"
+        "raw_seq_mode=excluded.raw_seq_mode,"
         "has_more=excluded.has_more,"
+        "needs_replay=0,"
         "cursor_schema_v=2",
         (
             thread_id,
@@ -500,6 +682,8 @@ def _update_stage1_cursor_tx(
             succ_seq,
             item_cnt,
             item_off,
+            r_seq,
+            r_mode,
             1 if has_more else 0,
         ),
     )
@@ -518,14 +702,17 @@ def mark_stage1_succeeded(
     event_seq: int | None = None,
     processed_item_count: int | None = None,
     processed_item_offset: int = 0,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool = False,
     merge_existing: bool = True,
     reset_cursor: bool = False,
     needs_sync: bool = True,
     sync_cwd: str = "",
     sync_rollout_path: str = "",
+    evidence_hook=None,
 ) -> tuple[int, bool]:
-    """job done + 合并输出 + 游标更新 + enqueue 必须在同一事务；异常时整体回滚。"""
+    """job done + 合并输出 + 游标更新 + evidence/facts + enqueue 必须在同一事务；异常时整体回滚 (RV-024)。"""
     now = int(time.time())
     wm_sec, wm_ms, ev_seq = _cursor_tuple(watermark, watermark_ms, event_seq)
     sync_flag = 1 if needs_sync else 0
@@ -624,9 +811,13 @@ def mark_stage1_succeeded(
             ev_seq,
             processed_item_count=processed_item_count,
             processed_item_offset=processed_item_offset,
+            processed_raw_seq=processed_raw_seq,
+            raw_seq_mode=raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
+        if callable(evidence_hook):
+            evidence_hook(conn)
         enqueue_phase2(conn, out_wm_sec)
     return (new_gen, bool(needs_sync))
 
@@ -641,8 +832,11 @@ def mark_stage1_window_no_new_output(
     event_seq: int | None = None,
     processed_item_count: int | None = None,
     processed_item_offset: int = 0,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool = False,
     reset_cursor: bool = False,
+    evidence_hook=None,
 ) -> bool:
     """Continuation window produced no new summary: advance cursor/watermark while preserving prior outputs."""
     now = int(time.time())
@@ -672,6 +866,8 @@ def mark_stage1_window_no_new_output(
             ev_seq,
             processed_item_count=processed_item_count,
             processed_item_offset=processed_item_offset,
+            processed_raw_seq=processed_raw_seq,
+            raw_seq_mode=raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
@@ -680,6 +876,8 @@ def mark_stage1_window_no_new_output(
                 "UPDATE stage1_outputs SET source_updated_at=MAX(source_updated_at, ?) WHERE thread_id=?",
                 (wm_sec, thread_id),
             )
+        if callable(evidence_hook):
+            evidence_hook(conn)
     return True
 
 
@@ -693,8 +891,11 @@ def mark_stage1_succeeded_no_output(
     event_seq: int | None = None,
     processed_item_count: int | None = None,
     processed_item_offset: int = 0,
+    processed_raw_seq: int = -1,
+    raw_seq_mode: int = 0,
     has_more: bool = False,
     reset_cursor: bool = False,
+    evidence_hook=None,
 ) -> bool:
     """成功但无输出：推进水位、删除旧行；仅当真删到行时用 claim 水位 enqueue。"""
     now = int(time.time())
@@ -748,12 +949,16 @@ def mark_stage1_succeeded_no_output(
             ev_seq,
             processed_item_count=processed_item_count,
             processed_item_offset=processed_item_offset,
+            processed_raw_seq=processed_raw_seq,
+            raw_seq_mode=raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
         deleted = conn.execute("DELETE FROM stage1_outputs WHERE thread_id=?", (thread_id,)).rowcount
         if deleted > 0:
             enqueue_phase2(conn, wm_sec)
+        if callable(evidence_hook):
+            evidence_hook(conn)
     return True
 
 
@@ -796,8 +1001,77 @@ def mark_stage1_failed(conn, thread_id: str, token: str, reason: str, delay: int
         return cur.rowcount > 0
 
 
+def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def get_rv_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    if not _has_table(conn, "rv_meta"):
+        return default
+    row = conn.execute("SELECT value FROM rv_meta WHERE key=?", (key,)).fetchone()
+    return str(row["value"]) if row is not None and row["value"] is not None else default
+
+
+def set_rv_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO rv_meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+
+
+def is_session_denied(conn: sqlite3.Connection, thread_id: str) -> bool:
+    if not _has_table(conn, "rv_deny"):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM rv_deny WHERE kind='session' AND target_id=?",
+            (thread_id,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _get_delete_tombstone_threads(conn: sqlite3.Connection) -> list[str]:
+    raw = get_rv_meta(conn, "phase2_needs_rebuild_after_delete", "")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("thread_ids"), list):
+            return [str(x) for x in parsed["thread_ids"] if isinstance(x, str) and x]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return []
+
+
+def _get_fact_rebuild_ver(conn: sqlite3.Connection) -> int:
+    raw = get_rv_meta(conn, "phase2_fact_rebuild_ver", "0")
+    try:
+        return max(0, int(raw))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _get_l2_invalidation_ver(conn: sqlite3.Connection) -> int:
+    raw = get_rv_meta(conn, "l2_invalidated_pending_publish", "0")
+    try:
+        return max(0, int(raw))
+    except (ValueError, TypeError):
+        return 0
+
+
 def claim_phase2_ex(conn, lease: int = 3600) -> tuple[str | None, int, str]:
     now = int(time.time())
+    has_delete_tombstone = bool(get_rv_meta(conn, "phase2_needs_rebuild_after_delete", ""))
+    has_fact_rebuild = _get_fact_rebuild_ver(conn) > 0
+    has_l2_inval = _get_l2_invalidation_ver(conn) > 0
     with tx(conn):
         job = conn.execute("SELECT * FROM jobs WHERE kind=? AND job_key=?", (PHASE2, PHASE2_KEY)).fetchone()
         if job is None:
@@ -822,11 +1096,17 @@ def claim_phase2_ex(conn, lease: int = 3600) -> tuple[str | None, int, str]:
         max_out_wm = int(max_out_row["max_updated"] or 0) if max_out_row is not None else 0
         effective_wm = max(in_wm, max_out_wm)
         has_newer_work = (in_wm > done_wm) or (max_out_wm > done_wm)
-        if job["retry_at"] and job["retry_at"] > now:
-            return (None, effective_wm, "retry_backoff")
-        if job["last_error"] is None and job["finished_at"] and job["finished_at"] > now - PHASE2_COOLDOWN:
-            reason = "cooldown_deferred" if has_newer_work else "nothing_pending"
-            return (None, effective_wm, reason)
+        if not has_delete_tombstone and not has_l2_inval:
+            if job["retry_at"] and job["retry_at"] > now:
+                return (None, effective_wm, "retry_backoff")
+            if (
+                not has_fact_rebuild
+                and job["last_error"] is None
+                and job["finished_at"]
+                and job["finished_at"] > now - _effective_phase2_cooldown(conn)
+            ):
+                reason = "cooldown_deferred" if has_newer_work else "nothing_pending"
+                return (None, effective_wm, reason)
         token = str(uuid.uuid4())
         conn.execute(
             "UPDATE jobs SET status='running',ownership_token=?,started_at=?,lease_until=?,retry_at=NULL,"
@@ -882,24 +1162,86 @@ def mark_phase2_failed(conn, token: str, reason: str, delay: int = 3600) -> None
         )
 
 
-def set_thread_mode(conn, thread_id: str, mode: str) -> None:
+def set_thread_mode(conn, thread_id: str, mode: str, cfg: Config | None = None) -> None:
     with tx(conn):
         conn.execute(
             "INSERT INTO thread_state(thread_id,memory_mode) VALUES(?,?) "
             "ON CONFLICT(thread_id) DO UPDATE SET memory_mode=excluded.memory_mode",
             (thread_id, mode),
         )
+    if cfg is not None and mode in ("disabled", "polluted"):
+        _remove_thread_sidecars(cfg, thread_id, conn=conn)
+        if not cfg.read_only:
+            scope_key = get_rv_meta(conn, "scope_key", "")
+            rebuild_catalog(cfg, conn, scope_key)
+
+
+def _remove_thread_sidecars_checked(
+    cfg: Config, thread_id: str, conn: sqlite3.Connection | None = None
+) -> tuple[list[str], list[str]]:
+    """Remove active and archived sidecars for thread_id, surfacing unlink/read errors (RV-016)."""
+    removed: list[str] = []
+    errors: list[str] = []
+    target_names: set[str] = set()
+    if conn is not None:
+        row = conn.execute("SELECT * FROM stage1_outputs WHERE thread_id=?", (thread_id,)).fetchone()
+        if row is not None:
+            target_names.add(rollout_summary_stem(row) + ".md")
+    dirs = [cfg.root / "rollout_summaries", cfg.archive_dir]
+    needle = f"thread_id: {thread_id}"
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            entries = list(d.glob("*.md"))
+        except OSError as exc:
+            errors.append(f"listdir:{d.name}:{type(exc).__name__}")
+            continue
+        for f in entries:
+            if f.name.startswith(".") or f.is_symlink():
+                continue
+            should_rm = f.name in target_names
+            if not should_rm:
+                try:
+                    head = f.read_text(encoding="utf-8", errors="replace").splitlines()[:6]
+                    if any(ln.strip() == needle for ln in head):
+                        should_rm = True
+                except OSError as exc:
+                    errors.append(f"read:{f.name}:{type(exc).__name__}")
+                    continue
+            if should_rm:
+                try:
+                    f.unlink()
+                    removed.append(str(f.name))
+                except OSError as exc:
+                    errors.append(f"unlink:{f.name}:{type(exc).__name__}")
+    return removed, errors
+
+
+def _remove_thread_sidecars(cfg: Config, thread_id: str, conn: sqlite3.Connection | None = None) -> list[str]:
+    removed, _errors = _remove_thread_sidecars_checked(cfg, thread_id, conn=conn)
+    return removed
 
 
 def thread_enabled(conn, thread_id: str) -> bool:
+    if is_session_denied(conn, thread_id):
+        return False
     row = conn.execute("SELECT memory_mode FROM thread_state WHERE thread_id=?", (thread_id,)).fetchone()
     return row["memory_mode"] == "enabled" if row else True
 
 
 def select_phase2_inputs(conn, cfg: Config) -> list[sqlite3.Row]:
-    """与上游一致：先分页取候选键 → 重读整行 → **第二次** enabled 检查 → 按 thread_id 升序。"""
+    """Select active phase-2 inputs using MAX(last_usage, source_updated_at) and excluding denied/tainted rows."""
     cutoff = int(time.time()) - cfg.max_unused_days * 86400
     page = max(1, min(cfg.max_raw_memories_for_consolidation, 512))
+    has_deny = _has_table(conn, "rv_deny")
+    out_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+    taint_clause = "AND COALESCE(so.taint_reextract_pending, 0) = 0 " if "taint_reextract_pending" in out_cols else ""
+    deny_clause = (
+        "AND NOT EXISTS (SELECT 1 FROM rv_deny AS d WHERE d.kind='session' AND d.target_id=so.thread_id) "
+        if has_deny
+        else ""
+    )
     selected: list[sqlite3.Row] = []
     offset = 0
     while len(selected) < cfg.max_raw_memories_for_consolidation:
@@ -908,11 +1250,12 @@ def select_phase2_inputs(conn, cfg: Config) -> list[sqlite3.Row]:
             "LEFT JOIN thread_state AS ts ON ts.thread_id = so.thread_id "
             "WHERE COALESCE(ts.memory_mode,'enabled')='enabled' "
             "AND (length(trim(so.raw_memory))>0 OR length(trim(so.rollout_summary))>0) "
-            "AND ((so.last_usage IS NOT NULL AND so.last_usage>=?) "
-            "     OR (so.last_usage IS NULL AND so.source_updated_at>=?)) "
-            "ORDER BY COALESCE(so.usage_count,0) DESC, COALESCE(so.last_usage,so.source_updated_at) DESC, "
+            f"{taint_clause}"
+            f"{deny_clause}"
+            "AND MAX(COALESCE(so.last_usage, 0), so.source_updated_at) >= ? "
+            "ORDER BY COALESCE(so.usage_count,0) DESC, MAX(COALESCE(so.last_usage, 0), so.source_updated_at) DESC, "
             "so.source_updated_at DESC, so.thread_id DESC LIMIT ? OFFSET ?",
-            (cutoff, cutoff, page, offset),
+            (cutoff, page, offset),
         ).fetchall()
         if not keys:
             break
@@ -924,6 +1267,8 @@ def select_phase2_inputs(conn, cfg: Config) -> list[sqlite3.Row]:
             if row is None:
                 continue
             if not thread_enabled(conn, row["thread_id"]):
+                continue
+            if "taint_reextract_pending" in row.keys() and int(row["taint_reextract_pending"] or 0) != 0:
                 continue
             selected.append(row)
             if len(selected) >= cfg.max_raw_memories_for_consolidation:
@@ -1037,7 +1382,12 @@ def serialize_item(it: dict) -> str:
     tier = tier_of(it)
     text = _content_text(it.get("content")) if it.get("type") == "message" else json.dumps(it, ensure_ascii=False)
     if text.strip():
-        return f"[{TIER_LABEL[tier]}]\n{redact(text)}\n"
+        seq = it.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            header = f"[{TIER_LABEL[tier]} | seq={seq}]"
+        else:
+            header = f"[{TIER_LABEL[tier]}]"
+        return f"{header}\n{redact(text)}\n"
     return ""
 
 
@@ -1050,24 +1400,17 @@ def serialize_v1(items: list[dict]) -> str:
     return "\n".join(out)
 
 
-def build_rollout_window(
+def build_rollout_window_with_items(
     items: list[dict],
     char_budget: int,
     *,
     start_index: int = 0,
     start_offset: int = 0,
-) -> tuple[str, int, int, bool]:
-    """Build a contiguous rollout window from `(start_index, start_offset)` within `char_budget`.
-
-    Returns `(rendered_text, next_item_index, next_item_offset, has_more)`.
-    - Never skips middle items; packs as many contiguous items as fit within `char_budget`.
-    - When a single serialized item exceeds `char_budget`, splits it strictly by intra-item
-      character offset so consecutive calls cover every character without gaps or duplication.
-    - `has_more` is True iff unrendered non-empty content remains after `(next_item_index, next_item_offset)`.
-    """
+) -> tuple[str, int, int, bool, list[dict]]:
+    """Build contiguous window returning exact covered item fragments (never future items, RV-025)."""
     n = len(items)
     if n == 0:
-        return ("", 0, 0, False)
+        return ("", 0, 0, False, [])
     budget = max(1, int(char_budget))
     blocks = [serialize_item(it) for it in items]
 
@@ -1088,9 +1431,10 @@ def build_rollout_window(
             break
 
     if idx >= n:
-        return ("", n, 0, False)
+        return ("", n, 0, False, [])
 
     parts: list[str] = []
+    window_items: list[dict] = []
     used = 0
     next_idx = idx
     next_off = off
@@ -1112,19 +1456,33 @@ def build_rollout_window(
                 parts.append(sep)
             parts.append(rem)
             used += len(sep) + len(rem)
+            if next_off == 0:
+                window_items.append(items[next_idx])
+            else:
+                it_copy = dict(items[next_idx])
+                if it_copy.get("type") == "message":
+                    it_copy["content"] = [{"type": "input_text", "text": rem}]
+                else:
+                    it_copy["output"] = rem
+                window_items.append(it_copy)
             next_idx += 1
             next_off = 0
         elif not parts:
-            # Single item (or remaining tail) alone exceeds budget: split by character offset.
+            # Single item (or remaining tail) alone exceeds budget: split strictly by offset.
             piece = rem[:budget]
             parts.append(piece)
+            it_copy = dict(items[next_idx])
+            if it_copy.get("type") == "message":
+                it_copy["content"] = [{"type": "input_text", "text": piece}]
+            else:
+                it_copy["output"] = piece
+            window_items.append(it_copy)
             next_off += len(piece)
             if next_off >= len(b):
                 next_idx += 1
                 next_off = 0
             break
         else:
-            # Stop cleanly at item boundary before exceeding budget.
             break
 
     while next_idx < n:
@@ -1136,7 +1494,20 @@ def build_rollout_window(
             break
 
     has_more = next_idx < n
-    return ("".join(parts), next_idx, next_off, has_more)
+    return ("".join(parts), next_idx, next_off, has_more, window_items)
+
+
+def build_rollout_window(
+    items: list[dict],
+    char_budget: int,
+    *,
+    start_index: int = 0,
+    start_offset: int = 0,
+) -> tuple[str, int, int, bool]:
+    text, next_idx, next_off, has_more, _window_items = build_rollout_window_with_items(
+        items, char_budget, start_index=start_index, start_offset=start_offset
+    )
+    return (text, next_idx, next_off, has_more)
 
 
 # ---------------------------------------------------------------- 报文层（统一复用 agent._post_responses）
@@ -1245,35 +1616,113 @@ def _iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
-def sync_workspace(cfg: Config, rows) -> None:
+def _render_sidecar_text(cfg: Config, row: sqlite3.Row) -> str:
+    meta = _meta_for(cfg, row["thread_id"])
+    row_keys = set(row.keys())
+    rollout_path = meta.get("rollout_path") or (row["sync_rollout_path"] if "sync_rollout_path" in row_keys else "") or ""
+    cwd = meta.get("cwd") or (row["sync_cwd"] if "sync_cwd" in row_keys else "") or ""
+    lines = [
+        f"thread_id: {row['thread_id']}",
+        f"updated_at: {_iso(row['source_updated_at'])}",
+        f"rollout_path: {rollout_path}",
+        f"cwd: {cwd}",
+    ]
+    if meta.get("git_branch"):
+        lines.append(f"git_branch: {meta['git_branch']}")
+    lines += ["", row["rollout_summary"]]
+    return "\n".join(lines) + "\n"
+
+
+def sync_workspace(cfg: Config, rows, conn: sqlite3.Connection | None = None) -> bool:
+    """Sync active & archived sidecars; return True if any file or retention row changed (RV-035)."""
     root = cfg.root
     root.mkdir(parents=True, exist_ok=True)
     seed_summary(cfg)
     summaries = root / "rollout_summaries"
     summaries.mkdir(exist_ok=True)
+    archive_dir = cfg.archive_dir
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    changed = False
     keep = set()
+    active_tids: set[str] = set()
     for row in rows:
+        tid = row["thread_id"]
+        active_tids.add(tid)
         stem = rollout_summary_stem(row)
-        keep.add(stem + ".md")
-        meta = _meta_for(cfg, row["thread_id"])
-        row_keys = set(row.keys())
-        rollout_path = meta.get("rollout_path") or (row["sync_rollout_path"] if "sync_rollout_path" in row_keys else "") or ""
-        cwd = meta.get("cwd") or (row["sync_cwd"] if "sync_cwd" in row_keys else "") or ""
-        lines = [
-            f"thread_id: {row['thread_id']}",
-            f"updated_at: {_iso(row['source_updated_at'])}",
-            f"rollout_path: {rollout_path}",
-            f"cwd: {cwd}",
-        ]
-        if meta.get("git_branch"):
-            lines.append(f"git_branch: {meta['git_branch']}")
-        lines += ["", row["rollout_summary"]]
-        atomic_write_text(summaries / f"{stem}.md", "\n".join(lines) + "\n")
+        fname = stem + ".md"
+        keep.add(fname)
+        dst = summaries / fname
+        rendered = _render_sidecar_text(cfg, row)
+        if not dst.is_file() or dst.read_text(encoding="utf-8", errors="replace") != rendered:
+            atomic_write_text(dst, rendered)
+            changed = True
+        archived_copy = archive_dir / fname
+        if archived_copy.is_file() and not archived_copy.is_symlink():
+            try:
+                archived_copy.unlink()
+                changed = True
+            except OSError:
+                pass
     for f in summaries.glob("*.md"):
         if f.name.startswith("."):
             continue
         if f.name not in keep:
             f.unlink()
+            changed = True
+
+    # Decouple active consolidation pool from cold archive (D3: archive sits OUTSIDE memories_v2/).
+    if conn is not None and not cfg.read_only:
+        now_sec = int(time.time())
+        keep_archive: set[str] = set()
+        out_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+        all_rows = conn.execute("SELECT * FROM stage1_outputs").fetchall()
+        archived_updates: list[tuple[int, str]] = []
+        active_updates: list[str] = []
+        for r in all_rows:
+            tid = r["thread_id"]
+            if tid in active_tids:
+                if "retention_state" in out_cols and (r["retention_state"] != "active" or r["archived_at"] is not None):
+                    active_updates.append(tid)
+                continue
+            if not thread_enabled(conn, tid):
+                continue
+            if "taint_reextract_pending" in out_cols and int(r["taint_reextract_pending"] or 0) != 0:
+                continue
+            has_text = bool((r["raw_memory"] or "").strip() or (r["rollout_summary"] or "").strip())
+            if not has_text:
+                continue
+            stem = rollout_summary_stem(r)
+            fname = stem + ".md"
+            keep_archive.add(fname)
+            arch_dst = archive_dir / fname
+            arch_rendered = _render_sidecar_text(cfg, r)
+            if not arch_dst.is_file() or arch_dst.read_text(encoding="utf-8", errors="replace") != arch_rendered:
+                atomic_write_text(arch_dst, arch_rendered)
+                changed = True
+            if "retention_state" in out_cols and r["retention_state"] != "archived":
+                archived_updates.append((now_sec, tid))
+        for f in archive_dir.glob("*.md"):
+            if f.name.startswith("."):
+                continue
+            if f.name not in keep_archive:
+                try:
+                    f.unlink()
+                    changed = True
+                except OSError:
+                    pass
+        if archived_updates or active_updates:
+            changed = True
+            with tx(conn):
+                if archived_updates:
+                    conn.executemany(
+                        "UPDATE stage1_outputs SET retention_state='archived', archived_at=? WHERE thread_id=?",
+                        archived_updates,
+                    )
+                if active_updates:
+                    conn.executemany(
+                        "UPDATE stage1_outputs SET retention_state='active', archived_at=NULL WHERE thread_id=?",
+                        [(t,) for t in active_updates],
+                    )
 
     if cfg.version == "v1":
         raw = ["# Raw Memories", ""]
@@ -1298,6 +1747,282 @@ def sync_workspace(cfg: Config, rows) -> None:
                     "",
                 ]
         atomic_write_text(root / "raw_memories.md", "\n".join(raw) + "\n")
+    return changed
+
+
+def _alloc_stable_doc_id(conn: sqlite3.Connection, kind: str, source_key: str, content_hash: str) -> tuple[int, int]:
+    """Allocate a persistent stable doc_id by (kind, source_key) and bump doc_rev only on content change (RV-022)."""
+    if not _has_table(conn, "catalog_doc_ids"):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS catalog_doc_ids ("
+            "  doc_id       INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  kind         TEXT NOT NULL,"
+            "  source_key   TEXT NOT NULL,"
+            "  content_hash TEXT NOT NULL DEFAULT '',"
+            "  doc_rev      INTEGER NOT NULL DEFAULT 1,"
+            "  UNIQUE(kind, source_key))"
+        )
+    row = conn.execute(
+        "SELECT doc_id, content_hash, doc_rev FROM catalog_doc_ids WHERE kind=? AND source_key=?",
+        (kind, source_key),
+    ).fetchone()
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO catalog_doc_ids(kind, source_key, content_hash, doc_rev) VALUES(?, ?, ?, 1)",
+            (kind, source_key, content_hash),
+        )
+        return (int(cur.lastrowid), 1)
+    did = int(row["doc_id"])
+    rev = int(row["doc_rev"] or 1)
+    if str(row["content_hash"] or "") != content_hash:
+        rev += 1
+        conn.execute(
+            "UPDATE catalog_doc_ids SET content_hash=?, doc_rev=? WHERE doc_id=?",
+            (content_hash, rev, did),
+        )
+    return (did, rev)
+
+
+def rebuild_catalog_detailed(cfg: Config, conn: sqlite3.Connection, scope_key: str = "") -> dict[str, Any]:
+    """Atomically materialize DELETE-mode catalog.sqlite + index.sqlite with shared catalog_gen (RV-006/022/023/031)."""
+    if cfg.read_only:
+        return {"doc_count": 0, "catalog_gen": "", "index_ok": True, "index_error": None, "index_stats": {}}
+    cfg.home.mkdir(parents=True, exist_ok=True)
+    effective_scope = scope_key or get_rv_meta(conn, "scope_key", "")
+    epoch_raw = get_rv_meta(conn, "source_epoch", "1")
+    try:
+        source_epoch = max(1, int(epoch_raw))
+    except ValueError:
+        source_epoch = 1
+
+    out_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+    has_deny = _has_table(conn, "rv_deny")
+    denied_ids = (
+        {r["target_id"] for r in conn.execute("SELECT target_id FROM rv_deny WHERE kind='session'").fetchall()}
+        if has_deny
+        else set()
+    )
+    active_dir = cfg.root / "rollout_summaries"
+    archive_dir = cfg.archive_dir
+    rows = conn.execute("SELECT * FROM stage1_outputs ORDER BY source_updated_at DESC, thread_id ASC").fetchall()
+
+    # Centralized source eligibility map (RV-006 + RV-031).
+    quarantined_ids: set[str] = set()
+    retention_by_tid: dict[str, str] = {}
+    for r in rows:
+        tid = str(r["thread_id"])
+        if "taint_reextract_pending" in out_cols and int(r["taint_reextract_pending"] or 0) != 0:
+            quarantined_ids.add(tid)
+        ret_state = str(r["retention_state"] or "active") if "retention_state" in out_cols else "active"
+        retention_by_tid[tid] = ret_state
+
+    def _source_eligible(sid: str) -> bool:
+        return bool(sid) and sid not in denied_ids and sid not in quarantined_ids and thread_enabled(conn, sid)
+
+    with tx(conn):
+        prev_gen_raw = get_rv_meta(conn, "catalog_gen", "0")
+        try:
+            next_gen = int(prev_gen_raw) + 1
+        except ValueError:
+            next_gen = 1
+        catalog_gen = str(next_gen)
+        set_rv_meta(conn, "catalog_gen", catalog_gen)
+
+        pending_docs: list[tuple] = []
+        for r in rows:
+            tid = str(r["thread_id"])
+            if not _source_eligible(tid):
+                continue
+            body = str(r["rollout_summary"] or "").strip()
+            if not body:
+                continue
+            stem = rollout_summary_stem(r)
+            fname = stem + ".md"
+            ret_state = retention_by_tid.get(tid, "active")
+            if (active_dir / fname).is_file():
+                rel_path = f"rollout_summaries/{fname}"
+                doc_state = "active"
+            elif (archive_dir / fname).is_file():
+                rel_path = f"rollout_archive/{fname}"
+                doc_state = "archived"
+            else:
+                rel_path = f"rollout_summaries/{fname}" if ret_state == "active" else f"rollout_archive/{fname}"
+                doc_state = "archived" if ret_state == "archived" else "active"
+            at_ms = int(r["source_updated_at"] or 0) * 1000
+            title = str(r["rollout_slug"] or tid)[:160]
+            chash = hashlib.sha256(f"{title}\n{body}".encode("utf-8")).hexdigest()
+            doc_id, doc_rev = _alloc_stable_doc_id(conn, "rollout", tid, chash)
+            meta = json.dumps(
+                {
+                    "thread_id": tid,
+                    "cwd": str(r["sync_cwd"] or "") if "sync_cwd" in out_cols else "",
+                    "usage_count": int(r["usage_count"] or 0),
+                    "last_usage": r["last_usage"],
+                },
+                ensure_ascii=False,
+            )
+            pending_docs.append((
+                doc_id, doc_rev, source_epoch, effective_scope, "rollout", doc_state,
+                tid, rel_path, None, None, at_ms, title, body, meta,
+            ))
+
+        if _has_table(conn, "evidence_spans"):
+            sp_rows = conn.execute(
+                "SELECT span_id, scope_key, session_id, seq, role, ts_ms, text "
+                "FROM evidence_spans WHERE state = 'active' ORDER BY ts_ms DESC, span_id DESC"
+            ).fetchall()
+            for sp in sp_rows:
+                sp_sid = str(sp["session_id"])
+                if not _source_eligible(sp_sid):
+                    continue
+                sp_text = str(sp["text"] or "").strip()
+                if not sp_text:
+                    continue
+                sp_seq = int(sp["seq"]) if sp["seq"] is not None else None
+                sp_scope = str(sp["scope_key"] or effective_scope)
+                sp_state = "archived" if retention_by_tid.get(sp_sid) == "archived" else "active"
+                sp_title = f"{sp['role']} · {sp_sid}"[:160]
+                chash = hashlib.sha256(f"{sp_title}\n{sp_text}".encode("utf-8")).hexdigest()
+                doc_id, doc_rev = _alloc_stable_doc_id(conn, "evidence", f"{sp_sid}:{sp['span_id']}", chash)
+                sp_meta = json.dumps(
+                    {
+                        "span_id": int(sp["span_id"]),
+                        "session_id": sp_sid,
+                        "role": str(sp["role"] or ""),
+                        "seq": sp_seq,
+                    },
+                    ensure_ascii=False,
+                )
+                pending_docs.append((
+                    doc_id, doc_rev, source_epoch, sp_scope, "evidence", sp_state,
+                    sp_sid, None, sp_seq, sp_seq, int(sp["ts_ms"] or 0), sp_title, sp_text, sp_meta,
+                ))
+
+        if _has_table(conn, "verified_facts"):
+            vf_rows = conn.execute(
+                "SELECT fact_id, scope_key, subject_display, attribute_norm, value_text, status, "
+                "       authority, source_session_id, source_seq, source_ts_ms, quote "
+                "FROM verified_facts WHERE status IN ('verified', 'conflicted') "
+                "ORDER BY updated_at_ms DESC, fact_id DESC"
+            ).fetchall()
+            for vf in vf_rows:
+                vf_sid = str(vf["source_session_id"])
+                if not _source_eligible(vf_sid):
+                    continue
+                vf_seq = int(vf["source_seq"]) if vf["source_seq"] is not None else None
+                vf_scope = str(vf["scope_key"] or effective_scope)
+                vf_state = "archived" if retention_by_tid.get(vf_sid) == "archived" else "active"
+                vf_title = f"{vf['subject_display']} {vf['attribute_norm']}"[:160]
+                vf_body = f"{vf['subject_display']} {vf['attribute_norm']} = {vf['value_text']} | {vf['quote']}"
+                chash = hashlib.sha256(f"{vf_title}\n{vf_body}\n{vf['status']}".encode("utf-8")).hexdigest()
+                doc_id, doc_rev = _alloc_stable_doc_id(conn, "fact", str(vf["fact_id"]), chash)
+                vf_meta = json.dumps(
+                    {
+                        "fact_id": int(vf["fact_id"]),
+                        "subject": str(vf["subject_display"]),
+                        "attribute": str(vf["attribute_norm"]),
+                        "value": str(vf["value_text"]),
+                        "status": str(vf["status"]),
+                        "authority": str(vf["authority"]),
+                        "source_session_id": vf_sid,
+                        "source_seq": vf_seq,
+                    },
+                    ensure_ascii=False,
+                )
+                pending_docs.append((
+                    doc_id, doc_rev, source_epoch, vf_scope, "fact", vf_state,
+                    vf_sid, None, vf_seq, vf_seq, int(vf["source_ts_ms"] or 0), vf_title, vf_body, vf_meta,
+                ))
+
+    tmp_path = cfg.catalog_path.with_name(f".catalog.{uuid.uuid4().hex}.tmp")
+    c_conn = sqlite3.connect(tmp_path, isolation_level=None, timeout=30.0)
+    try:
+        c_conn.execute("PRAGMA journal_mode=DELETE")
+        c_conn.execute("PRAGMA synchronous=NORMAL")
+        c_conn.executescript(
+            """
+            CREATE TABLE docs (
+              doc_id       INTEGER PRIMARY KEY,
+              doc_rev      INTEGER NOT NULL DEFAULT 1,
+              source_epoch INTEGER NOT NULL DEFAULT 1,
+              scope_key    TEXT NOT NULL,
+              kind         TEXT NOT NULL,
+              state        TEXT NOT NULL,
+              source_id    TEXT NOT NULL,
+              rel_path     TEXT,
+              seq_start    INTEGER,
+              seq_end      INTEGER,
+              at_ms        INTEGER NOT NULL,
+              title        TEXT NOT NULL,
+              body         TEXT NOT NULL,
+              meta_json    TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX idx_docs_filter ON docs(scope_key, state, kind, at_ms DESC);
+            CREATE INDEX idx_docs_source ON docs(source_id);
+            CREATE TABLE catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            """
+        )
+        c_conn.execute("BEGIN")
+        c_conn.execute("INSERT INTO catalog_meta(key, value) VALUES('catalog_gen', ?)", (catalog_gen,))
+        c_conn.execute("INSERT INTO catalog_meta(key, value) VALUES('source_epoch', ?)", (str(source_epoch),))
+        c_conn.executemany(
+            "INSERT INTO docs(doc_id,doc_rev,source_epoch,scope_key,kind,state,source_id,rel_path,"
+            "seq_start,seq_end,at_ms,title,body,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            pending_docs,
+        )
+        c_conn.execute("COMMIT")
+        c_conn.close()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cfg.catalog_path)
+    except BaseException:
+        try:
+            c_conn.close()
+        except Exception:
+            pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+    # Atomically refresh paired FTS5 index.sqlite; on failure unlink stale index so queries degrade safely (RV-023).
+    index_ok = True
+    index_error: str | None = None
+    index_stats: dict[str, Any] = {}
+    try:
+        index_stats = search_index_mod.rebuild_index(cfg.catalog_path, cfg.index_path)
+        with tx(conn):
+            conn.execute("DELETE FROM rv_meta WHERE key='index_rebuild_error'")
+    except Exception as exc:  # noqa: BLE001
+        index_ok = False
+        index_error = f"index_rebuild_failed:{type(exc).__name__}"
+        try:
+            cfg.index_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        with tx(conn):
+            set_rv_meta(conn, "index_rebuild_error", index_error)
+    return {
+        "doc_count": len(pending_docs),
+        "catalog_gen": catalog_gen,
+        "index_ok": index_ok,
+        "index_error": index_error,
+        "index_stats": index_stats,
+    }
+
+
+def rebuild_catalog(cfg: Config, conn: sqlite3.Connection, scope_key: str = "") -> int:
+    return int(rebuild_catalog_detailed(cfg, conn, scope_key)["doc_count"])
+
+
+def scrub_summary_for_threads(cfg: Config, thread_ids: list[str], *, remaining_active_count: int) -> None:
+    """Reset summary to clean skeleton on delete (RV-007) and remove stale Phase-2 diffs (RV-016)."""
+    baseline_mod.remove_diff_file(cfg.root)
+    p = cfg.root / "memory_summary.md"
+    if not p.is_file():
+        return
+    if remaining_active_count <= 0 or bool(thread_ids):
+        atomic_write_text(p, SUMMARY_SKELETON)
 
 
 def summary_has_content(cfg: Config) -> bool:
@@ -1350,10 +2075,130 @@ SCHEMA_V1 = {
 }
 SCHEMA_V2 = {
     "type": "object",
-    "properties": {"rollout_summary": {"type": "string"}, "rollout_slug": {"type": "string"}},
-    "required": ["rollout_summary", "rollout_slug"],
+    "properties": {
+        "rollout_summary": {"type": "string"},
+        "rollout_slug": {"type": "string"},
+        "fact_claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string"},
+                    "attribute": {"type": "string"},
+                    "value": {"type": "string"},
+                    "quote": {"type": "string"},
+                    "source_seq": {"type": "integer"},
+                    "authority": {
+                        "type": "string",
+                        "enum": ["user_explicit", "assistant_confirmed", "tool_observed"],
+                    },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["assert", "supersede", "retract"],
+                    },
+                    "confirmed_by_seq": {"type": ["integer", "null"]},
+                },
+                "required": [
+                    "subject",
+                    "attribute",
+                    "value",
+                    "quote",
+                    "source_seq",
+                    "authority",
+                    "operation",
+                    "confirmed_by_seq",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["rollout_summary", "rollout_slug", "fact_claims"],
     "additionalProperties": False,
 }
+
+
+def _persist_evidence_and_facts_tx(
+    conn: sqlite3.Connection,
+    scope_key: str,
+    tid: str,
+    items: list[dict],
+    fact_claims: list[dict],
+    *,
+    now_ms: int,
+    defer_activation: bool = False,
+) -> dict[str, Any]:
+    """Persist raw evidence_spans and apply 7-gate fact governance within caller's active tx (RV-024)."""
+    empty_effects: dict[str, list[dict[str, Any]]] = {"retracted": [], "superseded": []}
+    verified_spans: list[dict[str, Any]] = []
+    if not _has_table(conn, "evidence_spans") and not _has_table(conn, "verified_facts"):
+        return {
+            "spans": 0,
+            "facts_accepted": 0,
+            "facts_rejected": 0,
+            "effects": empty_effects,
+            "verified_spans": verified_spans,
+        }
+    span_count = 0
+    span_state = "quarantined" if defer_activation else "active"
+    if _has_table(conn, "evidence_spans"):
+        for it in (items or []):
+            if not isinstance(it, dict):
+                continue
+            role = ""
+            if it.get("type") == "message":
+                r = str(it.get("role") or "")
+                role = "user" if r in ("user", "human") else ("assistant" if r == "assistant" else "")
+            elif it.get("type") in ("tool_result", "function_call_output", "tool/result"):
+                role = "tool"
+            if not role:
+                continue
+            txt = redact(_content_text(it.get("content")) if it.get("type") == "message" else str(it.get("output") or ""))
+            txt = txt.strip()
+            if not txt:
+                continue
+            seq_raw = it.get("seq")
+            seq_val = int(seq_raw) if isinstance(seq_raw, int) and not isinstance(seq_raw, bool) else None
+            chash = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+            dedupe = f"{tid}:{seq_val if seq_val is not None else 'na'}:{role}:{chash[:12]}"
+            ts_val = int(it.get("ts_ms") or now_ms)
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO evidence_spans("
+                "  dedupe_key, scope_key, session_id, seq, role, ts_ms, text, content_hash, state"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (dedupe, scope_key, tid, seq_val, role, ts_val, txt[:8000], chash, span_state),
+            )
+            span_count += int(cur.rowcount or 0)
+            verified_spans.append({
+                "dedupe_key": dedupe,
+                "scope_key": scope_key,
+                "session_id": tid,
+                "seq": seq_val,
+                "role": role,
+                "content_hash": chash,
+            })
+    fg_res: dict[str, Any] = {"accepted": 0, "rejected": 0, "effects": empty_effects}
+    if fact_claims and _has_table(conn, "verified_facts"):
+        fg_res = fg_mod.apply_fact_claims(conn, scope_key, tid, fact_claims, items, now_ms=now_ms)
+    return {
+        "spans": span_count,
+        "facts_accepted": int(fg_res["accepted"]),
+        "facts_rejected": int(fg_res["rejected"]),
+        "effects": fg_res.get("effects") or empty_effects,
+        "verified_spans": verified_spans,
+    }
+
+
+def _persist_evidence_and_facts(
+    conn: sqlite3.Connection,
+    scope_key: str,
+    tid: str,
+    items: list[dict],
+    fact_claims: list[dict],
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    with tx(conn):
+        return _persist_evidence_and_facts_tx(conn, scope_key, tid, items, fact_claims, now_ms=now_ms)
 
 
 def _extract_ex(
@@ -1367,11 +2212,20 @@ def _extract_ex(
     *,
     watermark_ms: int | None = None,
     event_seq: int | None = None,
+    force_clean_rebuild: bool = False,
+    defer_evidence_activation: bool = False,
 ) -> dict[str, object]:
-    """抽取内核：校验配置 → claim → 连续逐窗抽取 → 调模型 → 合并落库。返回结构化结果。"""
+    """抽取内核：校验配置 → claim → 连续逐窗抽取 → 调模型 → 单事务落库。"""
     validate_endpoint_config(cfg)
     wm_sec, wm_ms, ev_seq = _cursor_tuple(watermark, watermark_ms, event_seq)
-    outcome, token = claim_stage1(conn, tid, wm_sec, watermark_ms=wm_ms, event_seq=ev_seq)
+    outcome, token = claim_stage1(
+        conn,
+        tid,
+        wm_sec,
+        watermark_ms=wm_ms,
+        event_seq=ev_seq,
+        force_clean_rebuild=force_clean_rebuild,
+    )
     if outcome != "Claimed" or not token:
         cinfo = _get_stage1_cursor_info(conn, tid)
         return {
@@ -1381,6 +2235,9 @@ def _extract_ex(
             "cursor_schema_v": int(cinfo["cursor_schema_v"]),
             "output_gen": None,
             "needs_sync": False,
+            "fact_effects": {"retracted": [], "superseded": []},
+            "fact_inval_marked": False,
+            "verified_spans": [],
         }
 
     v2 = cfg.version == "v2"
@@ -1388,18 +2245,74 @@ def _extract_ex(
     system = (tpl_root / ("stage_one_system_v2.md" if v2 else "stage_one_system.md")).read_text(encoding="utf-8")
     tpl = (tpl_root / ("stage_one_input_v2.md" if v2 else "stage_one_input.md")).read_text(encoding="utf-8")
 
-    prev_count, prev_offset, prev_has_more = _get_stage1_cursor(conn, tid)
-    reset_cursor = prev_count > len(items)
-    if reset_cursor:
+    # #7: Only use raw-seq pagination when EVERY item has a strictly increasing real sequence.
+    # Mixed seq / seq=None batches must paginate strictly by normalized item index + offset.
+    item_raw_seqs = [_item_raw_seq(it) for it in items]
+    all_strict_raw_seq = (
+        bool(item_raw_seqs)
+        and all(s is not None for s in item_raw_seqs)
+        and all(int(item_raw_seqs[i]) < int(item_raw_seqs[i + 1]) for i in range(len(item_raw_seqs) - 1))  # type: ignore[arg-type]
+    )
+    detail = _get_stage1_cursor_detail(conn, tid)
+    if force_clean_rebuild:
         prev_count, prev_offset = 0, 0
-    is_continuation = (prev_count > 0 or prev_offset > 0 or prev_has_more) and not reset_cursor
+        reset_cursor = True
+        is_continuation = False
+    elif detail["needs_replay"] or int(detail["cursor_schema_v"]) < 2:
+        prev_count, prev_offset = 0, 0
+        reset_cursor = True
+        is_continuation = True
+    elif all_strict_raw_seq and int(detail["raw_seq_mode"]) == 1 and int(detail["processed_raw_seq"]) >= 0:
+        last_raw = int(detail["processed_raw_seq"])
+        off = int(detail["processed_item_offset"])
+        if off > 0:
+            found_idx = None
+            for idx_i, rs_i in enumerate(item_raw_seqs):
+                if rs_i == last_raw:
+                    found_idx = idx_i
+                    break
+            if found_idx is not None:
+                prev_count, prev_offset = found_idx, off
+            else:
+                prev_count = next(
+                    (idx_i for idx_i, rs_i in enumerate(item_raw_seqs) if int(rs_i) > last_raw),  # type: ignore[arg-type]
+                    len(items),
+                )
+                prev_offset = 0
+        else:
+            prev_count = next(
+                (idx_i for idx_i, rs_i in enumerate(item_raw_seqs) if int(rs_i) > last_raw),  # type: ignore[arg-type]
+                len(items),
+            )
+            prev_offset = 0
+        reset_cursor = False
+        is_continuation = last_raw >= 0 or off > 0 or bool(detail["has_more"])
+    else:
+        prev_count = int(detail["processed_item_count"])
+        prev_offset = int(detail["processed_item_offset"])
+        prev_has_more = bool(detail["has_more"])
+        reset_cursor = prev_count > len(items)
+        if reset_cursor:
+            prev_count, prev_offset = 0, 0
+        is_continuation = (prev_count > 0 or prev_offset > 0 or prev_has_more) and not reset_cursor
     char_budget = max(64, int(cfg.rollout_token_limit) * 4)
-    contents, next_idx, next_off, has_more = build_rollout_window(
+    contents, next_idx, next_off, has_more, window_items = build_rollout_window_with_items(
         items,
         char_budget,
         start_index=prev_count,
         start_offset=prev_offset,
     )
+    if all_strict_raw_seq:
+        next_raw_seq_mode = 1
+        if next_off > 0 and next_idx < len(items):
+            next_raw_seq = int(item_raw_seqs[next_idx])  # type: ignore[arg-type]
+        elif next_idx > 0:
+            next_raw_seq = int(item_raw_seqs[next_idx - 1])  # type: ignore[arg-type]
+        else:
+            next_raw_seq = int(detail["processed_raw_seq"]) if (not reset_cursor and int(detail["raw_seq_mode"]) == 1) else -1
+    else:
+        next_raw_seq_mode = 0
+        next_raw_seq = -1
     if not contents:
         if is_continuation:
             mark_stage1_window_no_new_output(
@@ -1411,6 +2324,8 @@ def _extract_ex(
                 event_seq=ev_seq,
                 processed_item_count=next_idx,
                 processed_item_offset=next_off,
+                processed_raw_seq=next_raw_seq,
+                raw_seq_mode=next_raw_seq_mode,
                 has_more=has_more,
                 reset_cursor=reset_cursor,
             )
@@ -1421,6 +2336,9 @@ def _extract_ex(
                 "cursor_schema_v": 2,
                 "output_gen": None,
                 "needs_sync": False,
+                "fact_effects": {"retracted": [], "superseded": []},
+                "fact_inval_marked": False,
+                "verified_spans": [],
             }
         mark_stage1_succeeded_no_output(
             conn,
@@ -1431,6 +2349,8 @@ def _extract_ex(
             event_seq=ev_seq,
             processed_item_count=next_idx,
             processed_item_offset=next_off,
+            processed_raw_seq=next_raw_seq,
+            raw_seq_mode=next_raw_seq_mode,
             has_more=has_more,
             reset_cursor=reset_cursor,
         )
@@ -1441,6 +2361,9 @@ def _extract_ex(
             "cursor_schema_v": 2,
             "output_gen": None,
             "needs_sync": False,
+            "fact_effects": {"retracted": [], "superseded": []},
+            "fact_inval_marked": False,
+            "verified_spans": [],
         }
 
     user = (
@@ -1462,7 +2385,50 @@ def _extract_ex(
         summary = redact(data["rollout_summary"])
         raw_memory = "" if v2 else redact(data.get("raw_memory") or "")
         slug = data.get("rollout_slug") or None
+        # Tolerant parser: preserve legacy mocks that omit fact_claims.
+        raw_claims = data.get("fact_claims")
+        fact_claims = raw_claims if isinstance(raw_claims, list) else []
+        eff_scope = get_rv_meta(conn, "scope_key", "")
+        now_ms = int(time.time() * 1000)
+        captured_effects: dict[str, list[dict[str, Any]]] = {"retracted": [], "superseded": []}
+        captured_spans: list[dict[str, Any]] = []
+        fact_inval_marked = False
+
+        def _ev_hook(tx_conn: sqlite3.Connection) -> None:
+            nonlocal captured_effects, captured_spans, fact_inval_marked
+            if v2 and not is_session_denied(tx_conn, tid):
+                ev_res = _persist_evidence_and_facts_tx(
+                    tx_conn,
+                    eff_scope,
+                    tid,
+                    window_items,
+                    fact_claims,
+                    now_ms=now_ms,
+                    defer_activation=defer_evidence_activation,
+                )
+                captured_effects = ev_res.get("effects") or {"retracted": [], "superseded": []}
+                captured_spans = ev_res.get("verified_spans") or []
+                # #5: persist Phase 2 rebuild marker, lineage taint, and enqueue atomically in the SAME tx as fact mutations.
+                if captured_effects.get("retracted") or captured_effects.get("superseded"):
+                    has_l2_pub = False
+                    if _has_table(tx_conn, "l2_publications"):
+                        pub_row = tx_conn.execute("SELECT 1 FROM l2_publications LIMIT 1").fetchone()
+                        has_l2_pub = pub_row is not None
+                    if has_l2_pub or summary_has_content(cfg):
+                        if _has_table(tx_conn, "l2_source_lineage"):
+                            tx_conn.execute(
+                                "INSERT INTO l2_source_lineage(thread_id, first_pub_epoch, removed_pub_epoch) "
+                                "VALUES('__fact_retraction__', 1, NULL) "
+                                "ON CONFLICT(thread_id) DO UPDATE SET removed_pub_epoch=NULL"
+                            )
+                        next_ver = _get_fact_rebuild_ver(tx_conn) + 1
+                        set_rv_meta(tx_conn, "phase2_fact_rebuild_ver", str(next_ver))
+                        enqueue_phase2(tx_conn, int(time.time()))
+                        fact_inval_marked = True
+
         if (not v2 and raw_memory == "") or summary == "":
+            # RV-025: persist valid claims/evidence atomically inside the same tx even when rollout_summary is empty!
+            ev_cb = _ev_hook if (v2 and (window_items or fact_claims) and not is_session_denied(conn, tid)) else None
             if is_continuation:
                 mark_stage1_window_no_new_output(
                     conn,
@@ -1473,8 +2439,11 @@ def _extract_ex(
                     event_seq=ev_seq,
                     processed_item_count=next_idx,
                     processed_item_offset=next_off,
+                    processed_raw_seq=next_raw_seq,
+                    raw_seq_mode=next_raw_seq_mode,
                     has_more=has_more,
                     reset_cursor=reset_cursor,
+                    evidence_hook=ev_cb,
                 )
             else:
                 mark_stage1_succeeded_no_output(
@@ -1486,8 +2455,11 @@ def _extract_ex(
                     event_seq=ev_seq,
                     processed_item_count=next_idx,
                     processed_item_offset=next_off,
+                    processed_raw_seq=next_raw_seq,
+                    raw_seq_mode=next_raw_seq_mode,
                     has_more=has_more,
                     reset_cursor=reset_cursor,
+                    evidence_hook=ev_cb,
                 )
             return {
                 "outcome": "Claimed",
@@ -1496,7 +2468,11 @@ def _extract_ex(
                 "cursor_schema_v": 2,
                 "output_gen": None,
                 "needs_sync": False,
+                "fact_effects": captured_effects,
+                "fact_inval_marked": fact_inval_marked,
+                "verified_spans": captured_spans,
             }
+        # RV-024: single transaction covers job done + stage1_outputs + cursor + evidence_spans + verified_facts.
         out_gen, out_needs_sync = mark_stage1_succeeded(
             conn,
             tid,
@@ -1509,12 +2485,15 @@ def _extract_ex(
             event_seq=ev_seq,
             processed_item_count=next_idx,
             processed_item_offset=next_off,
+            processed_raw_seq=next_raw_seq,
+            raw_seq_mode=next_raw_seq_mode,
             has_more=has_more,
-            merge_existing=is_continuation,
+            merge_existing=is_continuation and not force_clean_rebuild,
             reset_cursor=reset_cursor,
             needs_sync=True,
             sync_cwd=cwd or "",
             sync_rollout_path=rollout_path,
+            evidence_hook=_ev_hook,
         )
         return {
             "outcome": "Claimed",
@@ -1523,6 +2502,9 @@ def _extract_ex(
             "cursor_schema_v": 2,
             "output_gen": out_gen,
             "needs_sync": out_needs_sync,
+            "fact_effects": captured_effects,
+            "fact_inval_marked": fact_inval_marked,
+            "verified_spans": captured_spans,
         }
     except ConfigError:
         raise
@@ -1606,7 +2588,7 @@ def _sync_state_and_clear_flags(
             cleared_pairs.append((rtid, int(row["output_gen"] or 1)))
 
     atomic_write_text(cfg.state_path, json.dumps(st, indent=2))
-    sync_workspace(cfg, select_phase2_inputs(conn, cfg))
+    sync_workspace(cfg, select_phase2_inputs(conn, cfg), conn=conn)
     if cleared_pairs:
         with tx(conn):
             conn.executemany(
@@ -1830,18 +2812,26 @@ def phase2_result(cfg: Config) -> dict[str, object]:
 
             try:
                 baseline_mod.ensure_baseline(root)
+                tombstone_tids = _get_delete_tombstone_threads(conn)
+                has_delete_tombstone = bool(get_rv_meta(conn, "phase2_needs_rebuild_after_delete", ""))
+                claimed_fact_ver = _get_fact_rebuild_ver(conn)
+                claimed_inval_ver = _get_l2_invalidation_ver(conn)
                 rows = select_phase2_inputs(conn, cfg)
                 if any("needs_sync" in r.keys() and int(r["needs_sync"] or 0) == 1 for r in rows):
                     _sync_state_and_clear_flags(cfg, conn)
                     rows = select_phase2_inputs(conn, cfg)
+                    ws_changed = True
                 else:
-                    sync_workspace(cfg, rows)
+                    ws_changed = sync_workspace(cfg, rows, conn=conn)
+                if ws_changed:
+                    # RV-035: keep catalog/index synchronized whenever retention moves or updates occur.
+                    rebuild_catalog(cfg, conn, get_rv_meta(conn, "scope_key", ""))
                 baseline_mod.remove_diff_file(root)
                 diff = baseline_mod.diff_since_baseline(root)
                 ok, why = validate_artifacts(cfg)
                 print(f"[phase2] inputs={len(rows)} diff_changes={len(diff.changes)} artifacts={why}")
 
-                if not diff.has_changes and ok:
+                if not diff.has_changes and ok and not has_delete_tombstone and claimed_fact_ver <= 0 and claimed_inval_ver <= 0:
                     completed = max([watermark] + [r["source_updated_at"] for r in rows])
                     mark_phase2_succeeded(
                         conn,
@@ -1862,9 +2852,43 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                 ]
                 diff_text = (root / baseline_mod.DIFF_FILENAME).read_text(encoding="utf-8")[:20000]
                 current_summary = (root / "memory_summary.md").read_text(encoding="utf-8")
+                delete_notice = (
+                    [
+                        "## 已移除来源声明（不含已删正文）",
+                        "以下来源 ID 已被用户删除或隔离；请从 memory_summary.md 中移除任何仅依赖这些来源的陈述，仅保留下方现存 rollout summaries 支撑的事实：",
+                        ", ".join(tombstone_tids) if tombstone_tids else "(all removed sources)",
+                        "",
+                    ]
+                    if has_delete_tombstone
+                    else []
+                )
+                fact_notice: list[str] = []
+                if claimed_fact_ver > 0 and _has_table(conn, "verified_facts"):
+                    vf_active = conn.execute(
+                        "SELECT subject_display, attribute_norm, value_text FROM verified_facts "
+                        "WHERE status='verified' ORDER BY updated_at_ms DESC LIMIT 40"
+                    ).fetchall()
+                    # #2: NEVER select or emit value_text/quote of revoked, retracted, or superseded facts into model prompt!
+                    vf_inval = conn.execute(
+                        "SELECT DISTINCT subject_display, attribute_norm, status, source_session_id FROM verified_facts "
+                        "WHERE status IN ('revoked', 'retracted', 'superseded') ORDER BY subject_display, attribute_norm LIMIT 40"
+                    ).fetchall()
+                    if vf_active or vf_inval:
+                        fact_notice.append("## 已校验事实状态更新")
+                        fact_notice.append("以下事实刚刚发生撤回或更正；请重新生成 memory_summary.md，保留有效事实并移除已失效属性中未由有效事实支撑的旧陈述：")
+                        for vr in vf_active:
+                            fact_notice.append(f"- [有效] {vr['subject_display']} {vr['attribute_norm']} = {vr['value_text']}")
+                        for vr in vf_inval:
+                            fact_notice.append(
+                                f"- [已失效:{vr['status']}] {vr['subject_display']} {vr['attribute_norm']}"
+                                f"（来源 {vr['source_session_id']}；旧值已省略，请移除摘要中该属性未由上方有效事实支撑的旧陈述）"
+                            )
+                        fact_notice.append("")
                 goal = "\n".join([
                     f"记忆库根目录: {root}",
                     "",
+                    *delete_notice,
+                    *fact_notice,
                     "## 现有 memory_summary.md",
                     current_summary,
                     "## 工作区 diff",
@@ -1902,6 +2926,9 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                     print("[phase2] WARN: 产物合规但 summary 无正文（上游允许 no-op）", file=sys.stderr)
                 baseline_mod.remove_diff_file(root)
                 baseline_mod.reset_baseline(root)
+                summary_bytes = (root / "memory_summary.md").read_bytes()
+                pub_digest = hashlib.sha256(summary_bytes).hexdigest()
+                now_ms = int(time.time() * 1000)
                 completed = max([watermark] + [r["source_updated_at"] for r in rows])
                 mark_phase2_succeeded(
                     conn,
@@ -1909,9 +2936,58 @@ def phase2_result(cfg: Config) -> dict[str, object]:
                     completed,
                     [(r["thread_id"], r["source_updated_at"]) for r in rows],
                 )
+                with tx(conn):
+                    pub_epoch: int | None = None
+                    if _has_table(conn, "l2_publications"):
+                        cur_pub = conn.execute(
+                            "INSERT INTO l2_publications(pub_digest, created_at_ms) VALUES(?, ?)",
+                            (pub_digest, now_ms),
+                        )
+                        pub_epoch = int(cur_pub.lastrowid or 1)
+                        if _has_table(conn, "l2_source_lineage"):
+                            for r in rows:
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO l2_source_lineage(thread_id, first_pub_epoch, removed_pub_epoch) "
+                                    "VALUES(?, ?, NULL)",
+                                    (r["thread_id"], pub_epoch),
+                                )
+                            for dead_tid in tombstone_tids:
+                                conn.execute(
+                                    "UPDATE l2_source_lineage SET removed_pub_epoch=? "
+                                    "WHERE thread_id=? AND removed_pub_epoch IS NULL",
+                                    (pub_epoch, dead_tid),
+                                )
+                    cur_fact_ver = _get_fact_rebuild_ver(conn)
+                    if claimed_fact_ver > 0 and cur_fact_ver == claimed_fact_ver:
+                        conn.execute("DELETE FROM rv_meta WHERE key='phase2_fact_rebuild_ver'")
+                        if pub_epoch is not None and _has_table(conn, "l2_source_lineage"):
+                            conn.execute(
+                                "UPDATE l2_source_lineage SET removed_pub_epoch=? "
+                                "WHERE thread_id='__fact_retraction__' AND removed_pub_epoch IS NULL",
+                                (pub_epoch,),
+                            )
+                    elif cur_fact_ver == 0 and pub_epoch is not None and _has_table(conn, "l2_source_lineage"):
+                        conn.execute(
+                            "UPDATE l2_source_lineage SET removed_pub_epoch=? "
+                            "WHERE thread_id='__fact_retraction__' AND removed_pub_epoch IS NULL",
+                            (pub_epoch,),
+                        )
+                    has_still_quarantined = False
+                    if _has_table(conn, "stage1_outputs"):
+                        s1_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stage1_outputs)").fetchall()}
+                        if "taint_reextract_pending" in s1_cols:
+                            q_row = conn.execute(
+                                "SELECT 1 FROM stage1_outputs WHERE taint_reextract_pending != 0 LIMIT 1"
+                            ).fetchone()
+                            has_still_quarantined = q_row is not None
+                    cur_inval_ver = _get_l2_invalidation_ver(conn)
+                    if claimed_inval_ver > 0 and cur_inval_ver == claimed_inval_ver and not has_still_quarantined:
+                        conn.execute("DELETE FROM rv_meta WHERE key='l2_invalidated_pending_publish'")
+                    if has_delete_tombstone:
+                        conn.execute("DELETE FROM rv_meta WHERE key='phase2_needs_rebuild_after_delete'")
                 print(
                     f"[phase2] ok: actions={len(tr.actions)} "
-                    f"summary={len((root / 'memory_summary.md').read_text(encoding='utf-8').encode())}B"
+                    f"summary={len(summary_bytes)}B"
                 )
                 return {"status": "completed", "reason": "ok", "exit_code": 0}
             except ConfigError:

@@ -275,7 +275,8 @@ test('plugin host wiring: order 10280 section + DSH llm models + tandem tool gat
     assert.ok(memSection)
     assert.equal(memSection.order, 10280)
     assert.equal(memSection.interpolate, false)
-    assert.ok(memSection.text().includes('本仓库用 rg 不用 grep'))
+    assert.ok(memSection.text().includes('REVERIE Memory Rules'))
+    assert.equal(memSection.text().includes('本仓库用 rg 不用 grep'), false)
 
     // Path traversal through memory_read tool returns safe error object (never crashes)
     const traversal = await tools.memory_read.execute({ path: '../etc/passwd' })
@@ -307,7 +308,8 @@ test('plugin host wiring: order 10280 section + DSH llm models + tandem tool gat
 
     // Re-enable master switch restores injection and all 3 tools
     await callRoute(routes['/plugins/immersive-companion/settings'], 'PUT', { memoryBoardEnabled: true, memoryToolsEnabled: true, memoryModelMode: 'dsh' })
-    assert.ok(memSection.text().includes('rg'))
+    assert.ok(memSection.text().includes('REVERIE Memory Rules'))
+    assert.equal(memSection.text().includes('rg'), false)
     assert.ok(tools.memory_search)
   } finally {
     for (const d of disposers) {
