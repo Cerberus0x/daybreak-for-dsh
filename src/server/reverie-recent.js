@@ -12,6 +12,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, join, resolve, sep } from 'node:path'
+import { configureJournalMode } from '../ledger/store.js'
+
+export { configureJournalMode } from '../ledger/store.js'
 
 export const SCOPE_KEY_RE = /^(?:ws_[0-9a-f]{16}|ses_[0-9a-f]{16}|_legacy_unassigned)$/
 export const LEGACY_UNASSIGNED_SCOPE = '_legacy_unassigned'
@@ -545,30 +548,6 @@ export function isEpochTainted(epoch, lineageRows = []) {
     }
   }
   return false
-}
-
-export function configureJournalMode(db, { busyTimeoutMs = 5000 } = {}) {
-  const timeoutMs = Number.isFinite(busyTimeoutMs) && busyTimeoutMs >= 0 ? Math.trunc(busyTimeoutMs) : 5000
-  let walOk = false
-  try {
-    const row = db.prepare('PRAGMA journal_mode = WAL').get()
-    const raw =
-      row && typeof row === 'object'
-        ? typeof row.journal_mode === 'string'
-          ? row.journal_mode
-          : Object.values(row)[0]
-        : row
-    walOk = typeof raw === 'string' && raw.trim().toLowerCase() === 'wal'
-  } catch {
-    walOk = false
-  }
-  if (walOk) {
-    return { mode: 'wal', fallback: false }
-  }
-  db.exec('PRAGMA journal_mode = DELETE')
-  db.exec('PRAGMA synchronous = NORMAL')
-  db.exec(`PRAGMA busy_timeout = ${timeoutMs}`)
-  return { mode: 'delete', fallback: true }
 }
 
 function initSchema(db) {

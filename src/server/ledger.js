@@ -40,6 +40,7 @@ import {
   isEpochTainted,
   isHumanUserMessageEvent,
   isValidScopeKey,
+  LEGACY_UNASSIGNED_SCOPE,
   resolveScopeKey,
   scopeKeyForSessionId,
   seqRangesEqualJs,
@@ -53,7 +54,120 @@ export const FOLLOW_MODEL_VALUE = '__follow__'
 const QUICK_NOTE_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
 const MAX_QUICK_NOTE_CHARS = 200
 const MAX_QUICK_NOTES = 20
+const FALLBACK_QUICK_NOTE_KEY = 'daybreak_saved_notes'
 const MAX_MODEL_SELECT_OPTIONS = 24
+const SIDECAR_META_KEY_RE =
+  /^(thread_id|updated_at|rollout_path|cwd|git_branch|rollout_slug|source_updated_at|scope_key|usage_count|last_usage)\s*:\s*(.*)$/i
+const SIDECAR_GENERIC_HEADER_KV_RE = /^([a-z][a-z0-9_-]{0,40})\s*:\s*(.*)$/i
+
+function parseSidecarTimestampMs(rawVal) {
+  if (typeof rawVal !== 'string') return 0
+  const s = rawVal.trim()
+  if (!s) return 0
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const num = Number(s)
+    if (!Number.isFinite(num) || num <= 0) return 0
+    const ms = num > 10_000_000_000 ? Math.trunc(num) : Math.trunc(num * 1000)
+    return Number.isFinite(new Date(ms).getTime()) ? ms : 0
+  }
+  const parsed = Date.parse(s)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0
+}
+
+function unquoteHeaderValue(rawVal) {
+  const trimmed = String(rawVal || '').trim()
+  return trimmed.replace(/^(['"])(.*)\1$/, '$2').trim()
+}
+
+function parseSidecarMarkdown(raw) {
+  const lines = String(raw || '').split(/\r?\n/)
+  const headerMeta = {}
+  let idx = 0
+  while (idx < lines.length && lines[idx].trim() === '') idx += 1
+
+  let bodyStart = idx
+  if (idx < lines.length && lines[idx].trim() === '---') {
+    let closeIdx = -1
+    const maxScan = Math.min(lines.length, idx + 40)
+    for (let k = idx + 1; k < maxScan; k += 1) {
+      const t = lines[k].trim()
+      if (t === '---') {
+        closeIdx = k
+        break
+      }
+      if (t !== '' && !SIDECAR_GENERIC_HEADER_KV_RE.test(t)) break
+    }
+    if (closeIdx > idx) {
+      for (let k = idx + 1; k < closeIdx; k += 1) {
+        const m = SIDECAR_GENERIC_HEADER_KV_RE.exec(lines[k].trim())
+        if (m) headerMeta[m[1].toLowerCase()] = unquoteHeaderValue(m[2])
+      }
+      bodyStart = closeIdx + 1
+    }
+  } else if (idx < lines.length) {
+    let blankIdx = idx
+    while (blankIdx < lines.length && lines[blankIdx].trim() !== '') blankIdx += 1
+
+    let allHeaderLike = blankIdx > idx
+    let hasKnownSidecarKey = false
+    for (let k = idx; k < blankIdx; k += 1) {
+      const t = lines[k].trim()
+      if (t === '---') continue
+      if (SIDECAR_META_KEY_RE.test(t)) {
+        hasKnownSidecarKey = true
+        continue
+      }
+      if (!SIDECAR_GENERIC_HEADER_KV_RE.test(t)) {
+        allHeaderLike = false
+        break
+      }
+    }
+
+    if (allHeaderLike && hasKnownSidecarKey) {
+      for (let k = idx; k < blankIdx; k += 1) {
+        const m = SIDECAR_GENERIC_HEADER_KV_RE.exec(lines[k].trim())
+        if (m) headerMeta[m[1].toLowerCase()] = unquoteHeaderValue(m[2])
+      }
+      bodyStart = blankIdx < lines.length ? blankIdx + 1 : blankIdx
+    } else {
+      // Fallback when header lines are not separated by a blank line from body.
+      let k = idx
+      let matchedKnown = false
+      while (k < lines.length) {
+        const t = lines[k].trim()
+        if (!t) {
+          if (matchedKnown) bodyStart = k + 1
+          break
+        }
+        if (t === '---') {
+          k += 1
+          if (matchedKnown) bodyStart = k
+          continue
+        }
+        const m = SIDECAR_META_KEY_RE.exec(t)
+        if (m) {
+          matchedKnown = true
+          headerMeta[m[1].toLowerCase()] = unquoteHeaderValue(m[2])
+          k += 1
+          bodyStart = k
+          continue
+        }
+        break
+      }
+    }
+  }
+
+  const contentLines = []
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim()
+    if (!trimmed || trimmed === '---') continue
+    if (SIDECAR_META_KEY_RE.test(trimmed)) continue
+    const cleaned = trimmed.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').trim()
+    if (cleaned) contentLines.push(cleaned)
+  }
+
+  return { headerMeta, contentLines }
+}
 
 function encodeModelChoice(provider, model) {
   const p = typeof provider === 'string' ? provider.trim() : ''
@@ -694,6 +808,9 @@ export function registerLedger(ctx, hooks = {}) {
     onRecordResult: ({ scopeKey, result }) => {
       if (result && result.fact_effects) void handleFactEffectsInvalidation(scopeKey, result.fact_effects)
       notifyCompanionChange(null)
+    },
+    onUnavailableChange: () => {
+      notifyCompanionChange()
     },
   })
   reverieRecent = createReverieRecent({
@@ -2208,6 +2325,18 @@ export function registerLedger(ctx, hooks = {}) {
       noteLine('attached llm service')
       scheduleBackgroundMigration()
       notifyLlmAttached()
+      if (sub && typeof sub.on === 'function') {
+        try {
+          const disposer = sub.on('llm/adapters-updated', () => {
+            notifyLlmAttached()
+          })
+          if (typeof disposer === 'function' && typeof sub.effect === 'function') {
+            sub.effect(() => disposer, 'immersive-companion: llm adapters updated')
+          }
+        } catch {
+          /* optional llm adapter updates */
+        }
+      }
     })
   } catch {
     /* optional llm service */
@@ -4308,7 +4437,7 @@ export function registerLedger(ctx, hooks = {}) {
       }
     }
     if (groups.size === 0) {
-      groups.set(requestedScope || '', [])
+      groups.set(requestedScope || resolvePrimaryScopeKeyForSettings('') || '', [])
     }
 
     const scopeResults = {}
@@ -4373,21 +4502,40 @@ export function registerLedger(ctx, hooks = {}) {
   async function runDeleteMemorySession({ scopeKey = '', threadId = '' } = {}) {
     const targetSid = String(threadId || '').trim()
     if (!targetSid) {
-      return { statusCode: 400, payload: { ok: false, error: 'sessionId-required' } }
+      return { statusCode: 400, payload: { ok: false, incomplete: false, error: 'sessionId-required' } }
     }
     const requestedScope = String(scopeKey || '').trim()
+    if (requestedScope && !isValidScopeKey(requestedScope)) {
+      return { statusCode: 400, payload: { ok: false, incomplete: false, error: 'invalid_scope_key' } }
+    }
     const liveTarget = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(targetSid) : null
-    // RV-013: resolve ALL recorded historical scopes for targetSid so closed sessions or mode shifts never miss.
-    const targetScopes = requestedScope
-      ? [requestedScope]
-      : Array.from(
-          new Set([
-            ...reverieRecent.listSessionScopes(targetSid),
-            resolveSessionScopeInfo(targetSid, liveTarget).scopeKey,
-          ]),
-        )
+    const historicalScopes =
+      reverieRecent && reverieRecent.available ? reverieRecent.listSessionScopes(targetSid) : []
+    // RV-013: resolve ALL recorded historical scopes for targetSid so closed sessions, mobile deletes, or mode shifts never miss.
+    // Keep strict single-scope behavior ONLY when explicitly targeting `_legacy_unassigned`.
+    const targetScopes =
+      requestedScope === LEGACY_UNASSIGNED_SCOPE
+        ? [LEGACY_UNASSIGNED_SCOPE]
+        : requestedScope
+          ? Array.from(new Set([requestedScope, ...historicalScopes]))
+          : Array.from(
+              new Set([
+                ...historicalScopes,
+                resolveSessionScopeInfo(targetSid, liveTarget).scopeKey,
+              ]),
+            )
     if (targetScopes.length === 0 || targetScopes.some((k) => !isValidScopeKey(k))) {
-      return { statusCode: 400, payload: { ok: false, error: 'invalid_scope_key' } }
+      return { statusCode: 400, payload: { ok: false, incomplete: false, error: 'invalid_scope_key' } }
+    }
+    if (!mempipe.available) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          incomplete: false,
+          error: mempipe.unavailableReason || 'mempipe-unavailable',
+        },
+      }
     }
     const isPreV030 = reverieRecent.getPreV030ThreadIds().includes(targetSid)
     reverieRecent.denyTarget(targetSid, { kind: 'session', scopeKey: targetScopes[0], reason: 'user_delete' })
@@ -4395,6 +4543,8 @@ export function registerLedger(ctx, hooks = {}) {
     if (isPreV030) reverieRecent.setMeta('legacy_root_tainted', '1')
 
     let overallOk = true
+    let completedAnyScope = false
+    let upfrontFailureCode = null
     const incompleteReasons = []
     const removedSidecars = []
     const allTainted = new Set()
@@ -4403,12 +4553,25 @@ export function registerLedger(ctx, hooks = {}) {
     let lastLegacyPurge = null
 
     for (const skey of targetScopes) {
-      const delRes = await mempipe.deleteSession({
-        scopeKey: skey,
-        threadId: targetSid,
-        isPreV030,
-        extraTexts,
-      })
+      let delRes = null
+      try {
+        delRes = await mempipe.deleteSession({
+          scopeKey: skey,
+          threadId: targetSid,
+          isPreV030,
+          extraTexts,
+        })
+      } catch (err) {
+        const code = safeErrorCode(err, 'delete_failed')
+        overallOk = false
+        incompleteReasons.push(code)
+        if (!completedAnyScope && removedSidecars.length === 0 && allTainted.size === 0 && reextracted.length === 0) {
+          upfrontFailureCode = code
+          if (code === 'python-missing' || code === 'mempipe-unavailable') break
+        }
+        continue
+      }
+      completedAnyScope = true
       invalidateLegacyUnassignedCache()
       if (delRes && Array.isArray(delRes.removed_sidecars)) removedSidecars.push(...delRes.removed_sidecars)
       lastRemaining = delRes && Number.isInteger(delRes.remaining_active) ? delRes.remaining_active : lastRemaining
@@ -4469,6 +4632,28 @@ export function registerLedger(ctx, hooks = {}) {
     buildCrossProjectProfileForHost({ persist: true })
     notifyCompanionChange(null)
 
+    if (!overallOk && upfrontFailureCode && !completedAnyScope) {
+      const failStatus =
+        upfrontFailureCode === 'python-missing' || upfrontFailureCode === 'mempipe-unavailable' ? 503 : 502
+      return {
+        statusCode: failStatus,
+        payload: {
+          ok: false,
+          incomplete: false,
+          error: upfrontFailureCode,
+          reasons: Array.from(new Set(incompleteReasons)),
+          deleted: targetSid,
+          scopeKey: targetScopes[0],
+          scopes: targetScopes,
+          removedSidecars,
+          remainingActive: lastRemaining,
+          taintedSessions: Array.from(allTainted),
+          reextracted,
+          legacyPurge: lastLegacyPurge,
+        },
+      }
+    }
+
     return {
       statusCode: overallOk ? 200 : 502,
       payload: {
@@ -4497,56 +4682,123 @@ export function registerLedger(ctx, hooks = {}) {
   }
 
   async function appendQuickNote(sessionId, rawText) {
-    if (ledger === null) return { ok: false, error: 'ledger-unavailable' }
-    const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
-    if (!sid) return { ok: false, error: 'no-session' }
-    const cleaned = String(rawText || '')
-      .replace(QUICK_NOTE_CONTROL_RE, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (!cleaned) return { ok: false, error: 'empty-note' }
-    const note = clipCodepoints(cleaned, MAX_QUICK_NOTE_CHARS)
+    try {
+      if (ledger === null) return { ok: false, error: 'ledger-unavailable', reason: 'ledger-unavailable' }
+      const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+      if (!sid) return { ok: false, error: 'no-session', reason: 'no-session' }
+      const cleaned = String(rawText || '')
+        .replace(QUICK_NOTE_CONTROL_RE, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (!cleaned) return { ok: false, error: 'empty-note', reason: 'empty-note' }
+      const note = clipCodepoints(cleaned, MAX_QUICK_NOTE_CHARS)
 
-    const actor = inspectActor(sid, null)
-    const targets = ['session:' + sid]
-    const ws = await resolveWorkspaceForSession(sid, actor.header)
-    if (ws.available && ws.id && actor.role !== 'subagent') {
-      const wsMeta = workspaceMetaForLedger('project:' + ws.id)
-      if (!(workspaceRegistry && wsMeta && wsMeta.exists === false)) {
-        targets.push('project:' + ws.id)
+      const actor = inspectActor(sid, null)
+      const targets = ['session:' + sid]
+      let ws = { available: false, id: null }
+      try {
+        ws = await resolveWorkspaceForSession(sid, actor.header)
+      } catch {
+        ws = { available: false, id: null }
       }
-    }
+      if (ws.available && ws.id && actor.role !== 'subagent') {
+        const wsMeta = workspaceMetaForLedger('project:' + ws.id)
+        if (!(workspaceRegistry && wsMeta && wsMeta.exists === false)) {
+          targets.push('project:' + ws.id)
+        }
+      }
 
-    const opTag = 'quick-note-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
-    let savedCount = 0
-    for (const targetLedgerId of targets) {
-      const snap = ledger.snapshotOf(targetLedgerId)
-      const prevAsset = snap && snap.assets ? snap.assets.saved_notes : null
-      const prevItems =
-        prevAsset && prevAsset.type === 'set' && Array.isArray(prevAsset.value)
-          ? prevAsset.value.filter((x) => typeof x === 'string' && x.trim().length > 0)
-          : []
-      const nextItems = [note, ...prevItems.filter((x) => x !== note)].slice(0, MAX_QUICK_NOTES)
-      savedCount = nextItems.length
-      const opId = targetLedgerId.startsWith('project:') ? opTag + '::project' : opTag
-      ledger.apply({
-        sessionId: sid,
-        targetLedgerId,
-        op: 'set',
-        key: 'saved_notes',
-        type: 'set',
-        label: '已记笔记',
-        value: nextItems,
-        allowOverwrite: true,
-        actorRole: actor.role === 'unknown' ? 'user' : actor.role,
-        actorPreset: actor.agentPreset,
-        opId,
-        note: 'quick note from dsh-go',
-      })
-    }
+      const opTag = 'quick-note-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const actorRole = actor.role === 'unknown' ? 'user' : actor.role
+      const writtenTargets = []
+      let written = 0
+      let savedCount = 0
+      let lastReason = null
 
-    notifyCompanionChange(sid)
-    return { ok: true, note, targets, count: savedCount }
+      const writeToKey = (targetLedgerId, key, prevAsset, opId) => {
+        const prevItems =
+          prevAsset && prevAsset.type === 'set' && Array.isArray(prevAsset.value)
+            ? prevAsset.value.filter((x) => typeof x === 'string' && x.trim().length > 0)
+            : []
+        const nextItems = [note, ...prevItems.filter((x) => x !== note)].slice(0, MAX_QUICK_NOTES)
+        ledger.apply({
+          sessionId: sid,
+          targetLedgerId,
+          op: 'set',
+          key,
+          type: 'set',
+          label: '已记笔记',
+          value: nextItems,
+          allowOverwrite: true,
+          actorRole,
+          actorPreset: actor.agentPreset,
+          opId,
+          note: 'quick note from dsh-go',
+        })
+        return nextItems.length
+      }
+
+      for (const targetLedgerId of targets) {
+        const baseOpId = targetLedgerId.startsWith('project:') ? opTag + '::project' : opTag
+        try {
+          const snap = ledger.snapshotOf(targetLedgerId)
+          const assets = snap && snap.assets ? snap.assets : {}
+          const primaryAsset = assets.saved_notes || null
+          let targetKey = 'saved_notes'
+          let prevAsset = primaryAsset
+
+          if (primaryAsset && primaryAsset.type !== 'set') {
+            const fallbackAsset = assets[FALLBACK_QUICK_NOTE_KEY] || null
+            if (fallbackAsset && fallbackAsset.type !== 'set') {
+              lastReason = 'type-mismatch'
+              noteLine('appendQuickNote skipped target=' + targetLedgerId + ' code=type-mismatch')
+              continue
+            }
+            targetKey = FALLBACK_QUICK_NOTE_KEY
+            prevAsset = fallbackAsset
+          }
+
+          try {
+            savedCount = writeToKey(targetLedgerId, targetKey, prevAsset, baseOpId)
+            written += 1
+            writtenTargets.push(targetLedgerId)
+          } catch (applyErr) {
+            if (targetKey === 'saved_notes' && applyErr instanceof LedgerError && applyErr.code === 'type-mismatch') {
+              const freshSnap = ledger.snapshotOf(targetLedgerId)
+              const freshFallback = freshSnap && freshSnap.assets ? freshSnap.assets[FALLBACK_QUICK_NOTE_KEY] || null : null
+              if (freshFallback && freshFallback.type !== 'set') {
+                lastReason = 'type-mismatch'
+                noteLine('appendQuickNote fallback skipped target=' + targetLedgerId + ' code=type-mismatch')
+                continue
+              }
+              savedCount = writeToKey(targetLedgerId, FALLBACK_QUICK_NOTE_KEY, freshFallback, baseOpId + '::fallback')
+              written += 1
+              writtenTargets.push(targetLedgerId)
+            } else {
+              throw applyErr
+            }
+          }
+        } catch (err) {
+          const code = err instanceof LedgerError ? err.code : safeErrorCode(err, 'write-failed')
+          lastReason = code
+          noteLine('appendQuickNote failed target=' + targetLedgerId + ' code=' + code)
+        }
+      }
+
+      if (written > 0) {
+        notifyCompanionChange(sid)
+        const out = { ok: true, note, targets: writtenTargets, count: savedCount }
+        if (lastReason) out.reason = lastReason
+        return out
+      }
+
+      const failCode = lastReason || 'write-failed'
+      return { ok: false, error: failCode, reason: failCode }
+    } catch (err) {
+      const code = err instanceof LedgerError ? err.code : safeErrorCode(err, 'write-failed')
+      noteLine('appendQuickNote unexpected error code=' + code)
+      return { ok: false, error: code, reason: code }
+    }
   }
 
   function listMemorySessionsOnDisk(scopeKey, { query = '', limit = 30 } = {}) {
@@ -4580,38 +4832,36 @@ export function registerLedger(ctx, hooks = {}) {
       } catch {
         continue
       }
-      const tidMatch = /^thread_id:\s*(\S+)/m.exec(raw)
+      const { headerMeta, contentLines } = parseSidecarMarkdown(raw)
+      const headerTid = typeof headerMeta.thread_id === 'string' ? headerMeta.thread_id.split(/\s+/)[0] : ''
+      const tidMatch = !headerTid ? /^thread_id:\s*(\S+)/m.exec(raw) : null
       const stem = name.slice(0, -3)
       const fallbackTidMatch = /([A-Za-z0-9_-]{8,})$/.exec(stem)
-      const threadId = tidMatch && tidMatch[1] ? tidMatch[1].trim() : fallbackTidMatch ? fallbackTidMatch[1] : stem
+      const threadId = headerTid || (tidMatch && tidMatch[1] ? tidMatch[1].trim() : fallbackTidMatch ? fallbackTidMatch[1] : stem)
       if (!threadId || (reverieRecent && reverieRecent.available && reverieRecent.isDenied(threadId, 'session'))) {
         continue
       }
 
-      const contentLines = []
-      for (const line of raw.split(/\r?\n/)) {
-        const trimmed = line.trim()
-        if (!trimmed || trimmed === '---') continue
-        if (/^(?:thread_id|updated_at|cwd|rollout_slug|source_updated_at|scope_key)\s*:/i.test(trimmed)) continue
-        contentLines.push(trimmed.replace(/^#+\s*/, '').replace(/^[-*]\s+/, ''))
-      }
       const title = clipCodepoints(contentLines[0] || stem, 60)
       const bodyText = contentLines.slice(1).join(' ') || contentLines[0] || ''
       const subtitle = clipCodepoints(bodyText, 96)
       const detail = clipCodepoints(contentLines.join('\n'), 600)
-      const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0
+      const parsedUpdatedAtMs =
+        parseSidecarTimestampMs(headerMeta.updated_at) || parseSidecarTimestampMs(headerMeta.source_updated_at)
+      const fileMtimeMs = Number.isFinite(st.mtimeMs) && st.mtimeMs > 0 ? Math.trunc(st.mtimeMs) : 0
+      const updatedMs = parsedUpdatedAtMs > 0 ? parsedUpdatedAtMs : fileMtimeMs
       sessions.push({
         threadId,
         scopeKey: isValidScopeKey(scopeKey) ? scopeKey : '',
         title,
         subtitle,
         detail,
-        updatedAt: mtimeMs > 0 ? new Date(mtimeMs).toISOString() : null,
-        mtimeMs,
+        updatedAt: updatedMs > 0 ? new Date(updatedMs).toISOString() : null,
+        updatedMs,
       })
     }
 
-    sessions.sort((a, b) => b.mtimeMs - a.mtimeMs || a.threadId.localeCompare(b.threadId))
+    sessions.sort((a, b) => b.updatedMs - a.updatedMs || a.threadId.localeCompare(b.threadId))
     const q = String(query || '').trim().toLowerCase()
     const tokens = q ? q.split(/\s+/).filter(Boolean) : []
     const filtered = tokens.length === 0
@@ -4623,7 +4873,7 @@ export function registerLedger(ctx, hooks = {}) {
 
     return {
       totalCount: sessions.length,
-      items: filtered.slice(0, Math.max(1, Math.min(limit, 50))).map(({ mtimeMs: _m, ...rest }) => rest),
+      items: filtered.slice(0, Math.max(1, Math.min(limit, 50))).map(({ updatedMs: _m, ...rest }) => rest),
     }
   }
 
@@ -4710,7 +4960,8 @@ export function registerLedger(ctx, hooks = {}) {
       }
     }
 
-    const listed = available ? listMemorySessionsOnDisk(scopeKey, { query, limit: 30 }) : { totalCount: 0, items: [] }
+    const rawQuery = Array.from(String(query ?? '')).slice(0, 80).join('')
+    const listed = available ? listMemorySessionsOnDisk(scopeKey, { query: rawQuery, limit: 30 }) : { totalCount: 0, items: [] }
     const wantedTid = typeof selectedThreadId === 'string' ? selectedThreadId.trim() : ''
     const selectedSession = wantedTid
       ? listed.items.find((item) => item.threadId === wantedTid) || null
@@ -4750,7 +5001,7 @@ export function registerLedger(ctx, hooks = {}) {
       memoryRecentEnabled: settings.memoryRecentEnabled === true,
       overview,
       crossProjectItems,
-      query: String(query || '').trim(),
+      query: rawQuery,
       totalSessions: listed.totalCount,
       sessions: listed.items,
       selectedSession,

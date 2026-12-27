@@ -10,7 +10,8 @@
  *   - Consumer-grade bilingual copy (`zh` / `en`): zero dev jargon, `你` not `您`, no `!`/`！`/`～`, no trailing period on short hints/toasts/labels, zero Chinese characters in English.
  */
 
-const MAX_DATA_BYTES = 28 * 1024
+export const MAX_DATA_BYTES = 28 * 1024
+export const MAX_PATCH_BYTES = 14 * 1024
 const STRIP_MAX_CHARS = 24
 const TOAST_MAX_CHARS = 40
 
@@ -29,8 +30,25 @@ export function truncateCodepoints(text, maxChars) {
     .trim()
   const chars = Array.from(clean)
   if (chars.length <= maxChars) return chars.join('')
-  if (maxChars <= 1) return chars.slice(0, maxChars).join('')
+  if (maxChars <= 0) return ''
+  if (maxChars === 1) return chars.slice(0, 1).join('')
   return chars.slice(0, maxChars - 1).join('') + '…'
+}
+
+export function truncateMultiline(text, maxChars) {
+  const normalized = String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\f\v\u00a0]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  const chars = Array.from(normalized)
+  if (chars.length <= maxChars) return chars.join('')
+  if (maxChars <= 0) return ''
+  if (maxChars === 1) return chars.slice(0, 1).join('')
+  return chars.slice(0, maxChars - 1).join('').replace(/[ \n]+$/, '') + '…'
 }
 
 export function truncateStripText(text) {
@@ -57,38 +75,137 @@ export function toLosslessJson(value) {
   return raw === undefined ? {} : JSON.parse(raw)
 }
 
+const KNOWN_BUDGET_ARRAY_KEYS = [
+  'sessionList',
+  'recentList',
+  'sessionNotes',
+  'projectNotes',
+  'sessionKeyValues',
+  'projectKeyValues',
+  'sessionSteps',
+  'projectSteps',
+  'overviewHighlights',
+  'crossProjectList',
+  'cardActionList',
+  'v1SummaryItems',
+  'recentSummary',
+  'summaryItems',
+]
+
+const MULTILINE_BUDGET_TEXT_KEYS = new Set(['selectedDetail', 'summaryText'])
+
 export function fitDataBudget(rawData, maxBytes = MAX_DATA_BYTES) {
+  const budget = Number.isFinite(maxBytes) ? Math.max(2, Math.floor(maxBytes)) : MAX_DATA_BYTES
   const data = toLosslessJson(rawData)
   const sizeOf = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8')
-  if (sizeOf(data) <= maxBytes) return data
+  if (sizeOf(data) <= budget) return data
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data
 
-  const arrayKeys = [
-    'sessionList',
-    'recentList',
-    'sessionNotes',
-    'projectNotes',
-    'sessionKeyValues',
-    'projectKeyValues',
-    'overviewHighlights',
-    'crossProjectList',
-    'cardActionList',
-  ]
-  for (const key of arrayKeys) {
-    while (Array.isArray(data[key]) && data[key].length > 3 && sizeOf(data) > maxBytes) {
-      data[key] = data[key].slice(0, Math.max(3, Math.floor(data[key].length / 2)))
+  const seenArrays = new Set(KNOWN_BUDGET_ARRAY_KEYS)
+  const arrayKeys = [...KNOWN_BUDGET_ARRAY_KEYS]
+  for (const key of Object.keys(data)) {
+    if (Array.isArray(data[key]) && !seenArrays.has(key)) {
+      seenArrays.add(key)
+      arrayKeys.push(key)
     }
   }
-  const textKeys = ['selectedDetail', 'summaryText']
-  for (const key of textKeys) {
-    if (typeof data[key] === 'string' && data[key].length > 160 && sizeOf(data) > maxBytes) {
-      data[key] = truncateCodepoints(data[key], 160)
+
+  // Pass 1: preserve as many items as possible down to a 3-item floor via binary search.
+  for (const key of arrayKeys) {
+    if (sizeOf(data) <= budget) return data
+    const arr = data[key]
+    if (!Array.isArray(arr) || arr.length <= 3) continue
+    data[key] = arr.slice(0, 3)
+    if (sizeOf(data) <= budget) {
+      let lo = 3
+      let hi = arr.length - 1
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        data[key] = arr.slice(0, mid)
+        if (sizeOf(data) <= budget) {
+          lo = mid
+        } else {
+          hi = mid - 1
+        }
+      }
+      data[key] = arr.slice(0, lo)
+      return data
     }
   }
+
+  // Pass 2: trim long multiline summary/detail fields before popping remaining array items.
+  for (const key of MULTILINE_BUDGET_TEXT_KEYS) {
+    if (sizeOf(data) <= budget) return data
+    if (typeof data[key] === 'string' && Array.from(data[key]).length > 160) {
+      data[key] = truncateMultiline(data[key], 160)
+    }
+  }
+
+  // Pass 3: pop remaining array items down to empty as needed.
   for (const key of arrayKeys) {
-    while (Array.isArray(data[key]) && data[key].length > 0 && sizeOf(data) > maxBytes) {
+    if (sizeOf(data) <= budget) return data
+    while (Array.isArray(data[key]) && data[key].length > 0 && sizeOf(data) > budget) {
       data[key].pop()
     }
   }
+
+  // Pass 4: deterministic final cap shrinking remaining strings, nested objects, and excess keys.
+  while (sizeOf(data) > budget) {
+    let bestKey = null
+    let bestBytes = 0
+    for (const [key, val] of Object.entries(data)) {
+      if (typeof val !== 'string' || val.length === 0) continue
+      const b = Buffer.byteLength(val, 'utf8')
+      if (b > bestBytes) {
+        bestBytes = b
+        bestKey = key
+      }
+    }
+    if (bestKey === null) break
+    const chars = Array.from(data[bestKey])
+    if (chars.length <= 1) {
+      data[bestKey] = ''
+    } else {
+      const nextLen = Math.floor(chars.length / 2)
+      data[bestKey] = MULTILINE_BUDGET_TEXT_KEYS.has(bestKey)
+        ? truncateMultiline(data[bestKey], nextLen)
+        : truncateCodepoints(data[bestKey], nextLen)
+      if (Array.from(data[bestKey]).length >= chars.length) {
+        data[bestKey] = chars.slice(0, nextLen).join('')
+      }
+    }
+  }
+
+  while (sizeOf(data) > budget) {
+    let bestObjKey = null
+    let bestObjBytes = 0
+    for (const [key, val] of Object.entries(data)) {
+      if (!val || typeof val !== 'object' || Array.isArray(val) || Object.keys(val).length === 0) continue
+      const b = sizeOf(val)
+      if (b > bestObjBytes) {
+        bestObjBytes = b
+        bestObjKey = key
+      }
+    }
+    if (bestObjKey === null) break
+    data[bestObjKey] = {}
+  }
+
+  while (sizeOf(data) > budget) {
+    const keys = Object.keys(data)
+    if (keys.length === 0) break
+    let dropKey = keys[keys.length - 1]
+    let dropBytes = -1
+    for (const key of keys) {
+      const b = Buffer.byteLength(key, 'utf8') + sizeOf(data[key])
+      if (b > dropBytes) {
+        dropBytes = b
+        dropKey = key
+      }
+    }
+    delete data[dropKey]
+  }
+
   return data
 }
 
@@ -235,8 +352,9 @@ function projectLedgerBoard(board, isEn) {
       }
       case 'set': {
         const items = Array.isArray(asset.value) ? asset.value : []
+        const isSavedNotes = key === 'saved_notes' || key === 'daybreak_saved_notes'
         const isChecklist = key === 'dsh_live_tasks' || items.some((x) => parseChecklistItem(x) !== null)
-        if (isChecklist && key !== 'saved_notes') {
+        if (isChecklist && !isSavedNotes) {
           for (const raw of items) {
             if (steps.length >= 12) break
             const parsed = parseChecklistItem(raw)
@@ -248,14 +366,15 @@ function projectLedgerBoard(board, isEn) {
             }
           }
         } else {
-          const icon = key === 'saved_notes' ? 'bookmark' : 'note'
+          const icon = isSavedNotes ? 'bookmark' : 'note'
+          const noteSubtitle = isSavedNotes ? (isEn ? 'Saved notes' : '已记笔记') : label
           for (const raw of items) {
             if (notes.length >= 24) break
             const clean = truncateCodepoints(String(raw || ''), 100)
             if (!clean) continue
             notes.push({
               title: clean,
-              subtitle: label,
+              subtitle: noteSubtitle,
               icon,
             })
           }
@@ -342,7 +461,32 @@ function hostOfHttpsUrl(rawUrl) {
   return ''
 }
 
-export function buildCompanionPanelData(companionData, cardActions, locale) {
+export function getCompanionViewState(companionData, cardActions, locale) {
+  const isEn = isEnglishLocale(locale)
+  const sessionProj = projectLedgerBoard(companionData?.sessionBoard, isEn)
+  const projectProj = projectLedgerBoard(companionData?.projectBoard, isEn)
+  const hasSessionSteps = sessionProj.steps.length > 0
+  const hasSessionKv = sessionProj.keyValues.length > 0
+  const hasSessionNotes = sessionProj.notes.length > 0
+  const hasProjectSteps = projectProj.steps.length > 0
+  const hasProjectKv = projectProj.keyValues.length > 0
+  const hasProjectNotes = projectProj.notes.length > 0
+  const hasCardActions = Array.isArray(cardActions) && cardActions.length > 0
+  return {
+    hasSessionSteps,
+    hasSessionKv,
+    hasSessionNotes,
+    sessionEmpty: sessionProj.visibleCount === 0,
+    hasProjectSteps,
+    hasProjectKv,
+    hasProjectNotes,
+    projectEmpty: projectProj.visibleCount === 0,
+    hasCardActions,
+    actionsEmpty: !hasCardActions,
+  }
+}
+
+export function buildCompanionPanelData(companionData, cardActions, locale, { maxBytes = MAX_DATA_BYTES } = {}) {
   const isEn = isEnglishLocale(locale)
   const sessionProj = projectLedgerBoard(companionData?.sessionBoard, isEn)
   const projectProj = projectLedgerBoard(companionData?.projectBoard, isEn)
@@ -400,32 +544,47 @@ export function buildCompanionPanelData(companionData, cardActions, locale) {
     projectNotes: projectProj.notes,
     cardActionList,
     v1SummaryItems,
-  })
+  }, maxBytes)
 }
 
 export function buildCompanionView(caps, state = {}) {
   const isEn = isEnglishLocale(caps?.locale)
   const title = isEn ? 'Companion' : '伴生板'
 
+  const hasSessionSteps = Boolean(state.hasSessionSteps)
+  const hasSessionKv = Boolean(state.hasSessionKv)
+  const hasSessionNotes = Boolean(state.hasSessionNotes)
+  const hasProjectSteps = Boolean(state.hasProjectSteps)
+  const hasProjectKv = Boolean(state.hasProjectKv)
+  const hasProjectNotes = Boolean(state.hasProjectNotes)
+  const hasCardActions = state.hasCardActions !== undefined ? Boolean(state.hasCardActions) : state.actionsEmpty === false
+  const sessionEmpty = state.sessionEmpty !== undefined
+    ? Boolean(state.sessionEmpty)
+    : (!hasSessionSteps && !hasSessionKv && !hasSessionNotes)
+  const projectEmpty = state.projectEmpty !== undefined
+    ? Boolean(state.projectEmpty)
+    : (!hasProjectSteps && !hasProjectKv && !hasProjectNotes)
+
   if (!hasComponents(caps, COMPANION_V2_COMPONENTS)) {
+    const v1Children = [
+      { type: 'keyValue', items: { $: 'data.v1SummaryItems' } },
+      { type: 'progress', value: { $: 'data.sessionProgressValue' }, max: 100, label: { $: 'data.sessionProgressLabel' } },
+    ]
+    if (hasSessionSteps) v1Children.push({ type: 'steps', items: { $: 'data.sessionSteps' } })
+    if (hasSessionKv) v1Children.push({ type: 'keyValue', items: { $: 'data.sessionKeyValues' } })
+    if (hasSessionNotes) v1Children.push({ type: 'list', items: { $: 'data.sessionNotes' } })
+    if (hasCardActions) v1Children.push({ type: 'list', items: { $: 'data.cardActionList' } })
+    v1Children.push({
+      type: 'actions',
+      items: [
+        { label: isEn ? 'Open REVERIE Memory' : '打开 REVERIE 记忆', icon: 'book', action: 'open_reverie' },
+      ],
+    })
     return {
       v: 1,
       type: 'stack',
       title,
-      children: [
-        { type: 'keyValue', items: { $: 'data.v1SummaryItems' } },
-        { type: 'progress', value: { $: 'data.sessionProgressValue' }, max: 100, label: { $: 'data.sessionProgressLabel' } },
-        { type: 'steps', items: { $: 'data.sessionSteps' } },
-        { type: 'keyValue', items: { $: 'data.sessionKeyValues' } },
-        { type: 'list', items: { $: 'data.sessionNotes' } },
-        { type: 'list', items: { $: 'data.cardActionList' } },
-        {
-          type: 'actions',
-          items: [
-            { label: isEn ? 'Open REVERIE Memory' : '打开 REVERIE 记忆', icon: 'book', action: 'open_reverie' },
-          ],
-        },
-      ],
+      children: v1Children,
     }
   }
 
@@ -451,11 +610,11 @@ export function buildCompanionView(caps, state = {}) {
         },
       ],
     },
-    { type: 'steps', items: { $: 'data.sessionSteps' } },
-    { type: 'keyValue', items: { $: 'data.sessionKeyValues' } },
-    { type: 'list', items: { $: 'data.sessionNotes' } },
   ]
-  if (state.sessionEmpty) {
+  if (hasSessionSteps) sessionChildren.push({ type: 'steps', items: { $: 'data.sessionSteps' } })
+  if (hasSessionKv) sessionChildren.push({ type: 'keyValue', items: { $: 'data.sessionKeyValues' } })
+  if (hasSessionNotes) sessionChildren.push({ type: 'list', items: { $: 'data.sessionNotes' } })
+  if (sessionEmpty) {
     sessionChildren.push({
       type: 'emptyState',
       icon: 'sparkle',
@@ -493,11 +652,11 @@ export function buildCompanionView(caps, state = {}) {
         },
       ],
     },
-    { type: 'steps', items: { $: 'data.projectSteps' } },
-    { type: 'keyValue', items: { $: 'data.projectKeyValues' } },
-    { type: 'list', items: { $: 'data.projectNotes' } },
   ]
-  if (state.projectEmpty) {
+  if (hasProjectSteps) projectChildren.push({ type: 'steps', items: { $: 'data.projectSteps' } })
+  if (hasProjectKv) projectChildren.push({ type: 'keyValue', items: { $: 'data.projectKeyValues' } })
+  if (hasProjectNotes) projectChildren.push({ type: 'list', items: { $: 'data.projectNotes' } })
+  if (projectEmpty) {
     projectChildren.push({
       type: 'emptyState',
       icon: 'workspace',
@@ -508,19 +667,18 @@ export function buildCompanionView(caps, state = {}) {
     })
   }
 
-  const actionChildren = [
-    { type: 'list', items: { $: 'data.cardActionList' } },
-  ]
-  if (state.actionsEmpty) {
-    actionChildren.push({
-      type: 'emptyState',
-      icon: 'bolt',
-      title: isEn ? 'No card actions yet' : '暂无卡片快捷操作',
-      message: isEn
-        ? 'Interactive buttons from recent reply cards will appear here for one-tap use'
-        : '当回复卡片包含快捷操作时，可以在这里一键点选使用',
-    })
-  }
+  const actionChildren = hasCardActions
+    ? [{ type: 'list', items: { $: 'data.cardActionList' } }]
+    : [
+        {
+          type: 'emptyState',
+          icon: 'bolt',
+          title: isEn ? 'No card actions yet' : '暂无卡片快捷操作',
+          message: isEn
+            ? 'Interactive buttons from recent reply cards will appear here for one-tap use'
+            : '当回复卡片包含快捷操作时，可以在这里一键点选使用',
+        },
+      ]
 
   return {
     v: 2,
@@ -562,14 +720,43 @@ export function buildCompanionView(caps, state = {}) {
 
 /* ---------------------------------------------------------- reverie panel */
 
-export function buildReveriePanelData(reverieData, locale) {
-  const isEn = isEnglishLocale(locale)
-  const overview = reverieData?.overview || {}
-  const summaryText = overview.summaryText
-    ? truncateCodepoints(overview.summaryText, 600)
+function projectReverieSelected(reverieData, isEn) {
+  const sel = reverieData?.selectedSession || null
+  const selectedTitle = sel
+    ? truncateCodepoints(sel.title || (isEn ? 'Selected chat' : '已选记忆条目'), 72)
+    : (isEn ? 'Tap a chat above to inspect or remove it' : '点选上方一条对话记忆查看详情或删除')
+  const rawSelDetail = sel ? truncateMultiline(sel.detail || sel.subtitle || '', 600) : ''
+  const selectedDetail = sel
+    ? (rawSelDetail || (isEn ? 'No extra details for this chat' : '这段对话暂无更多详细摘录'))
     : (isEn
-        ? 'Long-term memories are distilled automatically after a few conversations'
-        : '正常聊几轮后，重要约定与偏好会自动整理到这里')
+        ? 'Removing a chat cleans its recalled notes across linked summaries'
+        : '删除某条对话记忆时，会同步清理关联摘要中的对应内容')
+  return { selectedTitle, selectedDetail }
+}
+
+function projectReverieSessions(reverieData, isEn) {
+  const sessions = Array.isArray(reverieData?.sessions) ? reverieData.sessions : []
+  return sessions.slice(0, 30).map((s) => ({
+    title: truncateCodepoints(s.title || (isEn ? 'Past chat' : '历史对话'), 72),
+    subtitle: truncateCodepoints(s.subtitle || '', 96),
+    trailing: s.updatedAt ? formatShortTimestamp(s.updatedAt, isEn) : '',
+    icon: 'note',
+    action: {
+      id: 'select_session',
+      args: {
+        threadId: String(s.threadId || ''),
+        scopeKey: String(s.scopeKey || reverieData?.scopeKey || ''),
+      },
+    },
+  }))
+}
+
+function projectReverieOverview(reverieData, isEn) {
+  const overview = reverieData?.overview || {}
+  const cleanSummary = overview.summaryText ? truncateMultiline(overview.summaryText, 600) : ''
+  const summaryText = cleanSummary || (isEn
+    ? 'Long-term memories are distilled automatically after a few conversations'
+    : '正常聊几轮后，重要约定与偏好会自动整理到这里')
 
   const overviewHighlights = []
   const sections = Array.isArray(overview.sections) ? overview.sections : []
@@ -593,36 +780,63 @@ export function buildReveriePanelData(reverieData, locale) {
     }))
     .filter((item) => item.title.length > 0)
 
-  const sessions = Array.isArray(reverieData?.sessions) ? reverieData.sessions : []
-  const sessionList = sessions.slice(0, 30).map((s) => ({
-    title: truncateCodepoints(s.title || (isEn ? 'Past chat' : '历史对话'), 72),
-    subtitle: truncateCodepoints(s.subtitle || '', 96),
-    trailing: s.updatedAt ? formatShortTimestamp(s.updatedAt, isEn) : '',
-    icon: 'note',
-    action: {
-      id: 'select_session',
-      args: {
-        threadId: String(s.threadId || ''),
-        scopeKey: String(s.scopeKey || reverieData?.scopeKey || ''),
-      },
-    },
-  }))
-
-  const sel = reverieData?.selectedSession || null
-  const selectedTitle = sel
-    ? truncateCodepoints(sel.title || (isEn ? 'Selected chat' : '已选记忆条目'), 72)
-    : (isEn ? 'Tap a chat above to inspect or remove it' : '点选上方一条对话记忆查看详情或删除')
-  const selectedDetail = sel
-    ? truncateCodepoints(sel.detail || sel.subtitle || '', 600)
-    : (isEn
-        ? 'Removing a chat cleans its recalled notes across linked summaries'
-        : '删除某条对话记忆时，会同步清理关联摘要中的对应内容')
-
   const recentItems = Array.isArray(reverieData?.recentItems) ? reverieData.recentItems : []
-  const recentList = recentItems.slice(0, 12).map((text) => ({
-    title: truncateCodepoints(text, 120),
-    icon: 'history',
-  }))
+  const recentList = recentItems
+    .slice(0, 12)
+    .map((text) => ({
+      title: truncateCodepoints(text, 120),
+      icon: 'history',
+    }))
+    .filter((item) => item.title.length > 0)
+
+  return {
+    overview,
+    hasOverviewText: cleanSummary.length > 0,
+    summaryText,
+    overviewHighlights,
+    crossProjectList,
+    recentList,
+  }
+}
+
+export function getReverieViewState(reverieData, locale) {
+  const isEn = isEnglishLocale(locale)
+  const proj = projectReverieOverview(reverieData, isEn)
+  const sessions = projectReverieSessions(reverieData, isEn)
+  const hasRecent = proj.recentList.length > 0
+  return {
+    available: reverieData?.available !== false,
+    unavailableReason: reverieData?.unavailableReason || null,
+    pendingUpgradeConfirm: Boolean(reverieData?.pendingUpgradeConfirm),
+    hasOverviewText: proj.hasOverviewText,
+    hasHighlights: proj.overviewHighlights.length > 0,
+    hasCrossProject: proj.crossProjectList.length > 0,
+    hasSessions: sessions.length > 0,
+    hasQuery: typeof reverieData?.query === 'string' && reverieData.query.trim().length > 0,
+    hasRecent,
+    recentEmpty: !hasRecent,
+  }
+}
+
+export function buildReverieSelectionPatch(reverieData, locale, { maxBytes = MAX_PATCH_BYTES } = {}) {
+  const isEn = isEnglishLocale(locale)
+  const { selectedTitle, selectedDetail } = projectReverieSelected(reverieData, isEn)
+  return fitDataBudget({ selectedTitle, selectedDetail }, maxBytes)
+}
+
+export function buildReverieFilterPatch(reverieData, locale, { maxBytes = MAX_PATCH_BYTES } = {}) {
+  const isEn = isEnglishLocale(locale)
+  const sessionList = projectReverieSessions(reverieData, isEn)
+  const { selectedTitle, selectedDetail } = projectReverieSelected(reverieData, isEn)
+  return fitDataBudget({ sessionList, selectedTitle, selectedDetail }, maxBytes)
+}
+
+export function buildReveriePanelData(reverieData, locale, { maxBytes = MAX_DATA_BYTES } = {}) {
+  const isEn = isEnglishLocale(locale)
+  const { overview, summaryText, overviewHighlights, crossProjectList, recentList } =
+    projectReverieOverview(reverieData, isEn)
+  const sessionList = projectReverieSessions(reverieData, isEn)
+  const { selectedTitle, selectedDetail } = projectReverieSelected(reverieData, isEn)
 
   const recentSummary = [
     {
@@ -656,13 +870,20 @@ export function buildReveriePanelData(reverieData, locale) {
     selectedDetail,
     recentSummary,
     recentList,
-  })
+  }, maxBytes)
 }
 
 export function buildReverieView(caps, state = {}) {
   const isEn = isEnglishLocale(caps?.locale)
   const title = isEn ? 'REVERIE Memory' : 'REVERIE 记忆'
   const v2 = hasComponents(caps, REVERIE_V2_COMPONENTS)
+
+  const hasOverviewText = Boolean(state.hasOverviewText)
+  const hasHighlights = Boolean(state.hasHighlights)
+  const hasCrossProject = Boolean(state.hasCrossProject)
+  const hasSessions = Boolean(state.hasSessions)
+  const hasQuery = Boolean(state.hasQuery)
+  const hasRecent = state.hasRecent !== undefined ? Boolean(state.hasRecent) : state.recentEmpty === false
 
   if (state.unavailableReason === 'python-missing' || state.available === false) {
     if (!v2) {
@@ -710,22 +931,24 @@ export function buildReverieView(caps, state = {}) {
         ],
       },
       { type: 'text', text: { $: 'data.summaryText' } },
-      { type: 'keyValue', items: { $: 'data.overviewHighlights' } },
-      { type: 'list', items: { $: 'data.sessionList' } },
-      { type: 'text', text: { $: 'data.selectedDetail' } },
-      {
+    ]
+    if (hasHighlights) v1Children.push({ type: 'keyValue', items: { $: 'data.overviewHighlights' } })
+    if (hasSessions) {
+      v1Children.push({ type: 'list', items: { $: 'data.sessionList' } })
+      v1Children.push({ type: 'text', text: { $: 'data.selectedDetail' } })
+      v1Children.push({
         type: 'confirm',
         id: 'confirm_delete',
         confirmLabel: isEn ? 'Delete chat' : '删除此条',
         cancelLabel: isEn ? 'Keep' : '保留',
-      },
-      {
-        type: 'actions',
-        items: [
-          { label: isEn ? 'Sync memories now' : '立即整理记忆', icon: 'refresh', action: 'consolidate' },
-        ],
-      },
-    ]
+      })
+    }
+    v1Children.push({
+      type: 'actions',
+      items: [
+        { label: isEn ? 'Sync memories now' : '立即整理记忆', icon: 'refresh', action: 'consolidate' },
+      ],
+    })
     return { v: 1, type: 'stack', title, children: v1Children }
   }
 
@@ -748,7 +971,9 @@ export function buildReverieView(caps, state = {}) {
         },
       ],
     },
-    {
+  ]
+  if (hasOverviewText) {
+    overviewChildren.push({
       type: 'stack',
       style: { card: 'surface', padding: 'M', gap: 'S' },
       children: [
@@ -759,28 +984,41 @@ export function buildReverieView(caps, state = {}) {
         },
         { type: 'text', text: { $: 'data.summaryText' } },
       ],
-    },
-    { type: 'keyValue', items: { $: 'data.overviewHighlights' } },
-    { type: 'list', items: { $: 'data.crossProjectList' } },
-    {
-      type: 'actions',
-      items: [
-        { label: isEn ? 'Sync memories now' : '立即整理记忆', icon: 'refresh', action: 'consolidate' },
-      ],
-    },
-  ]
+    })
+  }
+  if (hasHighlights) overviewChildren.push({ type: 'keyValue', items: { $: 'data.overviewHighlights' } })
+  if (hasCrossProject) overviewChildren.push({ type: 'list', items: { $: 'data.crossProjectList' } })
+  if (!hasOverviewText && !hasHighlights && !hasCrossProject) {
+    overviewChildren.push({
+      type: 'emptyState',
+      icon: 'book',
+      title: isEn ? 'No summary yet' : '暂无项目摘要',
+      message: isEn
+        ? 'Key context and preferences will gather here after a few chats'
+        : '正常聊几轮后，重要约定与偏好会自动整理到这里',
+    })
+  }
+  overviewChildren.push({
+    type: 'actions',
+    items: [
+      { label: isEn ? 'Sync memories now' : '立即整理记忆', icon: 'refresh', action: 'consolidate' },
+    ],
+  })
 
-  const memoriesChildren = [
-    {
+  const memoriesChildren = []
+  if (hasSessions || hasQuery) {
+    memoriesChildren.push({
       type: 'textField',
       label: isEn ? 'Filter memories' : '筛选记忆',
       bind: 'data.query',
       placeholder: isEn ? 'Type a keyword' : '输入关键词筛选',
       maxLength: 80,
       onChange: 'filter',
-    },
-    { type: 'list', items: { $: 'data.sessionList' } },
-    {
+    })
+  }
+  if (hasSessions) {
+    memoriesChildren.push({ type: 'list', items: { $: 'data.sessionList' } })
+    memoriesChildren.push({
       type: 'stack',
       style: { card: 'outlined', padding: 'M', gap: 'S' },
       children: [
@@ -793,14 +1031,25 @@ export function buildReverieView(caps, state = {}) {
           cancelLabel: isEn ? 'Keep' : '保留',
         },
       ],
-    },
-    {
-      type: 'actions',
-      items: [
-        { label: isEn ? 'Sync memories now' : '立即整理记忆', icon: 'refresh', action: 'consolidate' },
-      ],
-    },
-  ]
+    })
+  } else {
+    memoriesChildren.push({
+      type: 'emptyState',
+      icon: hasQuery ? 'search' : 'book',
+      title: hasQuery
+        ? (isEn ? 'No matching memories' : '没有找到匹配的记忆')
+        : (isEn ? 'No saved chat memories yet' : '暂无对话记忆条目'),
+      message: hasQuery
+        ? (isEn ? 'Try another keyword or clear the filter to view all chats' : '换个关键词试试，或清空筛选查看全部对话记忆')
+        : (isEn ? 'Curated summaries from past chats in this project will appear here' : '当前项目里已整理的过往对话摘要会显示在这里'),
+    })
+  }
+  memoriesChildren.push({
+    type: 'actions',
+    items: [
+      { label: isEn ? 'Sync memories now' : '立即整理记忆', icon: 'refresh', action: 'consolidate' },
+    ],
+  })
 
   const recentChildren = []
   if (state.pendingUpgradeConfirm) {
@@ -828,8 +1077,9 @@ export function buildReverieView(caps, state = {}) {
     })
   }
   recentChildren.push({ type: 'keyValue', items: { $: 'data.recentSummary' } })
-  recentChildren.push({ type: 'list', items: { $: 'data.recentList' } })
-  if (state.recentEmpty) {
+  if (hasRecent) {
+    recentChildren.push({ type: 'list', items: { $: 'data.recentList' } })
+  } else {
     recentChildren.push({
       type: 'emptyState',
       icon: 'history',
@@ -870,7 +1120,7 @@ export function buildReverieView(caps, state = {}) {
 
 /* --------------------------------------------------------- settings panel */
 
-export function buildSettingsPanelData(formInfo, locale) {
+export function buildSettingsPanelData(formInfo, locale, { maxBytes = MAX_DATA_BYTES } = {}) {
   const isEn = isEnglishLocale(locale)
   const form = formInfo?.form || {}
   const densityLabel = form.uiDensity === 'rich'
@@ -903,7 +1153,7 @@ export function buildSettingsPanelData(formInfo, locale) {
   return fitDataBudget({
     ...form,
     summaryItems,
-  })
+  }, maxBytes)
 }
 
 export function buildSettingsView(caps, formInfo) {
@@ -1040,12 +1290,14 @@ export function buildSettingsView(caps, formInfo) {
         label: isEn ? 'Summary model' : '摘录模型',
         bind: 'data.memoryExtractChoice',
         options: extractOptions,
+        ...(formInfo?.customModelActive ? { readOnly: true } : {}),
       },
       {
         type: 'select',
         label: isEn ? 'Consolidation model' : '汇总模型',
         bind: 'data.memoryConsolidateChoice',
         options: consolidateOptions,
+        ...(formInfo?.customModelActive ? { readOnly: true } : {}),
       },
     ],
   })

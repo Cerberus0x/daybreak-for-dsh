@@ -91,6 +91,12 @@ const FALLBACK_PYTHON_PATHS = [
   '/usr/bin/python3',
 ]
 
+const PYTHON_UNAVAILABLE_ERRNO_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOSYS'])
+
+function isPythonUnavailableSpawnError(err) {
+  return Boolean(err && typeof err === 'object' && PYTHON_UNAVAILABLE_ERRNO_CODES.has(err.code))
+}
+
 function isExecutableRegularFile(filePath) {
   if (typeof filePath !== 'string' || filePath.trim().length === 0) return false
   try {
@@ -1290,10 +1296,21 @@ export function createWorkerClient({
       return activeInst
     }
 
-    const child = spawnFn(pythonBin, [workerScript, '--mempipe-dir', mempipeDir, '--role', role], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: Object.assign({}, process.env, { PYTHONDONTWRITEBYTECODE: '1' }),
-    })
+    let child
+    try {
+      child = spawnFn(pythonBin, [workerScript, '--mempipe-dir', mempipeDir, '--role', role], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: Object.assign({}, process.env, { PYTHONDONTWRITEBYTECODE: '1' }),
+      })
+    } catch (err) {
+      if (isPythonUnavailableSpawnError(err)) {
+        pythonMissing = true
+        if (typeof onPythonMissing === 'function') onPythonMissing()
+        logSafe('spawn', 'init', 'python-missing', 0)
+        throw makeCodeError('python-missing')
+      }
+      throw err
+    }
     if (typeof child.unref === 'function') child.unref()
 
     let resolveExit = null
@@ -1345,7 +1362,7 @@ export function createWorkerClient({
 
     child.on('error', (err) => {
       if (inst.child.pid == null) inst.spawnFailed = true
-      const isMissing = err && err.code === 'ENOENT'
+      const isMissing = isPythonUnavailableSpawnError(err)
       const code = isMissing ? 'python-missing' : safeErrorCode(err, 'worker_spawn_error')
       void handleInstanceFault(inst, code, { code }, { method: 'spawn', reqIdStr: 'init', startedAt: Date.now() })
     })
@@ -1647,6 +1664,7 @@ export function createMempipeRuntime({
   getLlm,
   noteLine,
   onRecordResult,
+  onUnavailableChange,
   mempipeDir: explicitDir,
   pythonBin = 'python3',
   timeouts,
@@ -1716,8 +1734,16 @@ export function createMempipeRuntime({
   }
 
   function markPythonMissing() {
+    const wasUnavailable = !available || pythonMissing
     pythonMissing = true
     unavailableReason = 'python-missing'
+    if (!wasUnavailable && typeof onUnavailableChange === 'function') {
+      try {
+        onUnavailableChange('python-missing')
+      } catch {
+        /* callback isolation */
+      }
+    }
   }
 
   const effectiveMaxContinuationWindows =

@@ -905,8 +905,9 @@ function flattenInlineText(value, depth = 0) {
         return stripHtmlKeepInlineMd(p.alt || '')
       case 'Timer':
         return [stripHtmlKeepInlineMd(p.label || ''), formatTimerSeconds(p.seconds)].filter(Boolean).join(': ')
-      case 'Icon':
       case 'Popover':
+        return flattenInlineText(p.trigger, depth + 1)
+      case 'Icon':
       case 'Divider':
       case 'Spacer':
       case 'Circle':
@@ -950,9 +951,10 @@ function resolveOptionLabel(value, options) {
 
 // ── Action extraction (P0-4: evaluates dynamic AST before walking) ────────
 
-function collectStepsFromActionProp(actionProp) {
-  if (!actionProp || typeof actionProp !== 'object') return []
-  if (Array.isArray(actionProp.steps)) return actionProp.steps
+function collectStepsFromActionProp(actionProp, depth = 0) {
+  if (depth > 16 || !actionProp || typeof actionProp !== 'object') return []
+  if (Array.isArray(actionProp)) return actionProp.flatMap((item) => collectStepsFromActionProp(item, depth + 1))
+  if (Array.isArray(actionProp.steps)) return actionProp.steps.flatMap((step) => collectStepsFromActionProp(step, depth + 1))
   if (typeof actionProp.type === 'string') return [actionProp]
   return []
 }
@@ -1028,38 +1030,47 @@ export function extractCardActions(parsedOrProgram, opts = {}) {
     }
 
     if (typeName === 'Button' || typeName === 'IconButton' || typeName === 'Pressable') {
+      if (p.disabled === true) return
       const baseLabel = typeName === 'Pressable'
         ? flattenInlineText(p.children)
         : stripHtmlKeepInlineMd(p.label || '')
-      const steps = collectStepsFromActionProp(p.action)
-      for (const step of steps) {
-        if (!step || typeof step !== 'object') continue
-        if (step.type === 'continue_conversation') {
-          const text = String(step.message ?? step.context ?? '').trim()
-          const label = baseLabel || String(step.context ?? '').trim() || text
-          pushAction({ kind: 'insert', label, text })
-        } else if (step.type === 'open_url') {
-          const url = step.url
-          pushAction({ kind: 'link', label: baseLabel || extractHostname(url), url })
-        } else if (
-          (step.type === 'custom_action' && step.name === 'CopyToClipboard') ||
-          step.type === 'CopyToClipboard'
-        ) {
-          const text = String(step.params?.text ?? '').trim()
-          pushAction({ kind: 'copy', label: baseLabel || 'Copy', text })
+      if (typeName === 'Button' && p.action == null) {
+        if (baseLabel) {
+          pushAction({ kind: 'insert', label: baseLabel, text: baseLabel })
+        }
+      } else {
+        const steps = collectStepsFromActionProp(p.action)
+        for (const step of steps) {
+          if (!step || typeof step !== 'object') continue
+          if (step.type === 'continue_conversation') {
+            const text = String(step.message ?? step.context ?? '').trim()
+            const label = baseLabel || String(step.context ?? '').trim() || text
+            pushAction({ kind: 'insert', label, text })
+          } else if (step.type === 'open_url') {
+            const url = step.url
+            pushAction({ kind: 'link', label: baseLabel || extractHostname(url), url })
+          } else if (
+            (step.type === 'custom_action' && step.name === 'CopyToClipboard') ||
+            step.type === 'CopyToClipboard'
+          ) {
+            const text = String(step.params?.text ?? '').trim()
+            pushAction({ kind: 'copy', label: baseLabel || 'Copy', text })
+          }
         }
       }
       if (Array.isArray(p.children)) walk(p.children, depth + 1)
       return
     }
 
-    // Recurse into any structural children/slots (Col, Row, Card, Form, Table cells, Text arrays, Flashcard, List, etc.)
+    // Recurse into any structural children/slots (Col, Row, Card, Form, Popover, Table cells, Text arrays, Flashcard, List, etc.)
     if (Array.isArray(p.children)) walk(p.children, depth + 1)
     if (Array.isArray(p.items)) walk(p.items, depth + 1)
     if (Array.isArray(p.text)) walk(p.text, depth + 1)
     if (Array.isArray(p.rows)) walk(p.rows, depth + 1)
     if (p.front != null && typeof p.front === 'object') walk(p.front, depth + 1)
     if (p.back != null && typeof p.back === 'object') walk(p.back, depth + 1)
+    if (p.trigger != null && typeof p.trigger === 'object') walk(p.trigger, depth + 1)
+    if (p.content != null && typeof p.content === 'object') walk(p.content, depth + 1)
   }
 
   walk(evaluatedRoot, 0)
@@ -1162,8 +1173,13 @@ const INPUT_COMPONENT_TYPES = new Set([
 ])
 
 const SKIPPED_DECORATIVE_TYPES = new Set([
-  'Circle', 'Ellipse', 'Rect', 'Line', 'Path', 'Polyline', 'Polygon', 'G', 'SvgText', 'Icon', 'Popover',
+  'Circle', 'Ellipse', 'Rect', 'Line', 'Path', 'Polyline', 'Polygon', 'G', 'SvgText', 'Icon',
 ])
+
+function normalizeSlotNodes(slot) {
+  if (slot == null) return []
+  return Array.isArray(slot) ? slot : [slot]
+}
 
 function mapBadgeTone(color) {
   switch (color) {
@@ -1431,6 +1447,16 @@ function transpileChildList(rawChildren, state, depth) {
       continue
     }
 
+    if (child.typeName === 'Popover') {
+      const unwrapped = transpileChildList(normalizeSlotNodes(child.props?.trigger), state, depth)
+      if (unwrapped.length > 0) {
+        flushKv()
+        flushFlashcards()
+        out.push(...unwrapped)
+      }
+      continue
+    }
+
     flushKv()
     flushFlashcards()
     const mapped = transpileElement(child, state, depth)
@@ -1532,6 +1558,9 @@ function transpileElement(el, state, depth) {
     case 'Form':
     case 'Pressable':
       return transpileChildList(p.children, state, depth)
+
+    case 'Popover':
+      return transpileChildList(normalizeSlotNodes(p.trigger), state, depth)
 
     // ── Text & Editorial ─────────────────────────────────────────────────
     case 'Title': {
@@ -1706,7 +1735,13 @@ function transpileElement(el, state, depth) {
       }
       collectSvgText(p.children, 0)
       const notice = isZh ? '图示内容可在桌面端查看' : 'Diagram content is available on desktop'
-      const text = clip(labels.length > 0 ? `${notice}（${labels.join(' · ')}）` : notice, MAX_TEXT_CHARS)
+      const detail = labels.join(' · ')
+      const text = clip(
+        labels.length > 0
+          ? (isZh ? `${notice}（${detail}）` : `${notice} (${detail})`)
+          : notice,
+        MAX_TEXT_CHARS,
+      )
       return { type: 'callout', text, tone: 'info' }
     }
 
@@ -1734,7 +1769,9 @@ function transpileElement(el, state, depth) {
   }
 }
 
-/** Simplify redundant plain single-child stack wrappers to save nodes and depth. */
+const LAYOUT_ONLY_TYPES = new Set(['spacer', 'divider'])
+
+/** Simplify redundant plain single-child stack wrappers and drop spacer/divider-only containers. */
 function simplifyViewNode(node, isRoot = false) {
   if (!node || typeof node !== 'object') return null
   if (Array.isArray(node.children)) {
@@ -1750,6 +1787,12 @@ function simplifyViewNode(node, isRoot = false) {
       }
     }
     if (nextChildren.length === 0) return null
+    if (
+      (node.type === 'row' || node.type === 'stack') &&
+      nextChildren.every((c) => LAYOUT_ONLY_TYPES.has(c.type))
+    ) {
+      return null
+    }
     node = { ...node, children: nextChildren }
     if (!isRoot && node.type === 'stack' && !node.style && node.children.length === 1) {
       return node.children[0]
@@ -1762,7 +1805,9 @@ function simplifyViewNode(node, isRoot = false) {
       const kids = Array.isArray(item.children)
         ? item.children.map((c) => simplifyViewNode(c, false)).filter(Boolean)
         : []
-      if (kids.length > 0) nextItems.push({ label: clip(item.label.trim(), MAX_LABEL_CHARS), children: kids })
+      if (kids.length > 0 && !kids.every((c) => LAYOUT_ONLY_TYPES.has(c.type))) {
+        nextItems.push({ label: clip(item.label.trim(), MAX_LABEL_CHARS), children: kids })
+      }
     }
     if (nextItems.length === 0) return null
     node = { ...node, items: nextItems }
@@ -1870,7 +1915,7 @@ function shrinkNodePass(node, level) {
     case 'codeBlock':
       return { ...node, code: clip(node.code, codeCap) }
     case 'table': {
-      const cols = node.columns.slice(0, tableColsCap)
+      const cols = node.columns.slice(0, tableColsCap).map((c) => clip(String(c), 48))
       const rows = node.rows.slice(0, tableRowsCap).map((r) =>
         r.slice(0, cols.length).map((cell) => (typeof cell === 'string' ? clip(cell, 48) : cell)),
       )
@@ -1939,6 +1984,79 @@ function buildMinimalV1Summary(evaluatedRoot, title, isZh, hasActions) {
   return clean
 }
 
+function extractFallbackTitle(nodes) {
+  const firstLine = (raw) =>
+    String(raw ?? '')
+      .split('\n')
+      .map((line) => line.replace(/\s+/g, ' ').trim())
+      .find(Boolean) || ''
+
+  const findText = (node, depth) => {
+    if (depth > 16 || !node || typeof node !== 'object') return ''
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = findText(item, depth + 1)
+        if (hit) return hit
+      }
+      return ''
+    }
+    if (node.type === 'text' && typeof node.text === 'string') {
+      const line = firstLine(node.text)
+      if (line) return line
+    }
+    if (Array.isArray(node.children)) {
+      const hit = findText(node.children, depth + 1)
+      if (hit) return hit
+    }
+    if (SECTION_TYPES.has(node.type) && Array.isArray(node.items)) {
+      for (const item of node.items) {
+        const hit = findText(item?.children, depth + 1)
+        if (hit) return hit
+      }
+    }
+    return ''
+  }
+
+  const findSecondary = (node, depth) => {
+    if (depth > 16 || !node || typeof node !== 'object') return ''
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = findSecondary(item, depth + 1)
+        if (hit) return hit
+      }
+      return ''
+    }
+    if ((node.type === 'callout' || node.type === 'badge') && typeof node.text === 'string') {
+      const line = firstLine(node.text)
+      if (line) return line
+    }
+    if (node.type === 'metric' && typeof node.label === 'string') {
+      const line = firstLine(node.label)
+      if (line) return line
+    }
+    if (node.type === 'list' && Array.isArray(node.items)) {
+      for (const item of node.items) {
+        const line = firstLine(item?.title)
+        if (line) return line
+      }
+    }
+    if (SECTION_TYPES.has(node.type) && Array.isArray(node.items)) {
+      for (const item of node.items) {
+        const line = firstLine(item?.label)
+        if (line) return line
+      }
+    }
+    if (Array.isArray(node.children)) {
+      const hit = findSecondary(node.children, depth + 1)
+      if (hit) return hit
+    }
+    return ''
+  }
+
+  const candidate = findText(nodes, 0) || findSecondary(nodes, 0)
+  return candidate ? clip(candidate, MAX_TITLE_CHARS) : null
+}
+
 /**
  * Transpile an already-evaluated OpenUI root ElementNode into a strictly valid
  * read-only dsh-Go tool card view (3-pass budget trimmer).
@@ -1960,7 +2078,7 @@ export function transpileOpenuiTree(evaluatedRoot, opts = {}) {
   }
 
   // Fallback title from first non-empty text if no Title component was present.
-  const title = state.title || null
+  const title = state.title || extractFallbackTitle(rootChildren)
 
   const actionHintNode = hasActions
     ? { type: 'text', text: isZh ? ACTION_HINT_ZH : ACTION_HINT_EN, tone: 'muted', style: { size: 'caption' } }
@@ -2007,20 +2125,24 @@ export function transpileOpenuiTree(evaluatedRoot, opts = {}) {
   const maxBodyChildren = Math.max(1, TARGET_MAX_CHILDREN - suffix.length)
   const rawBody = view.children.filter((c) => !actionHintNode || c?.text !== actionHintNode.text)
 
-  for (const level of [0, 1, 2, 3]) {
-    const shrunkBody = rawBody
+  const maxKeep = Math.min(rawBody.length, maxBodyChildren)
+  const shrunkByLevel = [0, 1, 2, 3].map((level) =>
+    rawBody
+      .slice(0, maxKeep)
       .map((c) => (level === 0 ? c : shrinkNodePass(c, level)))
-      .map((c) => enforceChildrenAndDepth(c, 2))
-      .filter(Boolean)
-    if (shrunkBody.length === 0) continue
+      .map((c) => enforceChildrenAndDepth(c, 2)),
+  )
 
-    const startKeep = Math.min(shrunkBody.length, maxBodyChildren)
-    for (let keep = startKeep; keep >= 1; keep--) {
+  for (let keep = maxKeep; keep >= 1; keep--) {
+    for (let li = 0; li < shrunkByLevel.length; li++) {
+      const shrunkBody = shrunkByLevel[li].slice(0, keep).filter(Boolean)
+      if (shrunkBody.length === 0) continue
+
       const candidate = toLosslessJson({
         v: 2,
         type: 'stack',
         ...(title ? { title } : {}),
-        children: [...shrunkBody.slice(0, keep), ...suffix],
+        children: [...shrunkBody, ...suffix],
       })
       if (candidate && withinToolCardTarget(candidate)) {
         return candidate
