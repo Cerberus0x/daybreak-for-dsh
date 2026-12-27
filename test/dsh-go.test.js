@@ -1735,6 +1735,18 @@ test('Consumer-grade bilingual UX copy hygiene across ALL new dsh-Go zh & en str
       }
       const noSel = await rev.actions.confirm_delete({ sessionId: 's' }, { locale, value: { confirmed: true } })
       if (noSel.toast) bucket.push(noSel.toast)
+      // Also audit the double-tap in-progress delete toast
+      let holdDeleteResolve = null
+      const origDelete = nextDeleteRes
+      await rev.actions.select_session({ sessionId: 's' }, { locale, value: { threadId: 't1', scopeKey: 'ws_1111111111111111' } })
+      nextDeleteRes = new Promise((r) => { holdDeleteResolve = () => r({ ok: true }) })
+      const firstInFlight = await rev.actions.confirm_delete({ sessionId: 's' }, { locale, value: { confirmed: true } })
+      const firstPromise = firstInFlight.result(new AbortController().signal)
+      const dupTap = await rev.actions.confirm_delete({ sessionId: 's' }, { locale, value: { confirmed: true } })
+      if (dupTap && dupTap.toast) bucket.push(dupTap.toast)
+      holdDeleteResolve()
+      await firstPromise
+      nextDeleteRes = origDelete
       for (const delRes of [{ ok: true }, { ok: false, incomplete: true }, { ok: false, incomplete: false, error: 'delete_failed' }]) {
         nextDeleteRes = delRes
         await rev.actions.select_session({ sessionId: 's' }, { locale, value: { threadId: 't1', scopeKey: 'ws_1111111111111111' } })
@@ -3321,6 +3333,386 @@ test('F2 (P1-11): runDeleteMemorySession commits zero persisted mutations on upf
     const afterRetryData = await companionApi.getReverieData('sess-f2-viewer')
     assert.equal(afterRetryData.totalSessions, 0)
     assert.equal(afterRetryData.sessions.length, 0)
+  } finally {
+    await host.disposeAsync()
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevPy === undefined) delete process.env.DAYBREAK_PYTHON
+    else process.env.DAYBREAK_PYTHON = prevPy
+  }
+})
+
+test('F1 concurrency & lifecycle: out-of-order filter, in-flight data push vs typing, stale query reset across 1->0->1, double-tap confirm_delete guard, and type/surrogate boundaries', async () => {
+  // 1. Edge cases: non-number totalSessions (e.g. boolean true) must NOT falsely report hasAnySessions: true
+  assert.equal(
+    getReverieViewState({ available: true, overview: {}, totalSessions: true, sessions: [], recentItems: [] }, 'en-US').hasAnySessions,
+    false,
+  )
+  assert.equal(
+    getReverieViewState({ available: true, overview: {}, totalSessions: -1, sessions: [], recentItems: [] }, 'en-US').hasAnySessions,
+    false,
+  )
+
+  let currentSessions = [
+    {
+      threadId: 'thr-race-alpha',
+      scopeKey: 'ws_1111111111111111',
+      title: 'Alpha architecture',
+      subtitle: 'Alpha notes',
+      detail: 'Alpha architecture\nAlpha notes',
+    },
+    {
+      threadId: 'thr-race-beta',
+      scopeKey: 'ws_1111111111111111',
+      title: 'Beta launch',
+      subtitle: 'Beta notes',
+      detail: 'Beta launch\nBeta notes',
+    },
+  ]
+  const listeners = new Set()
+  const notifyAll = () => {
+    for (const fn of listeners) fn(null)
+  }
+
+  let gateForQuery = null
+  let gateRelease = null
+  let deleteCalls = 0
+  let deleteGate = null
+  let lastSeenQuery = ''
+
+  const host = createMockCordisHost({ withDshGo: true })
+  try {
+    registerDshGo(host.ctx, {
+      companionApi: {
+        subscribe(fn) {
+          listeners.add(fn)
+          return () => listeners.delete(fn)
+        },
+        getCompanionData: async () => ({ sessionBoard: { assets: {} }, projectBoard: null }),
+        getReverieData: async (_sid, { query = '', selectedThreadId = '' } = {}) => {
+          lastSeenQuery = String(query || '')
+          if (gateForQuery !== null && query === gateForQuery) {
+            const p = new Promise((r) => { gateRelease = r })
+            gateForQuery = null
+            await p
+          }
+          const q = String(query || '').trim().toLowerCase()
+          const filtered = q
+            ? currentSessions.filter((s) => `${s.title}\n${s.detail}\n${s.threadId}`.toLowerCase().includes(q))
+            : currentSessions.slice()
+          const selectedSession = selectedThreadId
+            ? filtered.find((s) => s.threadId === selectedThreadId) || null
+            : null
+          return {
+            available: true,
+            overview: {},
+            crossProjectItems: [],
+            query: String(query || ''),
+            totalSessions: currentSessions.length,
+            sessions: filtered,
+            selectedSession,
+            recentCount: 0,
+            recentItems: [],
+          }
+        },
+        getSettingsFormData: async () => ({ form: {}, extractModelOptions: [], consolidateModelOptions: [] }),
+        saveSettingsPatch: () => ({ ok: true }),
+        appendQuickNote: async () => ({ ok: true }),
+        consolidateReverie: async () => ({ ok: true }),
+        deleteReverieSession: async (_sid, { threadId }) => {
+          deleteCalls += 1
+          if (deleteGate) {
+            const g = deleteGate
+            deleteGate = null
+            await g
+          }
+          currentSessions = currentSessions.filter((s) => s.threadId !== threadId)
+          notifyAll()
+          return { ok: true, incomplete: false }
+        },
+        dismissUpgradeConfirm: () => ({ ok: true }),
+      },
+    })
+
+    const panel = host.panels.get('reverie')
+    const scope = { sessionId: 'sess-f1-race' }
+    const frames = []
+    const cancelData = panel.data(scope, (d) => frames.push(d), { locale: 'en-US' })
+    try {
+      assert.equal(await waitFor(() => frames.length === 1), true)
+      assert.equal(frames[0].sessionList.length, 2)
+
+      // 2. Out-of-order actions.filter: slow 'alpha' resolves AFTER fast 'zzz' -> returns no-op { patch: {} }
+      await panel.actions.select_session(scope, {
+        locale: 'en-US',
+        value: { threadId: 'thr-race-alpha', scopeKey: 'ws_1111111111111111' },
+      })
+      gateForQuery = 'alpha'
+      const slowFilterPromise = panel.actions.filter(scope, { locale: 'en-US', value: 'alpha' })
+      await new Promise((r) => setTimeout(r, 10))
+      const fastZeroRes = await panel.actions.filter(scope, { locale: 'en-US', value: 'zzz' })
+      assert.deepEqual(fastZeroRes.patch.sessionList, [])
+      assert.equal(fastZeroRes.patch.selectedTitle, 'No matching memories')
+      gateRelease()
+      const staleSlowRes = await slowFilterPromise
+      assert.deepEqual(staleSlowRes, { patch: {} }, 'superseded out-of-order filter must return no-op { patch: {} }')
+
+      // 3. In-flight reverie.data push() racing with actions.filter -> MUST NOT emit stale query/list; re-fetches with latest query
+      gateForQuery = 'zzz'
+      notifyAll() // triggers debounced push() for current query 'zzz'
+      assert.equal(await waitFor(() => typeof gateRelease === 'function'), true)
+      const releaseStalePush = gateRelease
+      gateRelease = null
+      const framesBeforeRace = frames.length
+      // User clears filter while background push for 'zzz' is still in flight
+      const clearRes = await panel.actions.filter(scope, { locale: 'en-US', value: '' })
+      assert.equal(clearRes.patch.sessionList.length, 2)
+      releaseStalePush()
+      // Next emitted frame MUST be the re-fetched frame for query '', NEVER stale query 'zzz'!
+      assert.equal(await waitFor(() => frames.length > framesBeforeRace), true)
+      const latestFrame = frames[frames.length - 1]
+      assert.equal(latestFrame.query, '', 'in-flight background push must not clobber active filter query with stale draft')
+      assert.equal(latestFrame.sessionList.length, 2)
+
+      // 4. Emoji surrogate boundary at 80 codepoints in actions.filter
+      const longEmojiQuery = 'a'.repeat(79) + '🚀' + 'tail'
+      await panel.actions.filter(scope, { locale: 'en-US', value: longEmojiQuery })
+      assert.equal(Array.from(lastSeenQuery).length, 80)
+      assert.equal(lastSeenQuery.endsWith('🚀'), true, '80-codepoint filter slice must not split UTF-16 surrogate pairs')
+      await panel.actions.filter(scope, { locale: 'en-US', value: '' })
+
+      // 5. Rapid double-tap on confirm_delete while delete #1 is in flight blocks duplicate deleteReverieSession
+      await panel.actions.select_session(scope, {
+        locale: 'en-US',
+        value: { threadId: 'thr-race-beta', scopeKey: 'ws_1111111111111111' },
+      })
+      let releaseDelete = null
+      deleteGate = new Promise((r) => { releaseDelete = r })
+      const del1 = await panel.actions.confirm_delete(scope, { locale: 'en-US', value: { confirmed: true } })
+      const del1Promise = del1.result(new AbortController().signal)
+      assert.equal(await waitFor(() => deleteCalls === 1), true)
+      const del2 = await panel.actions.confirm_delete(scope, { locale: 'en-US', value: { confirmed: true } })
+      assert.equal(del2.pending, undefined, 'concurrent double-tap while delete is in flight must not start second deferred delete')
+      assert.equal(del2.toast, 'Deletion already in progress')
+      assert.equal(deleteCalls, 1)
+      releaseDelete()
+      await del1Promise
+      assert.equal(currentSessions.length, 1)
+
+      // 6. Stale ui.query across totalSessions 1 -> 0 -> 1:
+      // Filter 'alpha', delete the last session ('thr-race-alpha') -> totalSessions becomes 0 -> ui.query clears!
+      // Later consolidate a brand-new non-matching session ('Gamma') -> appears immediately without stale 'alpha' trap!
+      await panel.actions.filter(scope, { locale: 'en-US', value: 'alpha' })
+      await panel.actions.select_session(scope, {
+        locale: 'en-US',
+        value: { threadId: 'thr-race-alpha', scopeKey: 'ws_1111111111111111' },
+      })
+      const framesBeforeLastDel = frames.length
+      const delLast = await panel.actions.confirm_delete(scope, { locale: 'en-US', value: { confirmed: true } })
+      const delLastEffs = await delLast.result(new AbortController().signal)
+      const delLastPatch = delLastEffs.find((e) => e && e.type === 'patch')
+      assert.equal(delLastPatch.data.query, '', 'deleting last session clears stale query when totalSessions drops to 0')
+      assert.equal(await waitFor(() => frames.length > framesBeforeLastDel && host.refreshes.filter((r) => r.panelId === 'reverie').length >= 1), true)
+
+      const refreshesBeforeNew = host.refreshes.filter((r) => r.panelId === 'reverie').length
+      const framesBeforeNew = frames.length
+      currentSessions = [
+        {
+          threadId: 'thr-race-gamma',
+          scopeKey: 'ws_1111111111111111',
+          title: 'Gamma fresh memory',
+          subtitle: 'Does not contain old alpha filter',
+          detail: 'Gamma fresh memory\nDoes not contain old alpha filter',
+        },
+      ]
+      notifyAll()
+      assert.equal(await waitFor(() => frames.length > framesBeforeNew && host.refreshes.filter((r) => r.panelId === 'reverie').length > refreshesBeforeNew), true)
+      const afterNewFrame = frames[frames.length - 1]
+      assert.equal(afterNewFrame.query, '', 'stale query must stay cleared when totalSessions grows from 0 -> 1')
+      assert.equal(afterNewFrame.sessionList.length, 1, 'new non-matching session must be immediately visible')
+      assert.equal(afterNewFrame.sessionList[0].action.args.threadId, 'thr-race-gamma')
+    } finally {
+      cancelData()
+    }
+  } finally {
+    host.dispose()
+  }
+})
+
+test('F2 multi-scope partial worker crash (scopeA crash + scopeB ok, and scopeA ok + scopeB crash) enqueues durable delete_scope retry and resolves cleanly', async () => {
+  const prevHome = process.env.DSH_HOME
+  const prevPy = process.env.DAYBREAK_PYTHON
+  const dshHome = makeTempDir('ic-dshgo-f2-multi-')
+  const wsDirA = makeTempDir('ic-dshgo-f2-wsa-')
+  const wsDirB = makeTempDir('ic-dshgo-f2-wsb-')
+  const binDir = makeTempDir('ic-dshgo-f2-multibin-')
+  process.env.DSH_HOME = dshHome
+
+  const realPython = resolvePythonBinary('python3')
+  const failCountPath = join(binDir, 'fail-on-call.txt')
+  const proxyPyPath = join(binDir, 'fail-nth-proxy.py')
+  const fakePyPath = join(binDir, 'fail-nth-write-python.sh')
+  const shellQuote = (p) => `'${String(p).replace(/'/g, "'\\''")}'`
+  writeFileSync(
+    proxyPyPath,
+    [
+      'import json, os, subprocess, sys, threading',
+      `fail_file = ${JSON.stringify(failCountPath)}`,
+      `real_py = ${JSON.stringify(realPython)}`,
+      'args = sys.argv[1:]',
+      'proc = subprocess.Popen([real_py, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr)',
+      'def pump_out():',
+      '    while True:',
+      '        line = proc.stdout.readline()',
+      '        if not line:',
+      '            break',
+      '        sys.stdout.buffer.write(line)',
+      '        sys.stdout.buffer.flush()',
+      't = threading.Thread(target=pump_out, daemon=True)',
+      't.start()',
+      'for raw in sys.stdin.buffer:',
+      '    try:',
+      '        msg = json.loads(raw.decode("utf-8"))',
+      '    except Exception:',
+      '        msg = {}',
+      '    if msg.get("method") == "delete_session" and os.path.exists(fail_file):',
+      '        try:',
+      '            n = int(open(fail_file, "r", encoding="utf-8").read().strip() or "0")',
+      '        except Exception:',
+      '            n = 0',
+      '        if n == 1:',
+      '            try:',
+      '                os.remove(fail_file)',
+      '            except OSError:',
+      '                pass',
+      '            proc.kill()',
+      '            proc.wait()',
+      '            sys.exit(1)',
+      '        elif n > 1:',
+      '            open(fail_file, "w", encoding="utf-8").write(str(n - 1))',
+      '    proc.stdin.write(raw)',
+      '    proc.stdin.flush()',
+      'proc.stdin.close()',
+      't.join(timeout=5)',
+      'sys.exit(proc.wait())',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  writeFileSync(
+    fakePyPath,
+    [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *"--role write"*)',
+      `    exec ${shellQuote(realPython)} -u ${shellQuote(proxyPyPath)} "$@"`,
+      '    ;;',
+      'esac',
+      `exec ${shellQuote(realPython)} "$@"`,
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  chmodSync(fakePyPath, 0o755)
+  process.env.DAYBREAK_PYTHON = fakePyPath
+
+  const scopeA = scopeKeyForWorkspacePath(wsDirA)
+  const scopeB = scopeKeyForWorkspacePath(wsDirB)
+  const nextRootDir = join(dshHome, 'storages', 'immersive-companion', 'memory', 'next')
+  const writeSidecar = (scopeKey, tid, title) => {
+    const dir = join(nextRootDir, 'scopes', scopeKey, 'memories_v2', 'rollout_summaries')
+    mkdirSync(dir, { recursive: true })
+    const fp = join(dir, `${tid}.md`)
+    writeFileSync(fp, `thread_id: ${tid}\nupdated_at: 2026-12-27T10:00:00Z\n---\n# ${title}\nDetail for ${tid}\n`, 'utf8')
+    return fp
+  }
+
+  const tid1 = 'thr-f2-multi-a-crash'
+  const tid2 = 'thr-f2-multi-b-crash'
+  const sc1A = writeSidecar(scopeA, tid1, 'Multi Crash A1')
+  const sc1B = writeSidecar(scopeB, tid1, 'Multi Crash B1')
+  const sc2A = writeSidecar(scopeA, tid2, 'Multi Crash A2')
+  const sc2B = writeSidecar(scopeB, tid2, 'Multi Crash B2')
+
+  const seed = createReverieRecent({ nextRootDir })
+  // Null/empty guard check on peekRecentTextsForSession / deleteRecentForSession
+  assert.deepEqual(seed.peekRecentTextsForSession(null), [])
+  assert.deepEqual(seed.peekRecentTextsForSession(''), [])
+  assert.deepEqual(seed.deleteRecentForSession(''), { deletedTurns: 0, extraTexts: [] })
+
+  seed.upsertScope({ scopeKey: scopeA, kind: 'workspace', rootPath: wsDirA, displayName: 'WS A' })
+  seed.upsertScope({ scopeKey: scopeB, kind: 'workspace', rootPath: wsDirB, displayName: 'WS B' })
+  for (const tid of [tid1, tid2]) {
+    seed.recordSessionScope(tid, scopeA, { kind: 'workspace', rootPath: wsDirA })
+    seed.recordSessionScope(tid, scopeB, { kind: 'workspace', rootPath: wsDirB })
+    seed.captureHumanMessage({ scopeKey: scopeA, sessionId: tid, text: `Recent text for ${tid}` })
+  }
+  seed.addPreV030ThreadIds([tid1])
+  seed.close()
+
+  const host = createMockCordisHost({ withDshGo: true, workspace: { id: 'ws-a', title: 'WS A', path: wsDirA } })
+  try {
+    const companionApi = registerLedger(host.ctx)
+
+    // Case A: 1st delete_session (scopeA) crashes with exit 1; 2nd (scopeB) respawns immediately (backoff=0) and succeeds!
+    writeFileSync(failCountPath, '1', 'utf8')
+    const res1 = await companionApi.deleteReverieSession('', { scopeKey: scopeA, threadId: tid1 })
+    assert.equal(res1.ok, false)
+    assert.equal(res1.incomplete, true, 'partial multi-scope delete (scopeA crash, scopeB ok) must report incomplete: true')
+    assert.equal(existsSync(sc1B), false, 'scopeB sidecar must be removed')
+    assert.equal(existsSync(sc1A), true, 'scopeA sidecar remains until background retry runs')
+
+    const chk1 = createReverieRecent({ nextRootDir })
+    try {
+      assert.equal(chk1.isDenied(tid1, 'session'), true, 'target is denied once scopeB succeeded')
+      assert.deepEqual(chk1.peekRecentTextsForSession(tid1), [], 'recent turns deleted once scopeB succeeded')
+      assert.equal(chk1.getMeta('legacy_root_tainted', ''), '1', 'legacy_root_tainted must stay 1 while scopeA delete_scope is still pending')
+      const pending1 = chk1.listPendingDeletePropagations()
+      const rowA = pending1.find((p) => p.scopeKey === scopeA && p.sourceThreadId === tid1)
+      assert.ok(rowA, `expected pending delete_scope row for (${scopeA}, ${tid1}), got ${JSON.stringify(pending1)}`)
+      assert.equal(rowA.stage, 'delete_scope')
+    } finally {
+      chk1.close()
+    }
+
+    // Background retry (via consolidateReverie -> retryPendingDeletePropagations) MUST delete scopeA cleanly & clear legacy_root_tainted!
+    await companionApi.consolidateReverie('', { scopeKey: scopeA })
+    assert.equal(existsSync(sc1A), false, 'background delete_scope retry must remove scopeA sidecar')
+    const chk1After = createReverieRecent({ nextRootDir })
+    try {
+      const stillPending = chk1After.listPendingDeletePropagations().filter((p) => p.sourceThreadId === tid1)
+      assert.equal(stillPending.length, 0, 'delete_scope pending row must resolve to done after retry')
+      assert.equal(chk1After.getMeta('legacy_root_tainted', ''), '0', 'legacy_root_tainted must clear to 0 once all scopes finish')
+    } finally {
+      chk1After.close()
+    }
+
+    // Case B: 1st delete_session (scopeA) succeeds; 2nd (scopeB) crashes with exit 1!
+    writeFileSync(failCountPath, '2', 'utf8')
+    const res2 = await companionApi.deleteReverieSession('', { scopeKey: scopeA, threadId: tid2 })
+    assert.equal(res2.ok, false)
+    assert.equal(res2.incomplete, true, 'partial multi-scope delete (scopeA ok, scopeB crash) must report incomplete: true')
+    assert.equal(existsSync(sc2A), false, 'scopeA sidecar must be removed')
+    assert.equal(existsSync(sc2B), true, 'scopeB sidecar remains until background retry runs')
+
+    const chk2 = createReverieRecent({ nextRootDir })
+    try {
+      const pending2 = chk2.listPendingDeletePropagations()
+      const rowB = pending2.find((p) => p.scopeKey === scopeB && p.sourceThreadId === tid2)
+      assert.ok(rowB, `expected pending delete_scope row for (${scopeB}, ${tid2}), got ${JSON.stringify(pending2)}`)
+      assert.equal(rowB.stage, 'delete_scope')
+    } finally {
+      chk2.close()
+    }
+
+    await companionApi.consolidateReverie('', { scopeKey: scopeB })
+    assert.equal(existsSync(sc2B), false, 'background delete_scope retry must remove scopeB sidecar')
+    const chk2After = createReverieRecent({ nextRootDir })
+    try {
+      assert.equal(chk2After.listPendingDeletePropagations().filter((p) => p.sourceThreadId === tid2).length, 0)
+    } finally {
+      chk2After.close()
+    }
   } finally {
     await host.disposeAsync()
     if (prevHome === undefined) delete process.env.DSH_HOME

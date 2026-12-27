@@ -812,7 +812,7 @@ export function getReverieViewState(reverieData, locale) {
   const isEn = isEnglishLocale(locale)
   const proj = projectReverieOverview(reverieData, isEn)
   const sessions = projectReverieSessions(reverieData, isEn)
-  const rawTotal = Number(reverieData?.totalSessions)
+  const rawTotal = typeof reverieData?.totalSessions === 'number' ? reverieData.totalSessions : Number.NaN
   const totalSessions = Number.isFinite(rawTotal) && rawTotal >= 0
     ? Math.max(Math.trunc(rawTotal), sessions.length)
     : sessions.length

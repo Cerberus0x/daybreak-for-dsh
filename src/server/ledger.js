@@ -1489,6 +1489,7 @@ export function registerLedger(ctx, hooks = {}) {
           (r) =>
             r.targetSessionId === sessionId ||
             r.sourceThreadId === sessionId ||
+            r.stage === 'delete_scope' ||
             r.stage === 'unresolved_scope' ||
             r.stage === 'unresolved_l2_scope',
         )
@@ -1497,10 +1498,77 @@ export function registerLedger(ctx, hooks = {}) {
 
     retryPendingInFlight = true
     let retried = 0
+    let resolvedDeleteScope = false
     const rebuiltAnyScopes = new Set()
     const deniedSet = new Set(reverieRecent.listDeniedIds('session'))
     try {
       for (const r of rows) {
+        if (r.stage === 'delete_scope') {
+          const delScope = r.sourceScopeKey || r.scopeKey
+          const delSid = r.sourceThreadId || r.targetSessionId
+          if (!isValidScopeKey(delScope) || !delSid) continue
+          retried += 1
+          const isPreV030Retry = reverieRecent.getPreV030ThreadIds().includes(delSid)
+          const retryExtraTexts =
+            r.fingerprint && Array.isArray(r.fingerprint.extraTexts) ? r.fingerprint.extraTexts : []
+          try {
+            const delRes = await mempipe.deleteSession({
+              scopeKey: delScope,
+              threadId: delSid,
+              isPreV030: isPreV030Retry,
+              extraTexts: retryExtraTexts,
+            })
+            invalidateLegacyUnassignedCache()
+            const freshLin = Array.isArray(delRes && delRes.lineage) ? delRes.lineage.slice() : []
+            if (freshLin.length === 0 && delRes && Number.isInteger(delRes.clean_epoch)) {
+              freshLin.push({ thread_id: delSid, first_pub_epoch: 1, removed_pub_epoch: delRes.clean_epoch })
+            }
+            const effLineage = freshLin.length > 0 ? freshLin : Array.isArray(r.lineage) ? r.lineage : []
+            const delFp = delRes && delRes.fingerprint && typeof delRes.fingerprint === 'object' ? delRes.fingerprint : null
+            const delFpHasData =
+              delFp &&
+              ((Array.isArray(delFp.terms) && delFp.terms.length > 0) ||
+                (Array.isArray(delFp.strong_terms) && delFp.strong_terms.length > 0) ||
+                (Array.isArray(delFp.sidecars) && delFp.sidecars.length > 0))
+            const effFingerprint = delFpHasData ? delFp : (r.fingerprint || delFp || null)
+            const bfs = await runDeletePropagationBfs({
+              initialItems: [{
+                sourceScopeKey: delScope,
+                sourceId: delSid,
+                lineage: effLineage,
+                fingerprint: effFingerprint,
+              }],
+              rootDeniedId: delSid,
+              deniedSet: new Set([delSid, ...deniedSet]),
+            })
+            for (const rs of bfs.rebuiltRecipientScopes || []) rebuiltAnyScopes.add(rs)
+            if (delRes && delRes.ok !== false && bfs.ok) {
+              reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
+              resolvedDeleteScope = true
+              if (
+                Number.isInteger(delRes.remaining_active) &&
+                delRes.remaining_active > 0 &&
+                delScope !== '_legacy_unassigned'
+              ) {
+                rebuiltAnyScopes.add(delScope)
+              }
+              if (isPreV030Retry && delRes.legacy_purge && delRes.legacy_purge.ok) {
+                const stillPendingForSid = reverieRecent
+                  .listPendingDeletePropagations()
+                  .some((p) => p.stage === 'delete_scope' && p.sourceThreadId === delSid)
+                if (!stillPendingForSid) {
+                  reverieRecent.setMeta('legacy_root_tainted', '0')
+                }
+              }
+            } else if (isPreV030Retry && delRes && delRes.legacy_purge && !delRes.legacy_purge.ok) {
+              reverieRecent.setMeta('legacy_root_tainted', '1')
+            }
+          } catch {
+            /* keep pending for subsequent retry */
+          }
+          continue
+        }
+
         if (r.stage === 'unresolved_scope' || r.stage === 'unresolved_l2_scope') {
           const tgtSid = r.targetSessionId || r.sourceThreadId
           const scopes = await resolveRecipientScopeKeysAsync(tgtSid, r.targetScopeKey ? [r.targetScopeKey] : [])
@@ -1665,11 +1733,12 @@ export function registerLedger(ctx, hooks = {}) {
           if (bHandle && typeof bHandle.close === 'function') await bHandle.close().catch(() => {})
         }
       }
-      if (rebuiltAnyScopes.size > 0) {
+      if (rebuiltAnyScopes.size > 0 || resolvedDeleteScope) {
         for (const rs of rebuiltAnyScopes) {
           void mempipe.triggerConsolidate({ scopeKey: rs })
         }
         buildCrossProjectProfileForHost({ persist: true })
+        if (resolvedDeleteScope) notifyCompanionChange(null)
       }
       return { ok: true, retried, remaining: reverieRecent.listPendingDeletePropagations().length }
     } finally {
@@ -4551,6 +4620,9 @@ export function registerLedger(ctx, hooks = {}) {
     let overallOk = true
     let completedAnyScope = false
     let upfrontFailureCode = null
+    let anyLegacyPurgeSucceeded = false
+    let anyLegacyPurgeFailed = false
+    const failedDeleteScopes = []
     const incompleteReasons = []
     const removedSidecars = []
     const allTainted = new Set()
@@ -4571,6 +4643,12 @@ export function registerLedger(ctx, hooks = {}) {
         const code = safeErrorCode(err, 'delete_failed')
         overallOk = false
         incompleteReasons.push(code)
+        failedDeleteScopes.push({
+          scopeKey: skey,
+          error: code,
+          lineage: [],
+          fingerprint: { extraTexts },
+        })
         if (!completedAnyScope && removedSidecars.length === 0 && allTainted.size === 0 && reextracted.length === 0) {
           if (!upfrontFailureCode) upfrontFailureCode = code
           if (code === 'python-missing' || code === 'mempipe-unavailable') break
@@ -4585,20 +4663,42 @@ export function registerLedger(ctx, hooks = {}) {
       if (delRes && delRes.legacy_purge !== undefined && delRes.legacy_purge !== null) {
         lastLegacyPurge = delRes.legacy_purge
       }
-      if (!delRes || delRes.ok === false) {
-        overallOk = false
-        if (delRes && delRes.sidecar_errors) incompleteReasons.push('sidecar_unlink_failed')
-        if (delRes && delRes.index_error) incompleteReasons.push(String(delRes.index_error))
-        if (delRes && delRes.legacy_purge && !delRes.legacy_purge.ok) incompleteReasons.push('legacy_purge_failed')
-      }
-      if (isPreV030 && delRes && delRes.legacy_purge && delRes.legacy_purge.ok) {
-        reverieRecent.setMeta('legacy_root_tainted', '0')
-      }
 
       // Build lineage list reflecting any newly computed clean epoch.
       const rootLineage = Array.isArray(delRes && delRes.lineage) ? delRes.lineage.slice() : []
       if (rootLineage.length === 0 && delRes && Number.isInteger(delRes.clean_epoch)) {
         rootLineage.push({ thread_id: targetSid, first_pub_epoch: 1, removed_pub_epoch: delRes.clean_epoch })
+      }
+
+      if (!delRes || delRes.ok === false) {
+        overallOk = false
+        let scopeErr = 'delete_incomplete'
+        if (delRes && delRes.sidecar_errors) {
+          incompleteReasons.push('sidecar_unlink_failed')
+          scopeErr = 'sidecar_unlink_failed'
+        }
+        if (delRes && delRes.index_error) {
+          incompleteReasons.push(String(delRes.index_error))
+          scopeErr = String(delRes.index_error)
+        }
+        if (delRes && delRes.legacy_purge && !delRes.legacy_purge.ok) {
+          incompleteReasons.push('legacy_purge_failed')
+          scopeErr = 'legacy_purge_failed'
+        }
+        failedDeleteScopes.push({
+          scopeKey: skey,
+          error: scopeErr,
+          lineage: rootLineage,
+          fingerprint: Object.assign({}, (delRes && delRes.fingerprint) || {}, { extraTexts }),
+        })
+      }
+      if (isPreV030 && delRes && delRes.legacy_purge) {
+        if (delRes.legacy_purge.ok) {
+          anyLegacyPurgeSucceeded = true
+        } else {
+          anyLegacyPurgeFailed = true
+          reverieRecent.setMeta('legacy_root_tainted', '1')
+        }
       }
 
       // RV-015 + PR2-2: cross-scope persistent multi-hop BFS work-queue strictly targeting each recipient's own DB.
@@ -4654,6 +4754,30 @@ export function registerLedger(ctx, hooks = {}) {
           reextracted,
           legacyPurge: lastLegacyPurge,
         },
+      }
+    }
+
+    // At least one scope succeeded: durably enqueue any failed scopes for automatic background retry so
+    // `incomplete: true` never leaves orphaned sidecars/DB rows hidden behind `denied_targets`.
+    for (const failed of failedDeleteScopes) {
+      reverieRecent.enqueueDeletePropagation({
+        scopeKey: failed.scopeKey,
+        sourceThreadId: targetSid,
+        sourceScopeKey: failed.scopeKey,
+        targetScopeKey: failed.scopeKey,
+        targetSessionId: targetSid,
+        originSourceId: targetSid,
+        stage: 'delete_scope',
+        lineage: failed.lineage,
+        fingerprint: failed.fingerprint,
+        lastError: failed.error,
+      })
+    }
+    if (isPreV030) {
+      if (anyLegacyPurgeSucceeded && !anyLegacyPurgeFailed && failedDeleteScopes.length === 0) {
+        reverieRecent.setMeta('legacy_root_tainted', '0')
+      } else if (anyLegacyPurgeFailed || failedDeleteScopes.length > 0) {
+        reverieRecent.setMeta('legacy_root_tainted', '1')
       }
     }
 

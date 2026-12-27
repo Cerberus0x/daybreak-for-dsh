@@ -1065,6 +1065,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     const incomingRanges = unionSeqRangesJs(Array.isArray(excludeRanges) ? excludeRanges : [], [])
     const incomingLineage = Array.isArray(lineage) ? lineage : []
     const stageRank = (st) => {
+      if (st === 'delete_scope') return 5
       if (st === 'unresolved_scope' || st === 'unresolved_l2_scope') return 4
       if (st === 'quarantine') return 3
       if (st === 'propagate') return 2
@@ -1108,8 +1109,19 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
         if (!linMap.has(lk)) linMap.set(lk, lr)
       }
       effLineage = Array.from(linMap.values())
-      if (Object.keys(effFingerprint).length === 0 && prevFp && typeof prevFp === 'object') {
-        effFingerprint = prevFp
+      if (prevFp && typeof prevFp === 'object') {
+        if (Object.keys(effFingerprint).length === 0) {
+          effFingerprint = prevFp
+        } else {
+          const mergedFp = Object.assign({}, prevFp, effFingerprint)
+          for (const arrKey of ['terms', 'strong_terms', 'sidecars', 'extraTexts']) {
+            const curArr = Array.isArray(effFingerprint[arrKey]) ? effFingerprint[arrKey] : []
+            const oldArr = Array.isArray(prevFp[arrKey]) ? prevFp[arrKey] : []
+            if (curArr.length === 0 && oldArr.length > 0) mergedFp[arrKey] = oldArr
+            else if (curArr.length > 0 && oldArr.length > 0) mergedFp[arrKey] = Array.from(new Set([...oldArr, ...curArr]))
+          }
+          effFingerprint = mergedFp
+        }
       }
       if (stageRank(String(existing.stage || 'propagate')) > stageRank(effStage)) {
         effStage = String(existing.stage)
@@ -1627,14 +1639,16 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
 
   function peekRecentTextsForSession(sessionId) {
     const conn = ensureDb()
-    if (!conn) return []
+    if (!conn || sessionId === null || sessionId === undefined || String(sessionId).trim() === '') return []
     const rows = conn.prepare('SELECT user_text FROM recent_turns WHERE session_id = ?').all(String(sessionId))
     return rows.map((r) => String(r.user_text || ''))
   }
 
   function deleteRecentForSession(sessionId) {
     const conn = ensureDb()
-    if (!conn) return { deletedTurns: 0, extraTexts: [] }
+    if (!conn || sessionId === null || sessionId === undefined || String(sessionId).trim() === '') {
+      return { deletedTurns: 0, extraTexts: [] }
+    }
     const extraTexts = peekRecentTextsForSession(sessionId)
     const delTurns = conn.prepare('DELETE FROM recent_turns WHERE session_id = ?').run(String(sessionId))
     conn.prepare('DELETE FROM usage_spool WHERE thread_id = ?').run(String(sessionId))

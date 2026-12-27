@@ -184,10 +184,31 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
         const oldest = reverieUiState.keys().next().value
         if (oldest !== undefined) reverieUiState.delete(oldest)
       }
-      entry = { query: '', selectedThreadId: '', selectedScopeKey: '' }
+      entry = { query: '', selectedThreadId: '', selectedScopeKey: '', seq: 0, deletingThreadId: '' }
       reverieUiState.set(key, entry)
     }
     return entry
+  }
+
+  function syncReverieUiAfterEmptyCheck(ui, raw) {
+    if (
+      raw &&
+      raw.available !== false &&
+      typeof raw.totalSessions === 'number' &&
+      Number.isFinite(raw.totalSessions) &&
+      raw.totalSessions === 0 &&
+      (!Array.isArray(raw.sessions) || raw.sessions.length === 0)
+    ) {
+      const changed = ui.query !== '' || ui.selectedThreadId !== '' || ui.selectedScopeKey !== ''
+      if (changed) {
+        ui.seq += 1
+        ui.query = ''
+        ui.selectedThreadId = ''
+        ui.selectedScopeKey = ''
+      }
+      return changed
+    }
+    return false
   }
 
   ctx.inject(['dshGo'], (sub) => {
@@ -403,6 +424,7 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
             const raw = await companionApi
               .getReverieData(sid, { query: ui.query, selectedThreadId: ui.selectedThreadId })
               .catch(() => ({ available: false, unavailableReason: 'mempipe-unavailable' }))
+            syncReverieUiAfterEmptyCheck(ui, raw)
             return buildReverieView(caps, getReverieViewState(raw, caps?.locale))
           },
           data(scope, emit, caps) {
@@ -422,13 +444,22 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
               inFlight = true
               try {
                 const ui = getReverieUiState(scope)
+                const startSeq = ui.seq
+                const startQuery = ui.query
                 const raw = await companionApi.getReverieData(sid, {
                   query: ui.query,
                   selectedThreadId: ui.selectedThreadId,
                 })
                 if (disposed) return
-                const nextShapeSig = reverieShapeSig(getReverieViewState(raw, caps?.locale))
-                emit(buildReveriePanelData(raw, caps?.locale))
+                // Never emit a stale background frame if the user typed/selected while getReverieData was in flight.
+                if (ui.seq !== startSeq || ui.query !== startQuery) {
+                  queued = true
+                  return
+                }
+                const clearedEmpty = syncReverieUiAfterEmptyCheck(ui, raw)
+                const effectiveRaw = clearedEmpty ? { ...raw, query: '', selectedSession: null } : raw
+                const nextShapeSig = reverieShapeSig(getReverieViewState(effectiveRaw, caps?.locale))
+                emit(buildReveriePanelData(effectiveRaw, caps?.locale))
                 if (prevShapeSig !== null && prevShapeSig !== nextShapeSig) {
                   try { dshGo.refresh('reverie', scope) } catch { /* ignore */ }
                 }
@@ -483,11 +514,15 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                   : rawVal && typeof rawVal === 'object' && typeof rawVal.query === 'string'
                     ? rawVal.query
                     : ''
-              ui.query = nextQuery.slice(0, 80)
+              const reqSeq = ++ui.seq
+              ui.query = Array.from(nextQuery).slice(0, 80).join('')
               const raw = await companionApi.getReverieData(sid, {
                 query: ui.query,
                 selectedThreadId: ui.selectedThreadId,
               })
+              if (ui.seq !== reqSeq) {
+                return { patch: {} }
+              }
               if (!raw || !raw.selectedSession) {
                 ui.selectedThreadId = ''
                 ui.selectedScopeKey = ''
@@ -500,12 +535,16 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
               const val = event && event.value && typeof event.value === 'object' ? event.value : {}
               const threadId = typeof val.threadId === 'string' ? val.threadId.trim() : ''
               const scopeKey = typeof val.scopeKey === 'string' ? val.scopeKey.trim() : ''
+              const reqSeq = ++ui.seq
               ui.selectedThreadId = threadId
               ui.selectedScopeKey = scopeKey
               const raw = await companionApi.getReverieData(sid, {
                 query: ui.query,
                 selectedThreadId: ui.selectedThreadId,
               })
+              if (ui.seq !== reqSeq) {
+                return { patch: {} }
+              }
               if (!raw || !raw.selectedSession) {
                 ui.selectedThreadId = ''
                 ui.selectedScopeKey = ''
@@ -533,6 +572,7 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                   }
                   if (signal && signal.aborted) return []
                   const ui = getReverieUiState(scope)
+                  const readSeq = ui.seq
                   let fresh = null
                   try {
                     fresh = await companionApi.getReverieData(sid, {
@@ -545,8 +585,10 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                   if (signal && signal.aborted) return []
                   const toastEffect = { type: 'toast', text: formatConsolidateToast(res, isEn) }
                   if (!fresh) return [toastEffect]
+                  const patchData = buildReveriePanelData(fresh, event?.locale, { maxBytes: MAX_PATCH_BYTES })
+                  if (ui.seq !== readSeq) delete patchData.query
                   return [
-                    { type: 'patch', data: buildReveriePanelData(fresh, event?.locale, { maxBytes: MAX_PATCH_BYTES }) },
+                    { type: 'patch', data: patchData },
                     toastEffect,
                   ]
                 },
@@ -559,21 +601,27 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
               const ui = getReverieUiState(scope)
               const confirmed = Boolean(event && event.value && event.value.confirmed === true)
               if (!confirmed) {
+                const reqSeq = ++ui.seq
                 ui.selectedThreadId = ''
                 ui.selectedScopeKey = ''
                 const fresh = await companionApi.getReverieData(sid, { query: ui.query, selectedThreadId: '' })
+                if (ui.seq !== reqSeq) return { patch: {} }
                 return { patch: buildReverieSelectionPatch(fresh, event?.locale) }
               }
               if (!ui.selectedThreadId) {
                 return { toast: truncateToastText(isEn ? 'Select a memory item first' : '请先点选一条对话记忆') }
               }
               const targetThreadId = ui.selectedThreadId
+              if (ui.deletingThreadId === targetThreadId) {
+                return { toast: truncateToastText(isEn ? 'Deletion already in progress' : '正在删除这段记忆，请稍候') }
+              }
               const checkRaw = await companionApi
                 .getReverieData(sid, { query: ui.query, selectedThreadId: targetThreadId })
                 .catch(() => null)
               const visibleSessions = Array.isArray(checkRaw?.sessions) ? checkRaw.sessions : []
               const visibleMatch = visibleSessions.find((s) => s && s.threadId === targetThreadId)
               if (!visibleMatch) {
+                ui.seq += 1
                 ui.selectedThreadId = ''
                 ui.selectedScopeKey = ''
                 const clearedRaw = checkRaw ? { ...checkRaw, selectedSession: null } : { selectedSession: null }
@@ -593,6 +641,15 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                 },
                 result: async (signal) => {
                   if (signal && signal.aborted) return []
+                  if (ui.deletingThreadId === targetThreadId) {
+                    return [
+                      {
+                        type: 'toast',
+                        text: truncateToastText(isEn ? 'Deletion already in progress' : '正在删除这段记忆，请稍候'),
+                      },
+                    ]
+                  }
+                  ui.deletingThreadId = targetThreadId
                   // Let atomic deletion + BFS propagation complete cleanly without aborting the Python worker.
                   let res
                   try {
@@ -602,12 +659,16 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                     })
                   } catch {
                     res = { ok: false, incomplete: false, error: 'delete_failed' }
+                  } finally {
+                    if (ui.deletingThreadId === targetThreadId) ui.deletingThreadId = ''
                   }
                   if (res && (res.ok === true || res.incomplete === true) && ui.selectedThreadId === targetThreadId) {
+                    ui.seq += 1
                     ui.selectedThreadId = ''
                     ui.selectedScopeKey = ''
                   }
                   if (signal && signal.aborted) return []
+                  const postSeq = ui.seq
                   let fresh = null
                   try {
                     fresh = await companionApi.getReverieData(sid, {
@@ -625,8 +686,12 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                       : (isEn ? 'Unable to delete memory right now' : '暂时无法删除这段记忆')
                   const toastEffect = { type: 'toast', text: truncateToastText(toastText) }
                   if (!fresh) return [toastEffect]
+                  const clearedEmpty = syncReverieUiAfterEmptyCheck(ui, fresh)
+                  const effectiveFresh = clearedEmpty ? { ...fresh, query: '', selectedSession: null } : fresh
+                  const patchData = buildReveriePanelData(effectiveFresh, event?.locale, { maxBytes: MAX_PATCH_BYTES })
+                  if (ui.seq !== postSeq && !clearedEmpty) delete patchData.query
                   return [
-                    { type: 'patch', data: buildReveriePanelData(fresh, event?.locale, { maxBytes: MAX_PATCH_BYTES }) },
+                    { type: 'patch', data: patchData },
                     toastEffect,
                   ]
                 },
