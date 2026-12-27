@@ -722,15 +722,24 @@ export function buildCompanionView(caps, state = {}) {
 
 function projectReverieSelected(reverieData, isEn) {
   const sel = reverieData?.selectedSession || null
+  const hasQuery = typeof reverieData?.query === 'string' && reverieData.query.trim().length > 0
+  const sessions = Array.isArray(reverieData?.sessions) ? reverieData.sessions : []
+  const noFilterMatches = !sel && hasQuery && sessions.length === 0
   const selectedTitle = sel
     ? truncateCodepoints(sel.title || (isEn ? 'Selected chat' : '已选记忆条目'), 72)
-    : (isEn ? 'Tap a chat above to inspect or remove it' : '点选上方一条对话记忆查看详情或删除')
+    : noFilterMatches
+      ? (isEn ? 'No matching memories' : '没有找到匹配的记忆')
+      : (isEn ? 'Tap a chat above to inspect or remove it' : '点选上方一条对话记忆查看详情或删除')
   const rawSelDetail = sel ? truncateMultiline(sel.detail || sel.subtitle || '', 600) : ''
   const selectedDetail = sel
     ? (rawSelDetail || (isEn ? 'No extra details for this chat' : '这段对话暂无更多详细摘录'))
-    : (isEn
-        ? 'Removing a chat cleans its recalled notes across linked summaries'
-        : '删除某条对话记忆时，会同步清理关联摘要中的对应内容')
+    : noFilterMatches
+      ? (isEn
+          ? 'Try another keyword or clear the filter to view all chats'
+          : '换个关键词试试，或清空筛选查看全部对话记忆')
+      : (isEn
+          ? 'Removing a chat cleans its recalled notes across linked summaries'
+          : '删除某条对话记忆时，会同步清理关联摘要中的对应内容')
   return { selectedTitle, selectedDetail }
 }
 
@@ -803,6 +812,11 @@ export function getReverieViewState(reverieData, locale) {
   const isEn = isEnglishLocale(locale)
   const proj = projectReverieOverview(reverieData, isEn)
   const sessions = projectReverieSessions(reverieData, isEn)
+  const rawTotal = Number(reverieData?.totalSessions)
+  const totalSessions = Number.isFinite(rawTotal) && rawTotal >= 0
+    ? Math.max(Math.trunc(rawTotal), sessions.length)
+    : sessions.length
+  const hasAnySessions = totalSessions > 0
   const hasRecent = proj.recentList.length > 0
   return {
     available: reverieData?.available !== false,
@@ -811,8 +825,7 @@ export function getReverieViewState(reverieData, locale) {
     hasOverviewText: proj.hasOverviewText,
     hasHighlights: proj.overviewHighlights.length > 0,
     hasCrossProject: proj.crossProjectList.length > 0,
-    hasSessions: sessions.length > 0,
-    hasQuery: typeof reverieData?.query === 'string' && reverieData.query.trim().length > 0,
+    hasAnySessions,
     hasRecent,
     recentEmpty: !hasRecent,
   }
@@ -881,8 +894,9 @@ export function buildReverieView(caps, state = {}) {
   const hasOverviewText = Boolean(state.hasOverviewText)
   const hasHighlights = Boolean(state.hasHighlights)
   const hasCrossProject = Boolean(state.hasCrossProject)
-  const hasSessions = Boolean(state.hasSessions)
-  const hasQuery = Boolean(state.hasQuery)
+  const hasAnySessions = state.hasAnySessions !== undefined
+    ? Boolean(state.hasAnySessions)
+    : Boolean(state.hasSessions)
   const hasRecent = state.hasRecent !== undefined ? Boolean(state.hasRecent) : state.recentEmpty === false
 
   if (state.unavailableReason === 'python-missing' || state.available === false) {
@@ -933,7 +947,7 @@ export function buildReverieView(caps, state = {}) {
       { type: 'text', text: { $: 'data.summaryText' } },
     ]
     if (hasHighlights) v1Children.push({ type: 'keyValue', items: { $: 'data.overviewHighlights' } })
-    if (hasSessions) {
+    if (hasAnySessions) {
       v1Children.push({ type: 'list', items: { $: 'data.sessionList' } })
       v1Children.push({ type: 'text', text: { $: 'data.selectedDetail' } })
       v1Children.push({
@@ -1006,7 +1020,7 @@ export function buildReverieView(caps, state = {}) {
   })
 
   const memoriesChildren = []
-  if (hasSessions || hasQuery) {
+  if (hasAnySessions) {
     memoriesChildren.push({
       type: 'textField',
       label: isEn ? 'Filter memories' : '筛选记忆',
@@ -1015,8 +1029,6 @@ export function buildReverieView(caps, state = {}) {
       maxLength: 80,
       onChange: 'filter',
     })
-  }
-  if (hasSessions) {
     memoriesChildren.push({ type: 'list', items: { $: 'data.sessionList' } })
     memoriesChildren.push({
       type: 'stack',
@@ -1035,13 +1047,11 @@ export function buildReverieView(caps, state = {}) {
   } else {
     memoriesChildren.push({
       type: 'emptyState',
-      icon: hasQuery ? 'search' : 'book',
-      title: hasQuery
-        ? (isEn ? 'No matching memories' : '没有找到匹配的记忆')
-        : (isEn ? 'No saved chat memories yet' : '暂无对话记忆条目'),
-      message: hasQuery
-        ? (isEn ? 'Try another keyword or clear the filter to view all chats' : '换个关键词试试，或清空筛选查看全部对话记忆')
-        : (isEn ? 'Curated summaries from past chats in this project will appear here' : '当前项目里已整理的过往对话摘要会显示在这里'),
+      icon: 'book',
+      title: isEn ? 'No saved chat memories yet' : '暂无对话记忆条目',
+      message: isEn
+        ? 'Curated summaries from past chats in this project will appear here'
+        : '当前项目里已整理的过往对话摘要会显示在这里',
     })
   }
   memoriesChildren.push({

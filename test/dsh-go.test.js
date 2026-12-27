@@ -1,6 +1,6 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1571,7 +1571,7 @@ test('Android PRoot hardening: configureJournalMode WAL -> DELETE fallback (stor
     return proc
   }
   const rt = createMempipeRuntime({
-    storageDir: rtDir,
+    homeDir: rtDir,
     loadSettings: () => normalizeSettings({ memoryBoardEnabled: true }),
     pythonBin: 'python3',
     spawnFn: fakeSpawn,
@@ -1656,6 +1656,7 @@ test('Consumer-grade bilingual UX copy hygiene across ALL new dsh-Go zh & en str
     collectStringsFromObj(buildStripStatusData({ sessionBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 3, total: 3 } } } } }, locale), bucket)
     collectStringsFromObj(buildCompanionPanelData({ hasWorkspace: false, sessionBoard: { assets: {} }, projectBoard: null }, [{ id: 'a1', kind: 'insert', label: 'Ask', text: 'hi' }, { id: 'a2', kind: 'copy', label: 'Copy', text: 'hi' }, { id: 'a3', kind: 'link', label: 'Doc', url: 'https://example.com' }], locale), bucket)
     collectStringsFromObj(buildReveriePanelData({ overview: {}, sessions: [], recentItems: [], memoryRecentEnabled: true }, locale), bucket)
+    collectStringsFromObj(buildReveriePanelData({ overview: {}, totalSessions: 2, sessions: [], query: 'nonexistent', recentItems: [], memoryRecentEnabled: true }, locale), bucket)
     collectStringsFromObj(buildSettingsPanelData({ form: { uiDensity: 'balanced', defaultScope: 'session', memoryScopeMode: 'project', memoryRetentionDays: 30 } }, locale), bucket)
   }
 
@@ -2397,22 +2398,57 @@ test('P1-5: empty and partially-populated companion & reverie v2 views omit unus
   )
   assert.equal(revEmptyNodes.filter((n) => n.type === 'emptyState').length, 3)
 
-  // Partially-populated reverie (sessions only, no overview/recent) & query with 0 matches
+  // Partially-populated reverie (sessions only, no overview/recent) & 0-match filter cases (F1 / P1-5)
   const revSessionsOnly = buildReverieView(
     V2_FULL_CAPS,
-    getReverieViewState({ available: true, overview: {}, sessions: [{ threadId: 't1', title: 'Chat' }], recentItems: [] }, 'en-US'),
+    getReverieViewState({ available: true, overview: {}, totalSessions: 1, sessions: [{ threadId: 't1', title: 'Chat' }], recentItems: [] }, 'en-US'),
   )
   const revSessNodes = collectViewNodes(revSessionsOnly)
   assert.deepEqual(revSessNodes.filter((n) => n.type === 'list').map((n) => n.items?.$), ['data.sessionList'])
   assert.equal(revSessNodes.some((n) => n.type === 'textField'), true)
 
+  // Active query with 0 matches while totalSessions > 0 MUST keep textField, list(data.sessionList), and confirm_delete mounted
+  const revNoMatchWithSessionsRaw = {
+    available: true,
+    overview: {},
+    totalSessions: 2,
+    sessions: [],
+    query: 'nonexistent',
+    selectedSession: null,
+    recentItems: [],
+  }
   const revNoMatchQuery = buildReverieView(
     V2_FULL_CAPS,
-    getReverieViewState({ available: true, overview: {}, sessions: [], query: 'nonexistent', recentItems: [] }, 'en-US'),
+    getReverieViewState(revNoMatchWithSessionsRaw, 'en-US'),
   )
+  assertViewStyleCompliance(revNoMatchQuery, 'p1-5-rev-nomatch-has-total')
   const revNoMatchNodes = collectViewNodes(revNoMatchQuery)
-  assert.equal(revNoMatchNodes.some((n) => n.type === 'textField'), true, 'active query keeps filter textField visible')
-  assert.equal(revNoMatchNodes.some((n) => n.type === 'list'), false, 'zero-match query omits empty session list')
+  assert.equal(revNoMatchNodes.some((n) => n.type === 'textField'), true, 'active query with totalSessions > 0 keeps filter textField mounted')
+  assert.deepEqual(
+    revNoMatchNodes.filter((n) => n.type === 'list').map((n) => n.items?.$),
+    ['data.sessionList'],
+    'active query with totalSessions > 0 keeps list(data.sessionList) mounted so clearing query recovers without view refresh',
+  )
+  assert.equal(revNoMatchNodes.some((n) => n.type === 'confirm' && n.id === 'confirm_delete'), true, 'detail/delete card stays mounted when totalSessions > 0')
+  const enNoMatchPatch = buildReverieFilterPatch(revNoMatchWithSessionsRaw, 'en-US')
+  assert.deepEqual(enNoMatchPatch.sessionList, [])
+  assert.equal(enNoMatchPatch.selectedTitle, 'No matching memories')
+  assert.ok(enNoMatchPatch.selectedDetail.includes('clear the filter'))
+  const zhNoMatchPatch = buildReverieFilterPatch(revNoMatchWithSessionsRaw, 'zh-CN')
+  assert.deepEqual(zhNoMatchPatch.sessionList, [])
+  assert.equal(zhNoMatchPatch.selectedTitle, '没有找到匹配的记忆')
+  assert.ok(zhNoMatchPatch.selectedDetail.includes('清空筛选'))
+
+  // Truly zero sessions (totalSessions === 0) even with stale query emits ONLY emptyState in Memories tab
+  const revStaleQueryZeroTotal = buildReverieView(
+    V2_FULL_CAPS,
+    getReverieViewState({ available: true, overview: {}, totalSessions: 0, sessions: [], query: 'nonexistent', recentItems: [] }, 'en-US'),
+  )
+  const revZeroTotalNodes = collectViewNodes(revStaleQueryZeroTotal)
+  assert.equal(revZeroTotalNodes.some((n) => n.type === 'textField'), false, 'totalSessions === 0 omits filter textField even if stale query exists')
+  assert.equal(revZeroTotalNodes.some((n) => n.type === 'list'), false, 'totalSessions === 0 omits session list')
+  assert.equal(revZeroTotalNodes.some((n) => n.type === 'confirm'), false, 'totalSessions === 0 omits confirm_delete')
+  assert.equal(revZeroTotalNodes.filter((n) => n.type === 'emptyState').length, 3)
 
   // 3. Live empty <-> non-empty transitions auto-trigger dshGo.refresh for BOTH companion & reverie
   let compDataState = compEmptyRaw
@@ -2876,7 +2912,7 @@ test('P2-5 & P2-7: EACCES/EPERM/ENOSYS + sync spawn throw trigger pythonMissing 
         }
       }
       const rt = createMempipeRuntime({
-        storageDir: rtDir,
+        homeDir: rtDir,
         loadSettings: () => normalizeSettings({ memoryBoardEnabled: true }),
         pythonBin: 'python3',
         spawnFn: fakeSpawn,
@@ -2933,5 +2969,363 @@ test('P2-5 & P2-7: EACCES/EPERM/ENOSYS + sync spawn throw trigger pythonMissing 
     }
   } finally {
     stripHost.dispose()
+  }
+})
+
+test('F1 (P1-5): reverie Memories tab keeps list mounted on 0-match filter across background refresh & sheet reopen, recovers cleanly on filter clear/change, and blocks confirm_delete', async () => {
+  const allSessions = [
+    {
+      threadId: 'thr-f1-alpha',
+      scopeKey: 'ws_1111111111111111',
+      title: 'Alpha design review',
+      subtitle: 'Discussed database indexing',
+      detail: 'Alpha design review\nDiscussed database indexing',
+    },
+    {
+      threadId: 'thr-f1-beta',
+      scopeKey: 'ws_1111111111111111',
+      title: 'Beta release checklist',
+      subtitle: 'Prepared Android QA build',
+      detail: 'Beta release checklist\nPrepared Android QA build',
+    },
+  ]
+  let currentSessions = allSessions.slice()
+  let deleteCalls = 0
+  const listeners = new Set()
+  const notifyAll = () => {
+    for (const fn of listeners) fn(null)
+  }
+
+  const host = createMockCordisHost({ withDshGo: true })
+  try {
+    registerDshGo(host.ctx, {
+      companionApi: {
+        subscribe(fn) {
+          listeners.add(fn)
+          return () => listeners.delete(fn)
+        },
+        getCompanionData: async () => ({ sessionBoard: { assets: {} }, projectBoard: null }),
+        getReverieData: async (_sid, { query = '', selectedThreadId = '' } = {}) => {
+          const q = String(query || '').trim().toLowerCase()
+          const filtered = q
+            ? currentSessions.filter((s) => `${s.title}\n${s.detail}\n${s.threadId}`.toLowerCase().includes(q))
+            : currentSessions.slice()
+          const selectedSession = selectedThreadId
+            ? filtered.find((s) => s.threadId === selectedThreadId) || null
+            : null
+          return {
+            available: true,
+            overview: {},
+            crossProjectItems: [],
+            query: String(query || ''),
+            totalSessions: currentSessions.length,
+            sessions: filtered,
+            selectedSession,
+            recentCount: 0,
+            recentItems: [],
+          }
+        },
+        getSettingsFormData: async () => ({ form: {}, extractModelOptions: [], consolidateModelOptions: [] }),
+        saveSettingsPatch: () => ({ ok: true }),
+        appendQuickNote: async () => ({ ok: true }),
+        consolidateReverie: async () => ({ ok: true }),
+        deleteReverieSession: async () => {
+          deleteCalls += 1
+          return { ok: true, incomplete: false }
+        },
+        dismissUpgradeConfirm: () => ({ ok: true }),
+      },
+    })
+
+    const panel = host.panels.get('reverie')
+    const scope = { sessionId: 'sess-f1' }
+    const frames = []
+    const initialView = await panel.view(scope, { ...V2_FULL_CAPS, locale: 'en-US' })
+    const initialNodes = collectViewNodes(initialView)
+    assert.deepEqual(initialNodes.filter((n) => n.type === 'list').map((n) => n.items?.$), ['data.sessionList'])
+    assert.equal(initialNodes.some((n) => n.type === 'textField'), true)
+
+    const cancelData = panel.data(scope, (d) => frames.push(d), { locale: 'en-US' })
+    try {
+      assert.equal(await waitFor(() => frames.length === 1), true)
+      assert.equal(frames[0].sessionList.length, 2)
+      assert.equal(host.refreshes.length, 0)
+
+      // Select first item before filtering to 0 matches
+      const selPatch = await panel.actions.select_session(scope, {
+        locale: 'en-US',
+        value: { threadId: 'thr-f1-alpha', scopeKey: 'ws_1111111111111111' },
+      })
+      assert.equal(selPatch.patch.selectedTitle, 'Alpha design review')
+
+      // 1. Filter to 0 matches: returns ONLY { patch } (no query, no toast), clears selection, shows no-match guidance
+      const zeroRes = await panel.actions.filter(scope, { locale: 'en-US', value: 'zzz-no-match' })
+      assert.deepEqual(Object.keys(zeroRes), ['patch'])
+      assert.equal('query' in zeroRes.patch, false, 'filter patch must omit query')
+      assert.deepEqual(zeroRes.patch.sessionList, [])
+      assert.equal(zeroRes.patch.selectedTitle, 'No matching memories')
+      assert.ok(zeroRes.patch.selectedDetail.includes('clear the filter'))
+
+      // Confirm zh-CN no-match guidance as well
+      const zeroResZh = await panel.actions.filter(scope, { locale: 'zh-CN', value: 'zzz-no-match' })
+      assert.deepEqual(Object.keys(zeroResZh), ['patch'])
+      assert.deepEqual(zeroResZh.patch.sessionList, [])
+      assert.equal(zeroResZh.patch.selectedTitle, '没有找到匹配的记忆')
+      assert.ok(zeroResZh.patch.selectedDetail.includes('清空筛选'))
+
+      // confirm_delete MUST still block when !ui.selectedThreadId
+      const blockedDel = await panel.actions.confirm_delete(scope, { locale: 'en-US', value: { confirmed: true } })
+      assert.equal(blockedDel.pending, undefined, 'confirm_delete must not start deferred delete when filtered to 0 matches')
+      assert.equal(blockedDel.toast, 'Select a memory item first')
+      assert.equal(deleteCalls, 0)
+
+      // 2. Background refresh fires while filtered to 0 matches -> MUST NOT unmount list or trigger dshGo.refresh
+      notifyAll()
+      assert.equal(await waitFor(() => frames.length === 2), true)
+      assert.deepEqual(frames[1].sessionList, [])
+      assert.equal(frames[1].selectedTitle, 'No matching memories')
+      assert.equal(host.refreshes.filter((r) => r.panelId === 'reverie').length, 0, '0-match filter must not flip reverieShapeSig on background refresh')
+
+      // 3. Sheet reopens while filtered to 0 matches -> view MUST keep textField, list(data.sessionList), and confirm_delete mounted
+      const reopenedView = await panel.view(scope, { ...V2_FULL_CAPS, locale: 'en-US' })
+      assertViewStyleCompliance(reopenedView, 'f1-reopened-zero-match')
+      const reopenedNodes = collectViewNodes(reopenedView)
+      assert.equal(reopenedNodes.some((n) => n.type === 'textField'), true, 'reopened view keeps filter textField mounted')
+      assert.deepEqual(
+        reopenedNodes.filter((n) => n.type === 'list').map((n) => n.items?.$),
+        ['data.sessionList'],
+        'reopened view keeps list(data.sessionList) mounted so filter clear recovers cleanly',
+      )
+      assert.equal(reopenedNodes.some((n) => n.type === 'confirm' && n.id === 'confirm_delete'), true)
+
+      // 4. Clear filter -> list & all items + default selection guidance recover cleanly via { patch } alone
+      const clearRes = await panel.actions.filter(scope, { locale: 'en-US', value: '' })
+      assert.deepEqual(Object.keys(clearRes), ['patch'])
+      assert.equal('query' in clearRes.patch, false)
+      assert.equal(clearRes.patch.sessionList.length, 2)
+      assert.deepEqual(
+        clearRes.patch.sessionList.map((item) => item.action.args.threadId),
+        ['thr-f1-alpha', 'thr-f1-beta'],
+      )
+      assert.equal(clearRes.patch.selectedTitle, 'Tap a chat above to inspect or remove it')
+
+      // 5. Change filter to match single item -> recovers cleanly and can select that item
+      const betaRes = await panel.actions.filter(scope, { locale: 'en-US', value: 'beta' })
+      assert.equal(betaRes.patch.sessionList.length, 1)
+      assert.equal(betaRes.patch.sessionList[0].action.args.threadId, 'thr-f1-beta')
+      const selBeta = await panel.actions.select_session(scope, {
+        locale: 'en-US',
+        value: { threadId: 'thr-f1-beta', scopeKey: 'ws_1111111111111111' },
+      })
+      assert.equal(selBeta.patch.selectedTitle, 'Beta release checklist')
+
+      // 6. When totalSessions actually drops to 0, background refresh DOES flip shape sig and view shows emptyState
+      currentSessions = []
+      notifyAll()
+      assert.equal(await waitFor(() => frames.length === 3), true)
+      assert.equal(host.refreshes.filter((r) => r.panelId === 'reverie').length, 1, 'totalSessions 2 -> 0 must refresh view to emptyState')
+      const emptyAfterDeleteView = await panel.view(scope, { ...V2_FULL_CAPS, locale: 'en-US' })
+      const emptyNodes = collectViewNodes(emptyAfterDeleteView)
+      assert.equal(emptyNodes.some((n) => n.type === 'list'), false)
+      assert.equal(emptyNodes.some((n) => n.type === 'textField'), false)
+      assert.equal(emptyNodes.filter((n) => n.type === 'emptyState').length, 3)
+    } finally {
+      cancelData()
+    }
+  } finally {
+    host.dispose()
+  }
+})
+
+test('F2 (P1-11): runDeleteMemorySession commits zero persisted mutations on upfront worker crash (exit 1), keeps session visible/retryable, and succeeds on retry', async () => {
+  const prevHome = process.env.DSH_HOME
+  const prevPy = process.env.DAYBREAK_PYTHON
+  const dshHome = makeTempDir('ic-dshgo-f2-')
+  const wsDir = makeTempDir('ic-dshgo-f2-ws-')
+  const binDir = makeTempDir('ic-dshgo-f2-bin-')
+  process.env.DSH_HOME = dshHome
+
+  const realPython = resolvePythonBinary('python3')
+  const failMarkerPath = join(binDir, 'fail-write-once.flag')
+  const fakePyPath = join(binDir, 'fail-once-python.sh')
+  const shellQuote = (p) => `'${String(p).replace(/'/g, "'\\''")}'`
+  writeFileSync(
+    fakePyPath,
+    [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *"--role write"*)',
+      `    if [ -f ${shellQuote(failMarkerPath)} ]; then`,
+      '      IFS= read -r _line || true',
+      `      rm -f ${shellQuote(failMarkerPath)}`,
+      '      exit 1',
+      '    fi',
+      '    ;;',
+      'esac',
+      `exec ${shellQuote(realPython)} "$@"`,
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  chmodSync(fakePyPath, 0o755)
+  process.env.DAYBREAK_PYTHON = fakePyPath
+
+  const targetSid = 'thr-f2-upfront-crash'
+  const scopeA = scopeKeyForWorkspacePath(wsDir)
+  const nextRootDir = join(dshHome, 'storages', 'immersive-companion', 'memory', 'next')
+  const sidecarDir = join(nextRootDir, 'scopes', scopeA, 'memories_v2', 'rollout_summaries')
+  const sidecarPath = join(sidecarDir, `${targetSid}.md`)
+  const globalProfilePath = join(nextRootDir, 'global_profile.md')
+  mkdirSync(sidecarDir, { recursive: true })
+  writeFileSync(
+    sidecarPath,
+    [
+      `thread_id: ${targetSid}`,
+      'updated_at: 2026-12-27T10:00:00Z',
+      '---',
+      '# Crash Safety Session',
+      'Important project detail that must survive an upfront delete worker crash.',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  // Seed control.sqlite with recent turn, usage spool, scope metadata, and pre-v030 marker
+  const seedRecent = createReverieRecent({ nextRootDir })
+  seedRecent.upsertScope({ scopeKey: scopeA, kind: 'workspace', rootPath: wsDir, displayName: 'Crash Safety WS' })
+  seedRecent.recordSessionScope(targetSid, scopeA, { kind: 'workspace', rootPath: wsDir })
+  const capRes = seedRecent.captureHumanMessage({
+    scopeKey: scopeA,
+    sessionId: targetSid,
+    text: 'Recent note remembered from crash safety session',
+  })
+  assert.equal(capRes.stored, true)
+  seedRecent.spoolUsageEvent({
+    scopeKey: scopeA,
+    callerSessionId: targetSid,
+    threadId: targetSid,
+    eventKind: 'l1_inject',
+  })
+  seedRecent.addPreV030ThreadIds([targetSid])
+
+  // Verify read-only peekRecentTextsForSession helper does NOT delete recent_turns or usage_spool
+  const peekedBefore = seedRecent.peekRecentTextsForSession(targetSid)
+  assert.deepEqual(peekedBefore, ['Recent note remembered from crash safety session'])
+  assert.equal(seedRecent.countActiveRecent(scopeA), 1, 'peekRecentTextsForSession must be read-only')
+  assert.equal(seedRecent.getUnflushedUsage(scopeA).length, 1, 'peekRecentTextsForSession must not touch usage_spool')
+  seedRecent.close()
+
+  const workspace = { id: 'ws-f2', title: 'Crash Safety WS', path: wsDir }
+  const host = createMockCordisHost({ withDshGo: true, workspace })
+  host.sessionMap.set('sess-f2-viewer', { id: 'sess-f2-viewer', cwd: wsDir, header: { cwd: wsDir } })
+
+  try {
+    const companionApi = registerLedger(host.ctx)
+    registerDshGo(host.ctx, { companionApi })
+
+    const beforeData = await companionApi.getReverieData('sess-f2-viewer')
+    assert.equal(beforeData.totalSessions, 1)
+    assert.equal(beforeData.sessions.length, 1)
+    assert.equal(beforeData.sessions[0].threadId, targetSid)
+
+    // 1. Direct API upfront crash: fail-once marker causes write worker exit 1
+    writeFileSync(failMarkerPath, '1', 'utf8')
+    const directCrash = await companionApi.deleteReverieSession('sess-f2-viewer', {
+      scopeKey: scopeA,
+      threadId: targetSid,
+    })
+    assert.equal(directCrash.ok, false)
+    assert.equal(directCrash.incomplete, false, 'upfront worker exit 1 must return incomplete: false')
+    assert.equal(directCrash.error, 'worker_exited')
+
+    // Assert ZERO persisted mutations after direct upfront crash
+    const checkAfterDirect = createReverieRecent({ nextRootDir })
+    try {
+      assert.equal(checkAfterDirect.isDenied(targetSid, 'session'), false, 'isDeniedNow must stay false on upfront worker crash')
+      assert.deepEqual(
+        checkAfterDirect.peekRecentTextsForSession(targetSid),
+        ['Recent note remembered from crash safety session'],
+        'recent_turns must stay intact on upfront worker crash',
+      )
+      assert.equal(checkAfterDirect.getUnflushedUsage(scopeA).length, 1, 'usage_spool must stay intact on upfront worker crash')
+      assert.equal(checkAfterDirect.getMeta('legacy_root_tainted', ''), '', 'legacy_root_tainted must not be mutated on upfront worker crash')
+    } finally {
+      checkAfterDirect.close()
+    }
+    assert.equal(existsSync(sidecarPath), true, 'sidecar file must stay intact on upfront worker crash')
+    assert.equal(existsSync(globalProfilePath), false, 'global_profile.md must not be persisted on upfront worker crash')
+
+    const visibleAfterDirect = await companionApi.getReverieData('sess-f2-viewer')
+    assert.equal(visibleAfterDirect.totalSessions, 1, 'session must remain visible after upfront worker crash')
+    assert.equal(visibleAfterDirect.sessions[0].threadId, targetSid)
+
+    // 2. End-to-end dsh-Go confirm_delete upfront crash -> matches toast, keeps selection & zero persisted mutations
+    const reveriePanel = host.panels.get('reverie')
+    const scope = { sessionId: 'sess-f2-viewer' }
+    const selRes = await reveriePanel.actions.select_session(scope, {
+      locale: 'zh-CN',
+      value: { threadId: targetSid, scopeKey: scopeA },
+    })
+    assert.equal(selRes.patch.selectedTitle, 'Crash Safety Session')
+
+    writeFileSync(failMarkerPath, '1', 'utf8')
+    const crashDeferred = await reveriePanel.actions.confirm_delete(scope, {
+      locale: 'zh-CN',
+      value: { confirmed: true },
+    })
+    assert.ok(crashDeferred && typeof crashDeferred.result === 'function')
+    const crashEffects = await crashDeferred.result(new AbortController().signal)
+    const crashToast = crashEffects.find((e) => e && e.type === 'toast')
+    const crashPatch = crashEffects.find((e) => e && e.type === 'patch')
+    assert.ok(crashToast, 'confirm_delete upfront crash must return a toast')
+    assert.equal(crashToast.text, '暂时无法删除这段记忆')
+    assert.ok(crashPatch && Array.isArray(crashPatch.data.sessionList) && crashPatch.data.sessionList.length === 1, 'session remains listed in UI patch after upfront crash')
+
+    const checkAfterUiCrash = createReverieRecent({ nextRootDir })
+    try {
+      assert.equal(checkAfterUiCrash.isDenied(targetSid, 'session'), false)
+      assert.deepEqual(
+        checkAfterUiCrash.peekRecentTextsForSession(targetSid),
+        ['Recent note remembered from crash safety session'],
+      )
+      assert.equal(checkAfterUiCrash.getMeta('legacy_root_tainted', ''), '')
+    } finally {
+      checkAfterUiCrash.close()
+    }
+    assert.equal(existsSync(sidecarPath), true)
+
+    // 3. User retry after brief 2nd-crash backoff (without re-selecting, because selection stayed intact on incomplete: false) succeeds cleanly!
+    await new Promise((r) => setTimeout(r, 260))
+    const retryDeferred = await reveriePanel.actions.confirm_delete(scope, {
+      locale: 'zh-CN',
+      value: { confirmed: true },
+    })
+    assert.ok(retryDeferred && typeof retryDeferred.result === 'function', 'selection stayed intact so user can immediately retry confirm_delete')
+    const retryEffects = await retryDeferred.result(new AbortController().signal)
+    const retryToast = retryEffects.find((e) => e && e.type === 'toast')
+    const retryPatch = retryEffects.find((e) => e && e.type === 'patch')
+    assert.ok(retryToast)
+    assert.equal(retryToast.text, '已删除这段对话记忆')
+    assert.ok(retryPatch && Array.isArray(retryPatch.data.sessionList) && retryPatch.data.sessionList.length === 0)
+
+    const checkAfterRetry = createReverieRecent({ nextRootDir })
+    try {
+      assert.equal(checkAfterRetry.isDenied(targetSid, 'session'), true, 'retry must deny targetSid after mempipe.deleteSession succeeds')
+      assert.deepEqual(checkAfterRetry.peekRecentTextsForSession(targetSid), [], 'retry must delete recent_turns')
+      assert.equal(checkAfterRetry.getUnflushedUsage(scopeA).length, 0, 'retry must delete usage_spool')
+      assert.equal(checkAfterRetry.getMeta('legacy_root_tainted', ''), '0', 'pre-v030 legacy_root_tainted must be cleared after successful legacy purge')
+    } finally {
+      checkAfterRetry.close()
+    }
+    assert.equal(existsSync(sidecarPath), false, 'sidecar file must be removed on successful retry')
+    const afterRetryData = await companionApi.getReverieData('sess-f2-viewer')
+    assert.equal(afterRetryData.totalSessions, 0)
+    assert.equal(afterRetryData.sessions.length, 0)
+  } finally {
+    await host.disposeAsync()
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevPy === undefined) delete process.env.DAYBREAK_PYTHON
+    else process.env.DAYBREAK_PYTHON = prevPy
   }
 })

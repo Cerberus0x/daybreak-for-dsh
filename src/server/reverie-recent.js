@@ -1625,11 +1625,17 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     return Boolean(row)
   }
 
+  function peekRecentTextsForSession(sessionId) {
+    const conn = ensureDb()
+    if (!conn) return []
+    const rows = conn.prepare('SELECT user_text FROM recent_turns WHERE session_id = ?').all(String(sessionId))
+    return rows.map((r) => String(r.user_text || ''))
+  }
+
   function deleteRecentForSession(sessionId) {
     const conn = ensureDb()
     if (!conn) return { deletedTurns: 0, extraTexts: [] }
-    const rows = conn.prepare('SELECT user_text FROM recent_turns WHERE session_id = ?').all(String(sessionId))
-    const extraTexts = rows.map((r) => String(r.user_text || ''))
+    const extraTexts = peekRecentTextsForSession(sessionId)
     const delTurns = conn.prepare('DELETE FROM recent_turns WHERE session_id = ?').run(String(sessionId))
     conn.prepare('DELETE FROM usage_spool WHERE thread_id = ?').run(String(sessionId))
     return {
@@ -2298,6 +2304,7 @@ export function createReverieRecent({ nextRootDir, noteLine } = {}) {
     getActiveDeliveryRefsForSeqs,
     resolveActiveSeqsForRefs,
     hasActiveL2Delivery,
+    peekRecentTextsForSession,
     deleteRecentForSession,
     getTaintWindowsForTarget,
     getL2TaintWindowsForTarget,

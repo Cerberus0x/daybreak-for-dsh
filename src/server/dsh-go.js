@@ -58,7 +58,6 @@ function companionShapeSig(viewState) {
 }
 
 function reverieShapeSig(viewState) {
-  const showFilterField = Boolean(viewState.hasSessions || viewState.hasQuery)
   return [
     viewState.available ? '1' : '0',
     String(viewState.unavailableReason || ''),
@@ -66,8 +65,7 @@ function reverieShapeSig(viewState) {
     viewState.hasOverviewText ? '1' : '0',
     viewState.hasHighlights ? '1' : '0',
     viewState.hasCrossProject ? '1' : '0',
-    viewState.hasSessions ? '1' : '0',
-    showFilterField ? '1' : '0',
+    viewState.hasAnySessions ? '1' : '0',
     viewState.hasRecent ? '1' : '0',
   ].join('|')
 }

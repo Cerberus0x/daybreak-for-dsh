@@ -4538,9 +4538,15 @@ export function registerLedger(ctx, hooks = {}) {
       }
     }
     const isPreV030 = reverieRecent.getPreV030ThreadIds().includes(targetSid)
-    reverieRecent.denyTarget(targetSid, { kind: 'session', scopeKey: targetScopes[0], reason: 'user_delete' })
-    const { extraTexts } = reverieRecent.deleteRecentForSession(targetSid)
-    if (isPreV030) reverieRecent.setMeta('legacy_root_tainted', '1')
+    const extraTexts = reverieRecent.peekRecentTextsForSession(targetSid)
+    let localMutationsCommitted = false
+    const commitLocalDeleteMutations = () => {
+      if (localMutationsCommitted) return
+      localMutationsCommitted = true
+      reverieRecent.denyTarget(targetSid, { kind: 'session', scopeKey: targetScopes[0], reason: 'user_delete' })
+      reverieRecent.deleteRecentForSession(targetSid)
+      if (isPreV030) reverieRecent.setMeta('legacy_root_tainted', '1')
+    }
 
     let overallOk = true
     let completedAnyScope = false
@@ -4566,12 +4572,13 @@ export function registerLedger(ctx, hooks = {}) {
         overallOk = false
         incompleteReasons.push(code)
         if (!completedAnyScope && removedSidecars.length === 0 && allTainted.size === 0 && reextracted.length === 0) {
-          upfrontFailureCode = code
+          if (!upfrontFailureCode) upfrontFailureCode = code
           if (code === 'python-missing' || code === 'mempipe-unavailable') break
         }
         continue
       }
       completedAnyScope = true
+      commitLocalDeleteMutations()
       invalidateLegacyUnassignedCache()
       if (delRes && Array.isArray(delRes.removed_sidecars)) removedSidecars.push(...delRes.removed_sidecars)
       lastRemaining = delRes && Number.isInteger(delRes.remaining_active) ? delRes.remaining_active : lastRemaining
@@ -4628,10 +4635,6 @@ export function registerLedger(ctx, hooks = {}) {
       }
     }
 
-    // Refresh cached cross-project profile immediately so deleted sources are purged from global_profile.md.
-    buildCrossProjectProfileForHost({ persist: true })
-    notifyCompanionChange(null)
-
     if (!overallOk && upfrontFailureCode && !completedAnyScope) {
       const failStatus =
         upfrontFailureCode === 'python-missing' || upfrontFailureCode === 'mempipe-unavailable' ? 503 : 502
@@ -4653,6 +4656,10 @@ export function registerLedger(ctx, hooks = {}) {
         },
       }
     }
+
+    // Refresh cached cross-project profile immediately so deleted sources are purged from global_profile.md.
+    buildCrossProjectProfileForHost({ persist: true })
+    notifyCompanionChange(null)
 
     return {
       statusCode: overallOk ? 200 : 502,
