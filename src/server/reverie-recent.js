@@ -547,9 +547,33 @@ export function isEpochTainted(epoch, lineageRows = []) {
   return false
 }
 
+export function configureJournalMode(db, { busyTimeoutMs = 5000 } = {}) {
+  const timeoutMs = Number.isFinite(busyTimeoutMs) && busyTimeoutMs >= 0 ? Math.trunc(busyTimeoutMs) : 5000
+  let walOk = false
+  try {
+    const row = db.prepare('PRAGMA journal_mode = WAL').get()
+    const raw =
+      row && typeof row === 'object'
+        ? typeof row.journal_mode === 'string'
+          ? row.journal_mode
+          : Object.values(row)[0]
+        : row
+    walOk = typeof raw === 'string' && raw.trim().toLowerCase() === 'wal'
+  } catch {
+    walOk = false
+  }
+  if (walOk) {
+    return { mode: 'wal', fallback: false }
+  }
+  db.exec('PRAGMA journal_mode = DELETE')
+  db.exec('PRAGMA synchronous = NORMAL')
+  db.exec(`PRAGMA busy_timeout = ${timeoutMs}`)
+  return { mode: 'delete', fallback: true }
+}
+
 function initSchema(db) {
+  configureJournalMode(db, { busyTimeoutMs: 5000 })
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
 

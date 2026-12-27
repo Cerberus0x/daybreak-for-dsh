@@ -711,9 +711,15 @@ def _purge_sqlite_file(db_path: Path, denied_ids: list[str]) -> tuple[int, int]:
             if "stage1_outputs" in tables
             else 0
         )
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
         conn.execute("VACUUM")
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
         return (purged, surviving)
     finally:
         conn.close()

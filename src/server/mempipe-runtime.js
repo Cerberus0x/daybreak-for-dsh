@@ -32,7 +32,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import http from 'node:http'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateCustomEndpointUrl as validateSettingsCustomEndpointUrl } from './settings.js'
 
@@ -84,6 +84,62 @@ const REQUIRED_MEMPIPE_FILES = [
   join('templates', 'stage_one_system_v2.md'),
   join('templates', 'consolidation_v2.md'),
 ]
+
+const FALLBACK_PYTHON_PATHS = [
+  '/opt/dsh-go/python/bin/python3',
+  '/usr/local/bin/python3',
+  '/usr/bin/python3',
+]
+
+function isExecutableRegularFile(filePath) {
+  if (typeof filePath !== 'string' || filePath.trim().length === 0) return false
+  try {
+    const st = statSync(filePath)
+    if (!st.isFile()) return false
+    accessSync(filePath, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function resolvePythonBinary(
+  configuredBin = 'python3',
+  { env = process.env, isExecutable = isExecutableRegularFile } = {},
+) {
+  const configured = typeof configuredBin === 'string' && configuredBin.length > 0 ? configuredBin : 'python3'
+  if (configured !== 'python3') {
+    return configured
+  }
+
+  const safeEnv = env && typeof env === 'object' ? env : {}
+  const checkExec = typeof isExecutable === 'function' ? isExecutable : isExecutableRegularFile
+
+  const envOverride = typeof safeEnv.DAYBREAK_PYTHON === 'string' ? safeEnv.DAYBREAK_PYTHON.trim() : ''
+  if (envOverride && checkExec(envOverride)) {
+    return envOverride
+  }
+
+  const rawPath = typeof safeEnv.PATH === 'string' ? safeEnv.PATH : ''
+  if (rawPath) {
+    for (const dir of rawPath.split(delimiter)) {
+      const cleanDir = dir.trim()
+      if (!cleanDir) continue
+      const candidate = join(cleanDir, 'python3')
+      if (checkExec(candidate)) {
+        return candidate
+      }
+    }
+  }
+
+  for (const candidate of FALLBACK_PYTHON_PATHS) {
+    if (checkExec(candidate)) {
+      return candidate
+    }
+  }
+
+  return 'python3'
+}
 
 export function isReadableRegularFile(filePath) {
   try {
@@ -1669,13 +1725,16 @@ export function createMempipeRuntime({
       ? maxContinuationWindows
       : MAX_CONTINUATION_WINDOWS
 
+  const effectivePythonBin =
+    pythonBin === 'python3' && spawnFn === spawn ? resolvePythonBinary(pythonBin) : pythonBin
+
   const writeWorker = available
     ? createWorkerClient({
         role: 'write',
         mempipeDir,
         workerScript,
         noteLine,
-        pythonBin,
+        pythonBin: effectivePythonBin,
         getConfigGeneration: () => configGeneration,
         onPythonMissing: markPythonMissing,
         timeouts,
@@ -1690,7 +1749,7 @@ export function createMempipeRuntime({
         mempipeDir,
         workerScript,
         noteLine,
-        pythonBin,
+        pythonBin: effectivePythonBin,
         getConfigGeneration: () => configGeneration,
         onPythonMissing: markPythonMissing,
         timeouts,

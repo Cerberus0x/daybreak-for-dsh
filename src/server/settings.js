@@ -44,6 +44,7 @@ export const DEFAULT_SETTINGS = {
   memoryRecentEnabled: true,
   memoryRecentConsentState: 'confirmed',
   memoryRecentBudgetTokens: 768,
+  memoryGlobalProfileEnabled: true,
   memoryScopeMode: 'project',
   memoryRetentionDays: 30,
   memoryModelMode: 'dsh',

@@ -1,11 +1,21 @@
 {
-  "name": "dsh-immersive-companion",
-  "version": "0.3.0",
-  "private": true,
+  "name": "daybreak-for-dsh",
+  "version": "0.3.1",
   "description": "Daybreak for DSH — 把长段回复变成可点选的交互卡片，在屏幕边缘实时伴生对话与项目状态，并由 REVERIE 跨会话记住你的习惯与约定。",
   "author": "Built by Cerberus0x",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cerberus0x/daybreak-for-dsh.git"
+  },
+  "homepage": "https://github.com/Cerberus0x/daybreak-for-dsh#readme",
+  "bugs": {
+    "url": "https://github.com/Cerberus0x/daybreak-for-dsh/issues"
+  },
   "keywords": [
     "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "dsh-go",
     "deepseek-harness",
     "daybreak",
     "reverie",
@@ -18,25 +28,28 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
     "lib/client.js",
+    "lib/openui-schema.json",
+    "lib/prompt.txt",
     "lib/assets/**/*",
     "lib/mempipe-worker.py",
     "lib/mempipe/**/*",
     "locale/*.json",
     "cordis.patch.yml",
-    "install.sh",
     "scripts/rollback-to-v022.mjs",
     "README.md",
     "README.en.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.18.0",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
@@ -48,6 +61,81 @@
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-tool",
         "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "Daybreak",
+      "en": "Daybreak"
+    },
+    "icon": "sparkle",
+    "wants": [
+      "message"
+    ],
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "strip_status",
+          "icon": "sparkle",
+          "text": {
+            "zh": "伴生已就绪",
+            "en": "Companion ready"
+          },
+          "panel": "companion"
+        }
+      ],
+      "panels": [
+        {
+          "id": "companion",
+          "title": {
+            "zh": "伴生板",
+            "en": "Companion"
+          },
+          "icon": "panel",
+          "placement": [
+            "chat.panel",
+            "session.tab"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "reverie",
+          "title": {
+            "zh": "REVERIE 记忆",
+            "en": "REVERIE Memory"
+          },
+          "icon": "sparkle",
+          "placement": [
+            "chat.panel",
+            "session.tab",
+            "features"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "settings",
+          "title": {
+            "zh": "偏好设置",
+            "en": "Preferences"
+          },
+          "icon": "settings",
+          "placement": [
+            "plugin",
+            "features"
+          ]
+        }
+      ],
+      "message.actions": [
+        {
+          "id": "remember_note",
+          "label": {
+            "zh": "记入伴生板",
+            "en": "Save Note"
+          },
+          "icon": "bookmark"
+        }
       ]
     }
   },

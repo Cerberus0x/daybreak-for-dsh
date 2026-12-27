@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Install or uninstall Daybreak for DSH (dsh-immersive-companion) in a DSH profile.
+# Install or uninstall Daybreak for DSH (daybreak-for-dsh) in a DSH profile.
 # Supports custom DSH_HOME, multiple profiles, symlink/copy modes, atomic commits,
-# rollback on partial failure, and preserving user data on uninstall.
+# seamless migration from legacy dsh-immersive-companion, rollback on partial failure,
+# and preserving user data on upgrade and uninstall.
 set -euo pipefail
 
-NAME="dsh-immersive-companion"
+NAME="daybreak-for-dsh"
+LEGACY_NAME="dsh-immersive-companion"
 PROFILE="desktop"
 PROFILE_DIR_OVERRIDE=""
 MODE="symlink"
@@ -15,7 +17,9 @@ usage() {
   cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
 
-Install or uninstall Daybreak for DSH (dsh-immersive-companion) into a DSH profile.
+Install or uninstall Daybreak for DSH (daybreak-for-dsh) into a DSH profile.
+Automatically migrates a managed legacy dsh-immersive-companion install in the
+same profile while preserving $DSH_HOME/storages/immersive-companion/.
 
 Options:
   --profile <name>       Target profile under $DSH_HOME/profiles/<name> (default: desktop)
@@ -204,6 +208,56 @@ function describeDepConflict(dep) {
   return "external registry or VCS spec";
 }
 
+function checkInstallDepConflict(dep, pkgName, pkgPath, pluginDir, linkPath, linkState, isLegacy) {
+  let matchesOwn = false;
+  if (typeof dep === "string" && dep.startsWith("file:")) {
+    const rawTarget = dep.slice(5);
+    if (rawTarget.trim().length > 0) {
+      const resolved = path.resolve(path.dirname(pkgPath), rawTarget);
+      const realTarget = realpathSafe(resolved);
+      const realPlugin = realpathSafe(pluginDir);
+      const realLink = realpathSafe(linkPath);
+      if (dep === `file:${pluginDir}` || realTarget === realPlugin) {
+        matchesOwn = true;
+      } else if (linkState === "own_copy" && realTarget === realLink) {
+        matchesOwn = true;
+      }
+    }
+  }
+  if (!matchesOwn) {
+    const conflictKind = describeDepConflict(dep);
+    const label = isLegacy ? "Existing legacy dependency entry" : "Existing dependency entry";
+    throw new Error(
+      `${label} for "${pkgName}" points to a conflicting target (${conflictKind}); pass --force to replace.`,
+    );
+  }
+}
+
+function checkUninstallDepConflict(dep, pkgName, pkgPath, pluginDir, linkPath, linkState) {
+  if (typeof dep === "string" && dep.startsWith("file:")) {
+    const rawTarget = dep.slice(5);
+    if (rawTarget.trim().length === 0) {
+      throw new Error(
+        `Existing dependency entry for "${pkgName}" points to a conflicting target (empty file target); pass --force to uninstall.`,
+      );
+    }
+    const resolved = path.resolve(path.dirname(pkgPath), rawTarget);
+    const realTarget = realpathSafe(resolved);
+    const realPlugin = realpathSafe(pluginDir);
+    const realLink = realpathSafe(linkPath);
+    if (realTarget !== realPlugin && realTarget !== realLink && (fs.existsSync(resolved) || linkState !== "none")) {
+      throw new Error(
+        `Existing dependency entry for "${pkgName}" points to a conflicting target (external file target); pass --force to uninstall.`,
+      );
+    }
+  } else {
+    const conflictKind = describeDepConflict(dep);
+    throw new Error(
+      `Existing dependency entry for "${pkgName}" points to a conflicting target (${conflictKind}); pass --force to uninstall.`,
+    );
+  }
+}
+
 function writeAtomicTemp(tmpPath, data, sourcePath) {
   const text = JSON.stringify(data, null, 2) + "\n";
   fs.writeFileSync(tmpPath, text, "utf8");
@@ -233,6 +287,8 @@ const REQUIRED_RUNTIME_FILES = [
   "lib/mempipe/templates/stage_one_input_v2.md",
   "lib/mempipe/templates/stage_one_system_v2.md",
   "lib/mempipe/templates/consolidation_v2.md",
+  "lib/openui-schema.json",
+  "lib/prompt.txt",
   "scripts/rollback-to-v022.mjs",
   "cordis.patch.yml",
   "locale/zh.json",
@@ -329,90 +385,98 @@ try {
       console.log(path.resolve(path.dirname(linkPath), target));
     }
   } else if (action === "prepare-install") {
-    const [pkgPath, tmpPath, name, depSpec, pluginDir, linkPath, linkState, forceStr] = args;
+    const [
+      pkgPath,
+      tmpPath,
+      name,
+      depSpec,
+      pluginDir,
+      linkPath,
+      linkState,
+      legacyName,
+      legacyLinkPath,
+      legacyLinkState,
+      forceStr,
+    ] = args;
     const force = forceStr === "1";
     const data = readJsonObject(pkgPath, "profile package.json");
     validateProfileObject(data, pkgPath);
     const hasDep = Boolean(data.dependencies && Object.prototype.hasOwnProperty.call(data.dependencies, name));
     const currentDep = hasDep ? data.dependencies[name] : undefined;
+    const hasLegacyDep = Boolean(
+      legacyName && data.dependencies && Object.prototype.hasOwnProperty.call(data.dependencies, legacyName),
+    );
+    const currentLegacyDep = hasLegacyDep ? data.dependencies[legacyName] : undefined;
 
     if (hasDep && !force) {
-      let matchesOwn = false;
-      if (typeof currentDep === "string" && currentDep.startsWith("file:")) {
-        const rawTarget = currentDep.slice(5);
-        if (rawTarget.trim().length > 0) {
-          const resolved = path.resolve(path.dirname(pkgPath), rawTarget);
-          const realTarget = realpathSafe(resolved);
-          const realPlugin = realpathSafe(pluginDir);
-          const realLink = realpathSafe(linkPath);
-          if (currentDep === `file:${pluginDir}` || realTarget === realPlugin) {
-            matchesOwn = true;
-          } else if (linkState === "own_copy" && realTarget === realLink) {
-            matchesOwn = true;
-          }
-        }
-      }
-      if (!matchesOwn) {
-        const conflictKind = describeDepConflict(currentDep);
-        throw new Error(
-          `Existing dependency entry for "${name}" points to a conflicting target (${conflictKind}); pass --force to replace.`,
-        );
-      }
+      checkInstallDepConflict(currentDep, name, pkgPath, pluginDir, linkPath, linkState, false);
+    }
+    if (hasLegacyDep && !force) {
+      checkInstallDepConflict(currentLegacyDep, legacyName, pkgPath, pluginDir, legacyLinkPath, legacyLinkState, true);
     }
 
     const currentBundles = data.dsh && data.dsh.profile && data.dsh.profile.bundles;
     const hasBundle = Array.isArray(currentBundles) && currentBundles.includes(name);
-    if (currentDep === depSpec && hasBundle) {
+    const hasLegacyBundle = Boolean(legacyName && Array.isArray(currentBundles) && currentBundles.includes(legacyName));
+    if (currentDep === depSpec && hasBundle && !hasLegacyDep && !hasLegacyBundle) {
       console.log("UNCHANGED");
     } else {
       if (!data.dependencies) data.dependencies = {};
+      if (hasLegacyDep) delete data.dependencies[legacyName];
       data.dependencies[name] = depSpec;
       if (!data.dsh) data.dsh = {};
       if (!data.dsh.profile) data.dsh.profile = {};
       if (!data.dsh.profile.bundles) data.dsh.profile.bundles = [];
+      if (hasLegacyBundle) {
+        data.dsh.profile.bundles = data.dsh.profile.bundles.filter((b) => b !== legacyName);
+      }
       if (!data.dsh.profile.bundles.includes(name)) {
         data.dsh.profile.bundles.push(name);
       }
       writeAtomicTemp(tmpPath, data, pkgPath);
-      console.log("CHANGED");
+      console.log(hasLegacyDep || hasLegacyBundle ? "MIGRATED" : "CHANGED");
     }
   } else if (action === "prepare-uninstall") {
-    const [pkgPath, tmpPath, name, pluginDir, linkPath, linkState, forceStr] = args;
+    const [
+      pkgPath,
+      tmpPath,
+      name,
+      pluginDir,
+      linkPath,
+      linkState,
+      legacyName,
+      legacyLinkPath,
+      legacyLinkState,
+      forceStr,
+    ] = args;
     const force = forceStr === "1";
     const data = readJsonObject(pkgPath, "profile package.json");
     validateProfileObject(data, pkgPath);
 
     const hasDep = Boolean(data.dependencies && Object.prototype.hasOwnProperty.call(data.dependencies, name));
     const currentDep = hasDep ? data.dependencies[name] : undefined;
+    const hasLegacyDep = Boolean(
+      legacyName && data.dependencies && Object.prototype.hasOwnProperty.call(data.dependencies, legacyName),
+    );
+    const currentLegacyDep = hasLegacyDep ? data.dependencies[legacyName] : undefined;
     const bundles = data.dsh && data.dsh.profile && data.dsh.profile.bundles;
     const hasBundle = Array.isArray(bundles) && bundles.includes(name);
+    const hasLegacyBundle = Boolean(legacyName && Array.isArray(bundles) && bundles.includes(legacyName));
 
-    if (linkState === "none" && hasDep && !force) {
-      if (typeof currentDep === "string" && currentDep.startsWith("file:")) {
-        const rawTarget = currentDep.slice(5);
-        const resolved = path.resolve(path.dirname(pkgPath), rawTarget);
-        const realTarget = realpathSafe(resolved);
-        const realPlugin = realpathSafe(pluginDir);
-        const realLink = realpathSafe(linkPath);
-        if (realTarget !== realPlugin && realTarget !== realLink && fs.existsSync(resolved)) {
-          throw new Error(
-            `Existing dependency entry for "${name}" points to a conflicting target (external file target); pass --force to uninstall.`,
-          );
-        }
-      } else {
-        const conflictKind = describeDepConflict(currentDep);
-        throw new Error(
-          `Existing dependency entry for "${name}" points to a conflicting target (${conflictKind}); pass --force to uninstall.`,
-        );
-      }
+    if (hasDep && !force) {
+      checkUninstallDepConflict(currentDep, name, pkgPath, pluginDir, linkPath, linkState);
+    }
+    if (hasLegacyDep && !force) {
+      checkUninstallDepConflict(currentLegacyDep, legacyName, pkgPath, pluginDir, legacyLinkPath, legacyLinkState);
     }
 
-    if (!hasDep && !hasBundle) {
+    if (!hasDep && !hasBundle && !hasLegacyDep && !hasLegacyBundle) {
       console.log("UNCHANGED");
     } else {
       if (hasDep) delete data.dependencies[name];
-      if (hasBundle) {
-        data.dsh.profile.bundles = bundles.filter((b) => b !== name);
+      if (hasLegacyDep) delete data.dependencies[legacyName];
+      if (hasBundle || hasLegacyBundle) {
+        data.dsh.profile.bundles = bundles.filter((b) => b !== name && b !== legacyName);
       }
       writeAtomicTemp(tmpPath, data, pkgPath);
       console.log("CHANGED");
@@ -448,7 +512,7 @@ try {
     }
     const libDst = path.join(dstDir, "lib");
     fs.mkdirSync(libDst, { recursive: true });
-    for (const file of ["index.js", "client.js", "mempipe-worker.py"]) {
+    for (const file of ["index.js", "client.js", "openui-schema.json", "prompt.txt", "mempipe-worker.py"]) {
       const s = path.join(libSrc, file);
       assertReadableNonEmptyFile(s, `lib/${file}`);
       fs.copyFileSync(s, path.join(libDst, file));
@@ -561,6 +625,8 @@ REQUIRED_RUNTIME_FILES = (
     "lib/mempipe/templates/stage_one_input_v2.md",
     "lib/mempipe/templates/stage_one_system_v2.md",
     "lib/mempipe/templates/consolidation_v2.md",
+    "lib/openui-schema.json",
+    "lib/prompt.txt",
     "scripts/rollback-to-v022.mjs",
     "cordis.patch.yml",
     "locale/zh.json",
@@ -582,6 +648,49 @@ def describe_dep_conflict(dep):
     if dep.startswith("file:"):
         return "external file target" if dep[5:].strip() else "empty file target"
     return "external registry or VCS spec"
+
+
+def check_install_dep_conflict(dep, pkg_name, pkg_path, plugin_dir, link_path, link_state, is_legacy):
+    matches_own = False
+    if isinstance(dep, str) and dep.startswith("file:"):
+        raw_target = dep[5:]
+        if raw_target.strip():
+            resolved = os.path.abspath(os.path.join(os.path.dirname(pkg_path), raw_target))
+            real_target = realpath_safe(resolved)
+            real_plugin = realpath_safe(plugin_dir)
+            real_link = realpath_safe(link_path)
+            if dep == f"file:{plugin_dir}" or real_target == real_plugin:
+                matches_own = True
+            elif link_state == "own_copy" and real_target == real_link:
+                matches_own = True
+    if not matches_own:
+        conflict_kind = describe_dep_conflict(dep)
+        label = "Existing legacy dependency entry" if is_legacy else "Existing dependency entry"
+        raise RuntimeError(
+            f'{label} for "{pkg_name}" points to a conflicting target ({conflict_kind}); pass --force to replace.'
+        )
+
+
+def check_uninstall_dep_conflict(dep, pkg_name, pkg_path, plugin_dir, link_path, link_state):
+    if isinstance(dep, str) and dep.startswith("file:"):
+        raw_target = dep[5:]
+        if not raw_target.strip():
+            raise RuntimeError(
+                f'Existing dependency entry for "{pkg_name}" points to a conflicting target (empty file target); pass --force to uninstall.'
+            )
+        resolved = os.path.abspath(os.path.join(os.path.dirname(pkg_path), raw_target))
+        real_target = realpath_safe(resolved)
+        real_plugin = realpath_safe(plugin_dir)
+        real_link = realpath_safe(link_path)
+        if real_target != real_plugin and real_target != real_link and (os.path.exists(resolved) or link_state != "none"):
+            raise RuntimeError(
+                f'Existing dependency entry for "{pkg_name}" points to a conflicting target (external file target); pass --force to uninstall.'
+            )
+    else:
+        conflict_kind = describe_dep_conflict(dep)
+        raise RuntimeError(
+            f'Existing dependency entry for "{pkg_name}" points to a conflicting target ({conflict_kind}); pass --force to uninstall.'
+        )
 
 
 def assert_readable_nonempty_file(file_path, label):
@@ -648,80 +757,95 @@ try:
     elif action == "readlink-resolved":
         print(os.path.realpath(args[0]))
     elif action == "prepare-install":
-        pkg_path, tmp_path, name, dep_spec, plugin_dir, link_path, link_state, force_str = args
+        (
+            pkg_path,
+            tmp_path,
+            name,
+            dep_spec,
+            plugin_dir,
+            link_path,
+            link_state,
+            legacy_name,
+            legacy_link_path,
+            legacy_link_state,
+            force_str,
+        ) = args
         force = force_str == "1"
         data = read_json_obj(pkg_path, "profile package.json")
         validate_profile_obj(data, pkg_path)
         deps = data.get("dependencies")
         has_dep = isinstance(deps, dict) and name in deps
         current_dep = deps.get(name) if has_dep else None
+        has_legacy_dep = bool(legacy_name and isinstance(deps, dict) and legacy_name in deps)
+        current_legacy_dep = deps.get(legacy_name) if has_legacy_dep else None
 
         if has_dep and not force:
-            matches_own = False
-            if isinstance(current_dep, str) and current_dep.startswith("file:"):
-                raw_target = current_dep[5:]
-                if raw_target.strip():
-                    resolved = os.path.abspath(os.path.join(os.path.dirname(pkg_path), raw_target))
-                    real_target = realpath_safe(resolved)
-                    real_plugin = realpath_safe(plugin_dir)
-                    real_link = realpath_safe(link_path)
-                    if current_dep == f"file:{plugin_dir}" or real_target == real_plugin:
-                        matches_own = True
-                    elif link_state == "own_copy" and real_target == real_link:
-                        matches_own = True
-            if not matches_own:
-                conflict_kind = describe_dep_conflict(current_dep)
-                raise RuntimeError(
-                    f'Existing dependency entry for "{name}" points to a conflicting target ({conflict_kind}); pass --force to replace.'
-                )
+            check_install_dep_conflict(current_dep, name, pkg_path, plugin_dir, link_path, link_state, False)
+        if has_legacy_dep and not force:
+            check_install_dep_conflict(
+                current_legacy_dep, legacy_name, pkg_path, plugin_dir, legacy_link_path, legacy_link_state, True
+            )
 
         bundles = (data.get("dsh") or {}).get("profile", {}).get("bundles")
         has_bundle = isinstance(bundles, list) and name in bundles
-        if current_dep == dep_spec and has_bundle:
+        has_legacy_bundle = bool(legacy_name and isinstance(bundles, list) and legacy_name in bundles)
+        if current_dep == dep_spec and has_bundle and not has_legacy_dep and not has_legacy_bundle:
             print("UNCHANGED")
         else:
-            data.setdefault("dependencies", {})[name] = dep_spec
-            bundle_list = data.setdefault("dsh", {}).setdefault("profile", {}).setdefault("bundles", [])
+            dep_map = data.setdefault("dependencies", {})
+            if has_legacy_dep:
+                del dep_map[legacy_name]
+            dep_map[name] = dep_spec
+            profile_obj = data.setdefault("dsh", {}).setdefault("profile", {})
+            bundle_list = profile_obj.setdefault("bundles", [])
+            if has_legacy_bundle:
+                bundle_list = [b for b in bundle_list if b != legacy_name]
+                profile_obj["bundles"] = bundle_list
             if name not in bundle_list:
                 bundle_list.append(name)
             write_atomic_temp(tmp_path, data, pkg_path)
-            print("CHANGED")
+            print("MIGRATED" if (has_legacy_dep or has_legacy_bundle) else "CHANGED")
     elif action == "prepare-uninstall":
-        pkg_path, tmp_path, name, plugin_dir, link_path, link_state, force_str = args
+        (
+            pkg_path,
+            tmp_path,
+            name,
+            plugin_dir,
+            link_path,
+            link_state,
+            legacy_name,
+            legacy_link_path,
+            legacy_link_state,
+            force_str,
+        ) = args
         force = force_str == "1"
         data = read_json_obj(pkg_path, "profile package.json")
         validate_profile_obj(data, pkg_path)
         deps = data.get("dependencies")
         has_dep = isinstance(deps, dict) and name in deps
         current_dep = deps.get(name) if has_dep else None
+        has_legacy_dep = bool(legacy_name and isinstance(deps, dict) and legacy_name in deps)
+        current_legacy_dep = deps.get(legacy_name) if has_legacy_dep else None
         bundles = (data.get("dsh") or {}).get("profile", {}).get("bundles")
         has_bundle = isinstance(bundles, list) and name in bundles
+        has_legacy_bundle = bool(legacy_name and isinstance(bundles, list) and legacy_name in bundles)
 
-        if link_state == "none" and has_dep and not force:
-            if isinstance(current_dep, str) and current_dep.startswith("file:"):
-                raw_target = current_dep[5:]
-                resolved = os.path.abspath(os.path.join(os.path.dirname(pkg_path), raw_target))
-                if (
-                    os.path.realpath(resolved) != os.path.realpath(plugin_dir)
-                    and os.path.realpath(resolved) != os.path.realpath(link_path)
-                    and os.path.exists(resolved)
-                ):
-                    raise RuntimeError(
-                        f'Existing dependency entry for "{name}" points to a conflicting target (external file target); pass --force to uninstall.'
-                    )
-            else:
-                conflict_kind = describe_dep_conflict(current_dep)
-                raise RuntimeError(
-                    f'Existing dependency entry for "{name}" points to a conflicting target ({conflict_kind}); pass --force to uninstall.'
-                )
+        if has_dep and not force:
+            check_uninstall_dep_conflict(current_dep, name, pkg_path, plugin_dir, link_path, link_state)
+        if has_legacy_dep and not force:
+            check_uninstall_dep_conflict(
+                current_legacy_dep, legacy_name, pkg_path, plugin_dir, legacy_link_path, legacy_link_state
+            )
 
-        if not has_dep and not has_bundle:
+        if not has_dep and not has_bundle and not has_legacy_dep and not has_legacy_bundle:
             print("UNCHANGED")
         else:
             if has_dep:
                 del data["dependencies"][name]
-            if has_bundle:
-                data["dsh"]["profile"]["bundles"] = [b for b in bundles if b != name]
+            if has_legacy_dep:
+                del data["dependencies"][legacy_name]
+            if has_bundle or has_legacy_bundle:
+                data["dsh"]["profile"]["bundles"] = [b for b in bundles if b != name and b != legacy_name]
             write_atomic_temp(tmp_path, data, pkg_path)
             print("CHANGED")
     elif action == "copy-plugin":
@@ -750,7 +874,7 @@ try:
             raise RuntimeError(f"缺少插件 lib 目录 ({lib_src})")
         lib_dst = os.path.join(dst_dir, "lib")
         os.makedirs(lib_dst, exist_ok=True)
-        for fname in ("index.js", "client.js", "mempipe-worker.py"):
+        for fname in ("index.js", "client.js", "openui-schema.json", "prompt.txt", "mempipe-worker.py"):
             s = os.path.join(lib_src, fname)
             assert_readable_nonempty_file(s, f"lib/{fname}")
             shutil.copy2(s, os.path.join(lib_dst, fname))
@@ -816,34 +940,51 @@ PROFILE_DIR_ABS="$(run_json_helper "realpath" "$PROFILE_DIR")"
 PKG="$PROFILE_DIR_ABS/package.json"
 NM_DIR="$PROFILE_DIR_ABS/node_modules"
 LINK="$NM_DIR/$NAME"
+LEGACY_LINK="$NM_DIR/$LEGACY_NAME"
 
 if [[ -e "$NM_DIR" && ! -d "$NM_DIR" ]]; then
   echo "错误：$NM_DIR 已存在但不是目录，无法安装。" >&2
   exit 1
 fi
 
-LINK_STATE="none"
-EXISTING_DESC=""
-if [[ -L "$LINK" ]]; then
-  EXISTING_TARGET="$(run_json_helper "readlink-resolved" "$LINK")"
-  if [[ "$EXISTING_TARGET" == "$PLUGIN_DIR" ]]; then
-    LINK_STATE="own_symlink"
-  else
-    LINK_STATE="other_symlink"
-    EXISTING_DESC="软链 → $EXISTING_TARGET"
-  fi
-elif [[ -e "$LINK" ]]; then
-  if [[ -d "$LINK" && -f "$LINK/.daybreak-install.json" ]]; then
-    LINK_STATE="own_copy"
-  else
-    LINK_STATE="other_entry"
-    if [[ -d "$LINK" ]]; then
-      EXISTING_DESC="非本脚本托管的真实目录"
+inspect_link_entry() {
+  local entry_path="$1"
+  local state_var="$2"
+  local desc_var="$3"
+  local state="none"
+  local desc=""
+  if [[ -L "$entry_path" ]]; then
+    local target
+    target="$(run_json_helper "readlink-resolved" "$entry_path")"
+    if [[ "$target" == "$PLUGIN_DIR" ]]; then
+      state="own_symlink"
     else
-      EXISTING_DESC="非目录文件"
+      state="other_symlink"
+      desc="外部软链"
+    fi
+  elif [[ -e "$entry_path" ]]; then
+    if [[ -d "$entry_path" && -f "$entry_path/.daybreak-install.json" ]]; then
+      state="own_copy"
+    else
+      state="other_entry"
+      if [[ -d "$entry_path" ]]; then
+        desc="非本脚本托管的真实目录"
+      else
+        desc="非目录文件"
+      fi
     fi
   fi
-fi
+  printf -v "$state_var" '%s' "$state"
+  printf -v "$desc_var" '%s' "$desc"
+}
+
+LINK_STATE="none"
+EXISTING_DESC=""
+inspect_link_entry "$LINK" LINK_STATE EXISTING_DESC
+
+LEGACY_LINK_STATE="none"
+LEGACY_EXISTING_DESC=""
+inspect_link_entry "$LEGACY_LINK" LEGACY_LINK_STATE LEGACY_EXISTING_DESC
 
 safe_remove_path() {
   local target="$1"
@@ -861,6 +1002,7 @@ TMP_PKG=""
 ORIG_PKG_BAK=""
 STAGE_DIR=""
 OLD_LINK_BAK=""
+LEGACY_LINK_BAK=""
 CREATED_NM=0
 NEW_LINK_PLACED=0
 PKG_COMMITTED=0
@@ -879,6 +1021,9 @@ cleanup_on_exit() {
     fi
     if [[ -n "$OLD_LINK_BAK" && ( -L "$OLD_LINK_BAK" || -e "$OLD_LINK_BAK" ) ]]; then
       mv "$OLD_LINK_BAK" "$LINK"
+    fi
+    if [[ -n "$LEGACY_LINK_BAK" && ( -L "$LEGACY_LINK_BAK" || -e "$LEGACY_LINK_BAK" ) ]]; then
+      mv "$LEGACY_LINK_BAK" "$LEGACY_LINK"
     fi
     if [[ "$CREATED_NM" -eq 1 && -d "$NM_DIR" ]]; then
       rmdir "$NM_DIR" 2>/dev/null || true
@@ -899,7 +1044,11 @@ trap cleanup_on_exit EXIT
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   if [[ ( "$LINK_STATE" == "other_symlink" || "$LINK_STATE" == "other_entry" ) && "$FORCE" -ne 1 ]]; then
-    echo "拒绝卸载：$LINK 为${EXISTING_DESC}。如确认移除，请追加 --force。" >&2
+    echo "拒绝卸载：node_modules/${NAME} 为${EXISTING_DESC}。如确认移除，请追加 --force。" >&2
+    exit 1
+  fi
+  if [[ ( "$LEGACY_LINK_STATE" == "other_symlink" || "$LEGACY_LINK_STATE" == "other_entry" ) && "$FORCE" -ne 1 ]]; then
+    echo "拒绝卸载旧版包 ${LEGACY_NAME}：node_modules/${LEGACY_NAME} 为${LEGACY_EXISTING_DESC}。如确认移除，请追加 --force。" >&2
     exit 1
   fi
   if [[ ! -w "$PKG" ]]; then
@@ -908,7 +1057,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   fi
 
   TMP_PKG="$(mktemp "$PROFILE_DIR_ABS/.package.json.tmp.XXXXXX")"
-  PKG_STATUS="$(run_json_helper "prepare-uninstall" "$PKG" "$TMP_PKG" "$NAME" "$PLUGIN_DIR" "$LINK" "$LINK_STATE" "$FORCE")"
+  PKG_STATUS="$(run_json_helper "prepare-uninstall" "$PKG" "$TMP_PKG" "$NAME" "$PLUGIN_DIR" "$LINK" "$LINK_STATE" "$LEGACY_NAME" "$LEGACY_LINK" "$LEGACY_LINK_STATE" "$FORCE")"
 
   ORIG_PKG_BAK="$(mktemp "$PROFILE_DIR_ABS/.package.json.orig.XXXXXX")"
   cp -p "$PKG" "$ORIG_PKG_BAK"
@@ -917,6 +1066,10 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   if [[ "$LINK_STATE" != "none" ]]; then
     OLD_LINK_BAK="$NM_DIR/.${NAME}.uninstall.$$"
     mv "$LINK" "$OLD_LINK_BAK"
+  fi
+  if [[ "$LEGACY_LINK_STATE" != "none" ]]; then
+    LEGACY_LINK_BAK="$NM_DIR/.${LEGACY_NAME}.uninstall.$$"
+    mv "$LEGACY_LINK" "$LEGACY_LINK_BAK"
   fi
   if [[ "$PKG_STATUS" == "CHANGED" ]]; then
     mv -f "$TMP_PKG" "$PKG"
@@ -931,9 +1084,13 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   fi
   safe_remove_path "$OLD_LINK_BAK"
   OLD_LINK_BAK=""
+  safe_remove_path "$LEGACY_LINK_BAK"
+  LEGACY_LINK_BAK=""
 
-  if [[ "$LINK_STATE" == "none" && "$PKG_STATUS" == "UNCHANGED" ]]; then
+  if [[ "$LINK_STATE" == "none" && "$LEGACY_LINK_STATE" == "none" && "$PKG_STATUS" == "UNCHANGED" ]]; then
     echo "profile (${PROFILE_DIR_ABS}) 中未挂载 ${NAME}，无需变更。"
+  elif [[ "$LEGACY_LINK_STATE" != "none" ]]; then
+    echo "已从 profile (${PROFILE_DIR_ABS}) 移除 ${NAME} 及旧版 ${LEGACY_NAME}。"
   else
     echo "已从 profile (${PROFILE_DIR_ABS}) 移除 ${NAME}。"
   fi
@@ -944,7 +1101,11 @@ fi
 
 # Install path
 if [[ ( "$LINK_STATE" == "other_symlink" || "$LINK_STATE" == "other_entry" ) && "$FORCE" -ne 1 ]]; then
-  echo "拒绝覆盖：${LINK} 已存在且为${EXISTING_DESC}。如需替换请使用 --force。" >&2
+  echo "拒绝覆盖：node_modules/${NAME} 已存在且为${EXISTING_DESC}。如需替换请使用 --force。" >&2
+  exit 1
+fi
+if [[ ( "$LEGACY_LINK_STATE" == "other_symlink" || "$LEGACY_LINK_STATE" == "other_entry" ) && "$FORCE" -ne 1 ]]; then
+  echo "拒绝迁移旧版包 ${LEGACY_NAME}：node_modules/${LEGACY_NAME} 为${LEGACY_EXISTING_DESC}。如需替换请使用 --force。" >&2
   exit 1
 fi
 
@@ -960,7 +1121,7 @@ else
 fi
 
 TMP_PKG="$(mktemp "$PROFILE_DIR_ABS/.package.json.tmp.XXXXXX")"
-PKG_STATUS="$(run_json_helper "prepare-install" "$PKG" "$TMP_PKG" "$NAME" "$DEP_SPEC" "$PLUGIN_DIR" "$LINK" "$LINK_STATE" "$FORCE")"
+PKG_STATUS="$(run_json_helper "prepare-install" "$PKG" "$TMP_PKG" "$NAME" "$DEP_SPEC" "$PLUGIN_DIR" "$LINK" "$LINK_STATE" "$LEGACY_NAME" "$LEGACY_LINK" "$LEGACY_LINK_STATE" "$FORCE")"
 
 ORIG_PKG_BAK="$(mktemp "$PROFILE_DIR_ABS/.package.json.orig.XXXXXX")"
 cp -p "$PKG" "$ORIG_PKG_BAK"
@@ -993,7 +1154,12 @@ else
   NEW_LINK_PLACED=1
 fi
 
-if [[ "$PKG_STATUS" == "CHANGED" ]]; then
+if [[ "$LEGACY_LINK_STATE" != "none" ]]; then
+  LEGACY_LINK_BAK="$NM_DIR/.${LEGACY_NAME}.migrate.$$"
+  mv "$LEGACY_LINK" "$LEGACY_LINK_BAK"
+fi
+
+if [[ "$PKG_STATUS" != "UNCHANGED" ]]; then
   mv -f "$TMP_PKG" "$PKG"
   TMP_PKG=""
   PKG_COMMITTED=1
@@ -1001,19 +1167,24 @@ fi
 
 COMMITTED=1
 
-if [[ "$PKG_STATUS" == "CHANGED" ]]; then
+if [[ "$PKG_STATUS" != "UNCHANGED" ]]; then
   mv -f "$ORIG_PKG_BAK" "$PKG.bak-immersive"
   ORIG_PKG_BAK=""
 fi
 safe_remove_path "$OLD_LINK_BAK"
 OLD_LINK_BAK=""
+safe_remove_path "$LEGACY_LINK_BAK"
+LEGACY_LINK_BAK=""
 
 if [[ "$MODE" == "symlink" ]]; then
   echo "已链接 ${LINK} → ${PLUGIN_DIR}"
 else
   echo "已复制安装到 ${LINK}"
 fi
-if [[ "$PKG_STATUS" == "CHANGED" ]]; then
+if [[ "$PKG_STATUS" == "MIGRATED" || "$LEGACY_LINK_STATE" != "none" ]]; then
+  echo "已自动从旧版包 ${LEGACY_NAME} 平滑迁移至 ${NAME}（用户数据目录 ${DSH_ROOT}/storages/immersive-companion/ 已完整保留）"
+fi
+if [[ "$PKG_STATUS" != "UNCHANGED" ]]; then
   echo "已原子更新 ${PKG}（最新备份：${PKG}.bak-immersive）"
 else
   echo "profile 配置已是最新，未重复写入 ${PKG}"

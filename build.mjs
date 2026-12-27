@@ -1,5 +1,5 @@
 /**
- * Build dsh-immersive-companion (Daybreak for DSH) into the bundle shape the dsh web shell loads.
+ * Build daybreak-for-dsh (Daybreak for DSH) into the bundle shape the dsh web shell loads.
  *
  *   esbuild --format=cjs  →  `var react = require("react")` for externals
  *   wrap                  →  window.__ModuleLoader__.load({ id, factory })
@@ -16,8 +16,95 @@ import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promi
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
-const ID = 'dsh-immersive-companion'
+const ID = 'daybreak-for-dsh'
 const require = createRequire(import.meta.url)
+
+const MAX_CSS_JS_LINE = 500
+const OBFUSCATED_SIZE_THRESHOLD = 100 * 1024
+const MAX_BUNDLE_LINE_LEN = 2000
+const OBFUSCATED_PATTERN = /\b_0x[0-9a-f]+\b|eval\s*\(/i
+
+/**
+ * Convert a CSS file into a multi-line JS module whose every emitted line is
+ * <= 500 chars. esbuild's built-in `text` loader emits one 24KB+ single-line
+ * string literal even with `minify: false`, which triggers dsh-go-market's
+ * 2000-char line length check for >100 KiB JS bundles.
+ */
+function cssToMultilineModule(rawCss) {
+  const lines = rawCss.replace(/\r\n/g, '\n').split('\n')
+  const items = lines.map((line) => {
+    const encoded = JSON.stringify(line)
+    // Account for leading "  " and trailing "," (3 chars)
+    if (encoded.length + 3 <= MAX_CSS_JS_LINE) {
+      return `  ${encoded}`
+    }
+    const parts = []
+    let idx = 0
+    while (idx < line.length) {
+      let chunkLen = Math.min(360, line.length - idx)
+      if (idx + chunkLen < line.length) {
+        const code = line.charCodeAt(idx + chunkLen - 1)
+        if (code >= 0xd800 && code <= 0xdbff) chunkLen -= 1
+      }
+      let slice = line.slice(idx, idx + chunkLen)
+      let partEncoded = JSON.stringify(slice)
+      while (partEncoded.length + 5 > MAX_CSS_JS_LINE && chunkLen > 1) {
+        chunkLen = Math.max(1, Math.floor(chunkLen / 2))
+        if (idx + chunkLen < line.length) {
+          const code = line.charCodeAt(idx + chunkLen - 1)
+          if (code >= 0xd800 && code <= 0xdbff && chunkLen > 1) chunkLen -= 1
+        }
+        slice = line.slice(idx, idx + chunkLen)
+        partEncoded = JSON.stringify(slice)
+      }
+      parts.push(`    ${partEncoded}`)
+      idx += chunkLen
+    }
+    return `  [\n${parts.join(',\n')}\n  ].join("")`
+  })
+  return `export default [\n${items.join(',\n')}\n].join("\\n");\n`
+}
+
+function cssMultilineTextPlugin() {
+  return {
+    name: 'css-multiline-text',
+    setup(buildApi) {
+      buildApi.onLoad({ filter: /\.css$/ }, async (args) => {
+        const css = await readFile(args.path, 'utf8')
+        return {
+          contents: cssToMultilineModule(css),
+          loader: 'js',
+        }
+      })
+    },
+  }
+}
+
+async function assertBundlePassesMarketGate(filePath) {
+  const bytes = await readFile(filePath)
+  if (bytes.length <= OBFUSCATED_SIZE_THRESHOLD) return
+  const source = bytes.toString('utf8')
+  const lines = source.split('\n')
+  let worstLineNo = -1
+  let worstLineLen = 0
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].length > worstLineLen) {
+      worstLineLen = lines[i].length
+      worstLineNo = i + 1
+    }
+  }
+  if (worstLineLen > MAX_BUNDLE_LINE_LEN) {
+    throw new Error(
+      `dsh-go-market gate failed for ${filePath}: line ${worstLineNo} is ${worstLineLen} chars (limit ${MAX_BUNDLE_LINE_LEN})`,
+    )
+  }
+  const match = source.match(OBFUSCATED_PATTERN)
+  if (match) {
+    throw new Error(
+      `dsh-go-market gate failed for ${filePath}: matched forbidden pattern ${JSON.stringify(match[0])}`,
+    )
+  }
+}
 
 const MEMPIPE_SRC = 'src/server/mempipe'
 const MEMPIPE_DEST = 'lib/mempipe'
@@ -124,7 +211,11 @@ const exportedSchema = {
   root: schemaMod.exports.library.root,
   schema: schemaMod.exports.library.toJSONSchema(),
 }
-await writeFile('src/server/openui-schema.json', JSON.stringify(exportedSchema))
+await mkdir('lib', { recursive: true })
+const formattedSchema = JSON.stringify(exportedSchema, null, 2) + '\n'
+await writeFile('src/server/openui-schema.json', formattedSchema)
+await writeFile('lib/openui-schema.json', formattedSchema)
+await copyFile('src/server/prompt.txt', 'lib/prompt.txt')
 
 let outLength = 0
 try {
@@ -136,8 +227,9 @@ try {
     target: ['chrome120'],
     jsx: 'automatic',
     charset: 'utf8',
-    loader: { '.css': 'text', '.txt': 'text' },
-    minify: true,
+    loader: { '.txt': 'text' },
+    plugins: [cssMultilineTextPlugin()],
+    minify: false,
     external: [
       'react',
       'react/jsx-runtime',
@@ -179,6 +271,9 @@ try {
 } finally {
   await rm('lib/.bundle.cjs', { force: true })
 }
+
+await assertBundlePassesMarketGate('lib/index.js')
+await assertBundlePassesMarketGate('lib/client.js')
 
 await copyFile('src/server/mempipe-worker.py', 'lib/mempipe-worker.py')
 const kernelFilesCount = await syncMempipeKernel()

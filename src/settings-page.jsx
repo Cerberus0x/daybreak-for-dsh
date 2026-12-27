@@ -1,5 +1,5 @@
 /**
- * Native DSH Plugin Configuration page (`plugins.bundle.config`, key `dsh-immersive-companion`).
+ * Native DSH Plugin Configuration page (`plugins.bundle.config`, key `daybreak-for-dsh`).
  *
  * Written in plain everyday Chinese for normal users:
  *   - Where new conversations save notes by default
@@ -1638,11 +1638,11 @@ export function SettingsPage(props) {
 export function applySettings(ctx) {
   try {
     ctx.effect(() => {
-      for (const stale of document.querySelectorAll('style[data-plugin="dsh-immersive-companion-settings"]')) {
+      for (const stale of document.querySelectorAll('style[data-plugin="daybreak-for-dsh-settings"]')) {
         stale.remove()
       }
       const style = document.createElement('style')
-      style.dataset.plugin = 'dsh-immersive-companion-settings'
+      style.dataset.plugin = 'daybreak-for-dsh-settings'
       style.textContent = SETTINGS_STYLE
       document.head.appendChild(style)
       return () => style.remove()
@@ -1654,7 +1654,7 @@ export function applySettings(ctx) {
   try {
     ctx.slots.inject('plugins.bundle.config', () =>
       ctx.slots.register(
-        { name: 'plugins.bundle.config', key: 'dsh-immersive-companion' },
+        { name: 'plugins.bundle.config', key: 'daybreak-for-dsh' },
         SettingsPage,
       ),
     )

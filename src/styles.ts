@@ -7,7 +7,7 @@
  * esbuild's text loader turns each file into a string, and we inject it once.
  */
 import componentsCss from './vendor/openui/components/components.css'
-import katexCss from 'katex/dist/katex.min.css'
+import katexCss from 'katex/dist/katex.css'
 import themeCss from './vendor/openui/components/theme.css'
 
 export const PLUGIN_ID = '@local/dsh-openui'
@@ -15,7 +15,7 @@ export const CSS_TAG_ID = `${PLUGIN_ID}/openui.css`
 
 // KaTeX's @font-face rules point at woff files we do not ship, which would only
 // produce 404s; strip them so math falls back to the system serif stack.
-const katexNoFonts = katexCss.replace(/@font-face\{[^}]*\}/g, '')
+const katexNoFonts = katexCss.replace(/@font-face\s*\{[^}]*\}/g, '')
 
 // dsh: rebind the OpenUI palette to the host's design tokens. theme.css keys its dark
 // block off [data-theme=dark], while DSH switches body[data-ds-dark-theme]; without
