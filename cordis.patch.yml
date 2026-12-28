@@ -3,4 +3,4 @@
 # ./client, where it registers into the `shell.overlay` list slot.
 - insert:
     - id: immersive-companion
-      name: dsh-immersive-companion
+      name: daybreak-for-dsh

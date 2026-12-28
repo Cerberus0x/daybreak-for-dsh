@@ -11,10 +11,34 @@
  * reads them from the session log through the `tool.call.toolview` slot and
  * renders them with <Renderer>.
  */
+import { readFileSync } from 'node:fs'
 import { createParser } from '@openuidev/lang-core'
 import { findingFromParseError, lintProgram, MAX_PROGRAM_CHARS, normalizeOpenuiProgram } from '../lint.ts'
-import openuiSchema from './openui-schema.json'
-import PROMPT from './prompt.txt'
+import {
+  buildDshGoToolCard,
+  CARD_MAX_BYTES,
+  createCardActionHub,
+  extractCardActions,
+  toolCard,
+} from './dsh-go-openui.js'
+
+function readOpenuiAsset(filename) {
+  const candidates = [
+    new URL(`./${filename}`, import.meta.url),
+    new URL(`../src/server/${filename}`, import.meta.url),
+  ]
+  for (const url of candidates) {
+    try {
+      return readFileSync(url, 'utf8')
+    } catch {
+      // try next path
+    }
+  }
+  throw new Error(`Unable to locate OpenUI asset: ${filename}`)
+}
+
+const openuiSchema = JSON.parse(readOpenuiAsset('openui-schema.json'))
+const PROMPT = readOpenuiAsset('prompt.txt')
 
 // 900 sits after DSH's own guidance (< 1000) and before the persona suffix (10200).
 const PROMPT_ORDER = 900
@@ -68,7 +92,7 @@ export function validateOpenuiProgram(program) {
   if (findings.length > 0) {
     return { ok: false, findings, repair: formatServerRepair(findings) }
   }
-  return { ok: true, findings: [], program: fixed }
+  return { ok: true, findings: [], program: fixed, parsed }
 }
 
 const TOOL_DESCRIPTION = [
@@ -98,6 +122,22 @@ export function registerOpenui(ctx) {
   })
 
   const failuresBySession = new Map()
+  const cardActionHub = createCardActionHub({
+    maxSessions: 64,
+    maxActionsPerSession: 8,
+    maxTextChars: 1500,
+  })
+
+  const buildPresentationMeta = toolCard(
+    (args, value) => {
+      if (!value || value.ok !== true) return null
+      return buildDshGoToolCard(args && args.program, {
+        parser: getParser(),
+        schema: openuiSchema.schema,
+      })
+    },
+    { maxBytes: CARD_MAX_BYTES },
+  )
 
   const tool = ({
     name: 'render_ui',
@@ -128,6 +168,7 @@ export function registerOpenui(ctx) {
         }
         return [{ type: 'text', text: 'UI rendered to the user.' }]
       },
+      presentationMeta: buildPresentationMeta,
     },
     async execute(args, exec) {
       const sessionKey = String((exec && exec.agent && exec.agent.id) || '__default__')
@@ -153,6 +194,12 @@ export function registerOpenui(ctx) {
         }
       }
       failuresBySession.delete(sessionKey)
+      try {
+        const actions = extractCardActions(validation.parsed, { schema: openuiSchema.schema })
+        cardActionHub.set(sessionKey, actions)
+      } catch {
+        // Never fail render_ui execution if action extraction encounters an edge case.
+      }
       return { ok: true }
     },
   })
@@ -160,4 +207,18 @@ export function registerOpenui(ctx) {
   ctx.inject(['tools'], (sub) => {
     sub.effect(() => sub.tools.register(tool), 'immersive: render_ui')
   })
+
+  return {
+    getCardActions(sessionId) {
+      return cardActionHub.get(sessionId)
+    },
+    clearSession(sessionId) {
+      const key = String(sessionId || '__default__')
+      failuresBySession.delete(key)
+      cardActionHub.clear(key)
+    },
+    subscribeCardActions(listener) {
+      return cardActionHub.subscribe(listener)
+    },
+  }
 }

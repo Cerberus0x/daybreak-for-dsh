@@ -1368,7 +1368,7 @@ export function Panel() {
     try {
       const nav = pluginNav || (hostCtx && hostCtx.pluginNavigation)
       if (nav && typeof nav.openBundle === 'function') {
-        nav.openBundle('dsh-immersive-companion')
+        nav.openBundle('daybreak-for-dsh')
         return
       }
     } catch {
@@ -1687,7 +1687,7 @@ export function applyPanel(ctx) {
   try {
     ctx.effect(() => {
       const style = document.createElement('style')
-      style.dataset.plugin = 'dsh-immersive-companion'
+      style.dataset.plugin = 'daybreak-for-dsh'
       style.textContent = STYLE
       document.head.appendChild(style)
       return () => style.remove()

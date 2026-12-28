@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -9,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -39,17 +41,18 @@ test('P0-2 & P1-2: repository governance, standalone node_modules, clean lib/mem
 
   // 2. package.json engines & files
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.name, 'dsh-immersive-companion')
+  assert.equal(pkg.name, 'daybreak-for-dsh')
   assert.equal(pkg.engines && pkg.engines.node, '>=22.18.0')
   for (const entry of [
     'lib/index.js',
     'lib/client.js',
+    'lib/openui-schema.json',
+    'lib/prompt.txt',
     'lib/assets/**/*',
     'lib/mempipe-worker.py',
     'lib/mempipe/**/*',
     'locale/*.json',
     'cordis.patch.yml',
-    'install.sh',
     'scripts/rollback-to-v022.mjs',
     'README.md',
     'README.en.md',
@@ -57,6 +60,8 @@ test('P0-2 & P1-2: repository governance, standalone node_modules, clean lib/mem
   ]) {
     assert.ok(Array.isArray(pkg.files) && pkg.files.includes(entry), `package.json files missing ${entry}`)
   }
+  assert.equal(existsSync(join(ROOT, 'install.sh')), true, 'install.sh must exist in repo root')
+  assert.equal(pkg.files.includes('install.sh'), false, 'install.sh must NOT be listed in package.json files')
 
   // 3. Standalone node_modules directory (not an absolute developer symlink)
   const nmStat = lstatSync(join(ROOT, 'node_modules'))
@@ -139,11 +144,11 @@ test('P1-1: install.sh handles custom DSH_HOME/profile with spaces, missing node
       encoding: 'utf8',
     })
     assert.equal(instRes.status, 0, instRes.stderr)
-    const linkPath = join(profileDir, 'node_modules', 'dsh-immersive-companion')
+    const linkPath = join(profileDir, 'node_modules', 'daybreak-for-dsh')
     assert.equal(lstatSync(linkPath).isSymbolicLink(), true)
     const pkgAfter = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
-    assert.ok(pkgAfter.dependencies['dsh-immersive-companion'].startsWith('file:'))
-    assert.ok(pkgAfter.dsh.profile.bundles.includes('dsh-immersive-companion'))
+    assert.ok(pkgAfter.dependencies['daybreak-for-dsh'].startsWith('file:'))
+    assert.ok(pkgAfter.dsh.profile.bundles.includes('daybreak-for-dsh'))
 
     // 3. Re-running install is idempotent
     const repeatRes = spawnSync('bash', [installScript, '--profile', 'work-prof'], {
@@ -161,8 +166,8 @@ test('P1-1: install.sh handles custom DSH_HOME/profile with spaces, missing node
     assert.equal(uninstRes.status, 0, uninstRes.stderr)
     assert.equal(existsSync(linkPath), false)
     const pkgUninst = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
-    assert.equal(pkgUninst.dependencies['dsh-immersive-companion'], undefined)
-    assert.equal(pkgUninst.dsh.profile.bundles.includes('dsh-immersive-companion'), false)
+    assert.equal(pkgUninst.dependencies['daybreak-for-dsh'], undefined)
+    assert.equal(pkgUninst.dsh.profile.bundles.includes('daybreak-for-dsh'), false)
     assert.equal(readFileSync(join(storagesDir, 'sentinel.txt'), 'utf8'), 'keep-user-memory')
 
     // 5. Refuses to overwrite unmanaged directory or external symlink without --force; succeeds with --force
@@ -183,6 +188,8 @@ test('P1-1: install.sh handles custom DSH_HOME/profile with spaces, missing node
     assert.equal(forcedCopyRes.status, 0, forcedCopyRes.stderr)
     assert.equal(lstatSync(linkPath).isSymbolicLink(), false)
     assert.equal(existsSync(join(linkPath, '.daybreak-install.json')), true)
+    assert.equal(existsSync(join(linkPath, 'lib', 'openui-schema.json')), true)
+    assert.equal(existsSync(join(linkPath, 'lib', 'prompt.txt')), true)
     assert.equal(existsSync(join(linkPath, 'lib', 'mempipe', 'mempipe.py')), true)
     assert.equal(existsSync(join(linkPath, 'lib', 'mempipe', 'migrator.py')), true)
     assert.equal(existsSync(join(linkPath, 'scripts', 'rollback-to-v022.mjs')), true)
@@ -198,7 +205,7 @@ test('P1-1: install.sh handles custom DSH_HOME/profile with spaces, missing node
       encoding: 'utf8',
     })
     assert.notEqual(badJsonRes.status, 0)
-    assert.equal(existsSync(join(badProfile, 'node_modules', 'dsh-immersive-companion')), false)
+    assert.equal(existsSync(join(badProfile, 'node_modules', 'daybreak-for-dsh')), false)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -281,6 +288,8 @@ test('close-verifier: npm pack tarball includes full Apache-2.0 license, root MI
       'package/LICENSE',
       'package/lib/index.js',
       'package/lib/client.js',
+      'package/lib/openui-schema.json',
+      'package/lib/prompt.txt',
       'package/lib/assets/daybreak-serif.woff2',
       'package/lib/assets/LICENSE-OFL-1.1.txt',
       'package/lib/mempipe-worker.py',
@@ -292,6 +301,7 @@ test('close-verifier: npm pack tarball includes full Apache-2.0 license, root MI
     ]) {
       assert.ok(tarEntries.includes(required), `tarball missing ${required}`)
     }
+    assert.equal(tarEntries.includes('package/install.sh'), false, 'tarball must NOT ship install.sh')
 
     const extractDir = join(work, 'extracted')
     mkdirSync(extractDir, { recursive: true })
@@ -321,7 +331,7 @@ test('close-verifier: install.sh fails on missing lib/index.js or LICENSE-APACHE
     for (const relDrop of runtimeFilesToDrop) {
       const pluginCopy = join(work, 'plugin-drop-' + relDrop.replace(/[^a-z0-9]/gi, '_'))
       mkdirSync(pluginCopy, { recursive: true })
-      for (const item of ['package.json', 'install.sh', 'cordis.patch.yml', 'LICENSE', 'locale', 'lib']) {
+      for (const item of ['package.json', 'install.sh', 'cordis.patch.yml', 'LICENSE', 'locale', 'lib', 'scripts']) {
         cpSync(join(ROOT, item), join(pluginCopy, item), { recursive: true })
       }
       rmSync(join(pluginCopy, relDrop), { force: true })
@@ -337,13 +347,13 @@ test('close-verifier: install.sh fails on missing lib/index.js or LICENSE-APACHE
       }
     }
 
-    // 2. Profile without node_modules directory but existing external dependencies["dsh-immersive-companion"]
+    // 2. Profile without node_modules directory but existing external dependencies["daybreak-for-dsh"]
     const extProfile = join(work, 'ext-profile-no-nm')
     mkdirSync(extProfile, { recursive: true })
     const initialPkg = {
       name: 'dsh-ext',
       version: '1.0.0',
-      dependencies: { 'dsh-immersive-companion': '^9.9.9' },
+      dependencies: { 'daybreak-for-dsh': '^9.9.9' },
       dsh: { profile: { bundles: [] } },
     }
     writeFileSync(join(extProfile, 'package.json'), JSON.stringify(initialPkg, null, 2))
@@ -356,7 +366,7 @@ test('close-verifier: install.sh fails on missing lib/index.js or LICENSE-APACHE
     assert.notEqual(blocked.status, 0)
     assert.ok((blocked.stderr + blocked.stdout).includes('--force'))
     assert.equal(
-      JSON.parse(readFileSync(join(extProfile, 'package.json'), 'utf8')).dependencies['dsh-immersive-companion'],
+      JSON.parse(readFileSync(join(extProfile, 'package.json'), 'utf8')).dependencies['daybreak-for-dsh'],
       '^9.9.9',
     )
 
@@ -365,7 +375,7 @@ test('close-verifier: install.sh fails on missing lib/index.js or LICENSE-APACHE
     mkdirSync(otherPluginDir, { recursive: true })
     writeFileSync(
       join(extProfile, 'package.json'),
-      JSON.stringify({ name: 'dsh-ext', version: '1.0.0', dependencies: { 'dsh-immersive-companion': `file:${otherPluginDir}` } }, null, 2),
+      JSON.stringify({ name: 'dsh-ext', version: '1.0.0', dependencies: { 'daybreak-for-dsh': `file:${otherPluginDir}` } }, null, 2),
     )
     const blockedExtFile = spawnSync('bash', [join(ROOT, 'install.sh'), '--profile-dir', extProfile], {
       env: Object.assign({}, process.env, { DSH_HOME: dshHome }),
@@ -381,7 +391,7 @@ test('close-verifier: install.sh fails on missing lib/index.js or LICENSE-APACHE
     })
     assert.equal(forced.status, 0, forced.stderr)
     const updatedPkg = JSON.parse(readFileSync(join(extProfile, 'package.json'), 'utf8'))
-    assert.ok(updatedPkg.dependencies['dsh-immersive-companion'].startsWith('file:'))
+    assert.ok(updatedPkg.dependencies['daybreak-for-dsh'].startsWith('file:'))
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -424,7 +434,7 @@ test('close-verifier: render-program.mjs rejects body-only "iui-fake" without .i
 
     const stubClient = `
       window.__ModuleLoader__.load({
-        id: 'dsh-immersive-companion',
+        id: 'daybreak-for-dsh',
         factory: (req) => ({
           apply(ctx) {
             const R = req('react');
@@ -494,7 +504,7 @@ test('P1-i, P1-h, P2: package-lock node engine sync, install.sh redacted conflic
     })
 
     const conflictValues = [
-      `git+https://robot:${secretToken}@${secretHost}/org/dsh-immersive-companion.git`,
+      `git+https://robot:${secretToken}@${secretHost}/org/daybreak-for-dsh.git`,
       `file:${secretFileTarget}`,
       { bad: secretToken },
     ]
@@ -509,7 +519,7 @@ test('P1-i, P1-h, P2: package-lock node engine sync, install.sh redacted conflic
             {
               name: 'redact-profile',
               version: '1.0.0',
-              dependencies: { 'dsh-immersive-companion': depVal },
+              dependencies: { 'daybreak-for-dsh': depVal },
             },
             null,
             2,
@@ -525,7 +535,7 @@ test('P1-i, P1-h, P2: package-lock node engine sync, install.sh redacted conflic
           })
           assert.notEqual(res.status, 0, `${envLabel} ${args.join(' ')} must fail on conflicting dep`)
           const combined = res.stdout + '\n' + res.stderr
-          assert.ok(combined.includes('dsh-immersive-companion'), `${envLabel} error should name package`)
+          assert.ok(combined.includes('daybreak-for-dsh'), `${envLabel} error should name package`)
           assert.ok(combined.includes('--force'), `${envLabel} error should mention --force`)
           assert.equal(combined.includes(secretToken), false, `${envLabel} must never echo secret token`)
           assert.equal(combined.includes(secretHost), false, `${envLabel} must never echo secret host`)
@@ -547,7 +557,7 @@ test('P1-i, P1-h, P2: package-lock node engine sync, install.sh redacted conflic
 
     const stubClient = `
       window.__ModuleLoader__.load({
-        id: 'dsh-immersive-companion',
+        id: 'daybreak-for-dsh',
         factory: (req) => ({
           apply(ctx) {
             const R = req('react');
@@ -591,6 +601,332 @@ test('P1-i, P1-h, P2: package-lock node engine sync, install.sh redacted conflic
       encoding: 'utf8',
     })
     assert.notEqual(fallbackRes.status, 0, 'HTML with data-openui-fallback="true" must still be rejected')
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+})
+
+test('dsh-go-market: built lib/index.js and lib/client.js pass anti-obfuscation gate (0 lines > 2000 chars, 0 _0x/eval matches)', () => {
+  const obfRe = /\b_0x[0-9a-f]+\b|eval\s*\(/i
+  for (const rel of ['lib/index.js', 'lib/client.js']) {
+    const abs = join(ROOT, rel)
+    assert.equal(existsSync(abs), true, `${rel} must be built`)
+    const content = readFileSync(abs, 'utf8')
+    assert.ok(Buffer.byteLength(content, 'utf8') > 100 * 1024, `${rel} expected > 100 KiB`)
+
+    const lines = content.split(/\r?\n/)
+    let overCount = 0
+    let maxLen = 0
+    for (const line of lines) {
+      if (line.length > maxLen) maxLen = line.length
+      if (line.length > 2000) overCount += 1
+    }
+    assert.equal(overCount, 0, `${rel} must have 0 lines > 2000 chars (found ${overCount}, max=${maxLen})`)
+
+    const match = obfRe.exec(content)
+    assert.equal(match, null, `${rel} must have 0 obfuscated _0x/eval( matches (got ${match ? match[0] : 'none'})`)
+  }
+})
+
+test('v0.3.1: install.sh legacy dsh-immersive-companion atomic migration, redaction, --force, LEGACY_LINK_BAK rollback, and dual --uninstall on Node and Python branches', () => {
+  const work = mkdtempSync(join(tmpdir(), 'ic-legacy-mig-'))
+  try {
+    const installScript = join(ROOT, 'install.sh')
+    const pythonDir = dirname(execFileSync('which', ['python3'], { encoding: 'utf8' }).trim())
+    const pyOnlyBin = join(work, 'py-only-bin')
+    mkdirSync(pyOnlyBin, { recursive: true })
+    symlinkSync(join(pythonDir, 'python3'), join(pyOnlyBin, 'python3'))
+
+    // Confirm pyOnlyBin PATH truly excludes node so Python helper branch executes
+    const nodeCheck = spawnSync('bash', ['-c', 'command -v node'], {
+      env: { PATH: `${pyOnlyBin}:/bin:/usr/bin` },
+      encoding: 'utf8',
+    })
+    assert.notEqual(nodeCheck.status, 0, 'python-only PATH must not resolve node')
+
+    const mvPath = execFileSync('which', ['mv'], { encoding: 'utf8' }).trim()
+    const failMvBin = join(work, 'fail-mv-bin')
+    mkdirSync(failMvBin, { recursive: true })
+    const mvWrapperPath = join(failMvBin, 'mv')
+    writeFileSync(
+      mvWrapperPath,
+      [
+        '#!/usr/bin/env bash',
+        'for a in "$@"; do',
+        '  case "$a" in',
+        '    *.package.json.tmp.*) echo "simulated mv commit failure" >&2; exit 1 ;;',
+        '  esac',
+        'done',
+        `exec ${JSON.stringify(mvPath)} "$@"`,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    chmodSync(mvWrapperPath, 0o755)
+
+    const branches = [
+      {
+        label: 'node-branch',
+        makeEnv: (dshHome) => Object.assign({}, process.env, { DSH_HOME: dshHome }),
+        makeRollbackEnv: (dshHome) =>
+          Object.assign({}, process.env, {
+            DSH_HOME: dshHome,
+            PATH: `${failMvBin}:${process.env.PATH || '/bin:/usr/bin'}`,
+          }),
+      },
+      {
+        label: 'python-branch',
+        makeEnv: (dshHome) =>
+          Object.assign({}, process.env, {
+            DSH_HOME: dshHome,
+            PATH: `${pyOnlyBin}:/bin:/usr/bin`,
+          }),
+        makeRollbackEnv: (dshHome) =>
+          Object.assign({}, process.env, {
+            DSH_HOME: dshHome,
+            PATH: `${failMvBin}:${pyOnlyBin}:/bin:/usr/bin`,
+          }),
+      },
+    ]
+
+    for (const branch of branches) {
+      const bRoot = join(work, branch.label)
+      const dshHome = join(bRoot, 'dsh-home')
+      const storagesDir = join(dshHome, 'storages', 'immersive-companion')
+      mkdirSync(storagesDir, { recursive: true })
+      const sentinelFile = join(storagesDir, 'sentinel.txt')
+      writeFileSync(sentinelFile, `keep-user-data-${branch.label}`, 'utf8')
+
+      // 1. Managed legacy symlink -> atomically migrated to daybreak-for-dsh
+      const symProf = join(dshHome, 'profiles', 'legacy-sym')
+      mkdirSync(join(symProf, 'node_modules'), { recursive: true })
+      symlinkSync(ROOT, join(symProf, 'node_modules', 'dsh-immersive-companion'))
+      writeFileSync(
+        join(symProf, 'package.json'),
+        JSON.stringify(
+          {
+            name: 'legacy-sym',
+            version: '1.0.0',
+            dependencies: { 'dsh-immersive-companion': `file:${ROOT}`, other: '^1.0.0' },
+            dsh: { profile: { bundles: ['other', 'dsh-immersive-companion'] } },
+          },
+          null,
+          2,
+        ),
+      )
+
+      const symRes = spawnSync('bash', [installScript, '--profile-dir', symProf], {
+        env: branch.makeEnv(dshHome),
+        encoding: 'utf8',
+      })
+      assert.equal(symRes.status, 0, `${branch.label} legacy symlink migration failed: ${symRes.stderr}`)
+      assert.equal(existsSync(join(symProf, 'node_modules', 'dsh-immersive-companion')), false)
+      const newLink = join(symProf, 'node_modules', 'daybreak-for-dsh')
+      assert.equal(lstatSync(newLink).isSymbolicLink(), true)
+      const symPkg = JSON.parse(readFileSync(join(symProf, 'package.json'), 'utf8'))
+      assert.equal(symPkg.dependencies['dsh-immersive-companion'], undefined)
+      assert.equal(symPkg.dependencies['daybreak-for-dsh'], `file:${ROOT}`)
+      assert.equal(symPkg.dependencies.other, '^1.0.0')
+      assert.deepEqual(symPkg.dsh.profile.bundles, ['other', 'daybreak-for-dsh'])
+      assert.equal(readFileSync(sentinelFile, 'utf8'), `keep-user-data-${branch.label}`)
+
+      // 2. Managed legacy copy -> atomically migrated to daybreak-for-dsh (--mode copy)
+      const copyProf = join(dshHome, 'profiles', 'legacy-copy')
+      const legacyCopyDir = join(copyProf, 'node_modules', 'dsh-immersive-companion')
+      mkdirSync(legacyCopyDir, { recursive: true })
+      writeFileSync(
+        join(legacyCopyDir, '.daybreak-install.json'),
+        JSON.stringify({ mode: 'copy', name: 'dsh-immersive-companion', version: '0.2.2' }),
+        'utf8',
+      )
+      writeFileSync(
+        join(copyProf, 'package.json'),
+        JSON.stringify(
+          {
+            name: 'legacy-copy',
+            version: '1.0.0',
+            dependencies: { 'dsh-immersive-companion': 'file:./node_modules/dsh-immersive-companion' },
+            dsh: { profile: { bundles: ['dsh-immersive-companion'] } },
+          },
+          null,
+          2,
+        ),
+      )
+
+      const copyRes = spawnSync('bash', [installScript, '--profile-dir', copyProf, '--mode', 'copy'], {
+        env: branch.makeEnv(dshHome),
+        encoding: 'utf8',
+      })
+      assert.equal(copyRes.status, 0, `${branch.label} legacy copy migration failed: ${copyRes.stderr}`)
+      assert.equal(existsSync(legacyCopyDir), false)
+      const newCopyDir = join(copyProf, 'node_modules', 'daybreak-for-dsh')
+      assert.equal(lstatSync(newCopyDir).isDirectory(), true)
+      assert.equal(lstatSync(newCopyDir).isSymbolicLink(), false)
+      assert.equal(existsSync(join(newCopyDir, 'lib', 'openui-schema.json')), true)
+      assert.equal(existsSync(join(newCopyDir, 'lib', 'prompt.txt')), true)
+      const marker = JSON.parse(readFileSync(join(newCopyDir, '.daybreak-install.json'), 'utf8'))
+      assert.equal(marker.name, 'daybreak-for-dsh')
+      const copyPkg = JSON.parse(readFileSync(join(copyProf, 'package.json'), 'utf8'))
+      assert.equal(copyPkg.dependencies['dsh-immersive-companion'], undefined)
+      assert.equal(copyPkg.dependencies['daybreak-for-dsh'], 'file:./node_modules/daybreak-for-dsh')
+      assert.deepEqual(copyPkg.dsh.profile.bundles, ['daybreak-for-dsh'])
+      assert.equal(readFileSync(sentinelFile, 'utf8'), `keep-user-data-${branch.label}`)
+
+      // 3. Unmanaged external legacy dep & symlink -> refused without --force with P1-h redaction
+      const secretToken = `LEG_SECRET_TOK_${branch.label}`
+      const secretHost = `legacy-priv-${branch.label}.example`
+      const secretExtDir = join(bRoot, `SECRET_LEGACY_EXT_${branch.label}`)
+      mkdirSync(secretExtDir, { recursive: true })
+
+      const unmanProf = join(dshHome, 'profiles', 'legacy-unmanaged')
+      mkdirSync(join(unmanProf, 'node_modules'), { recursive: true })
+      symlinkSync(secretExtDir, join(unmanProf, 'node_modules', 'dsh-immersive-companion'))
+      writeFileSync(
+        join(unmanProf, 'package.json'),
+        JSON.stringify(
+          {
+            name: 'legacy-unman',
+            version: '1.0.0',
+            dependencies: {
+              'dsh-immersive-companion': `git+https://bot:${secretToken}@${secretHost}/org/dsh-immersive-companion.git`,
+            },
+            dsh: { profile: { bundles: ['dsh-immersive-companion'] } },
+          },
+          null,
+          2,
+        ),
+      )
+
+      // 3a. Refused on unmanaged external symlink without leaking path
+      const blockedSym = spawnSync('bash', [installScript, '--profile-dir', unmanProf], {
+        env: branch.makeEnv(dshHome),
+        encoding: 'utf8',
+      })
+      assert.notEqual(blockedSym.status, 0, `${branch.label} must refuse unmanaged legacy symlink`)
+      const blockedSymOut = blockedSym.stdout + '\n' + blockedSym.stderr
+      assert.ok(blockedSymOut.includes('--force'))
+      assert.equal(blockedSymOut.includes(secretExtDir), false, `${branch.label} must not leak external symlink path`)
+
+      // 3b. Remove symlink to verify unmanaged legacy dependency conflict redaction (VCS URL + file: path)
+      rmSync(join(unmanProf, 'node_modules', 'dsh-immersive-companion'), { force: true })
+      for (const badDep of [
+        `git+https://bot:${secretToken}@${secretHost}/org/dsh-immersive-companion.git`,
+        `file:${secretExtDir}`,
+      ]) {
+        writeFileSync(
+          join(unmanProf, 'package.json'),
+          JSON.stringify(
+            {
+              name: 'legacy-unman',
+              version: '1.0.0',
+              dependencies: { 'dsh-immersive-companion': badDep },
+              dsh: { profile: { bundles: ['dsh-immersive-companion'] } },
+            },
+            null,
+            2,
+          ),
+        )
+        const blockedDep = spawnSync('bash', [installScript, '--profile-dir', unmanProf], {
+          env: branch.makeEnv(dshHome),
+          encoding: 'utf8',
+        })
+        assert.notEqual(blockedDep.status, 0, `${branch.label} must refuse unmanaged legacy dep`)
+        const out = blockedDep.stdout + '\n' + blockedDep.stderr
+        assert.ok(out.includes('dsh-immersive-companion'))
+        assert.ok(out.includes('--force'))
+        assert.equal(out.includes(secretToken), false, `${branch.label} must not leak legacy secret token`)
+        assert.equal(out.includes(secretHost), false, `${branch.label} must not leak legacy secret host`)
+        assert.equal(out.includes(secretExtDir), false, `${branch.label} must not leak legacy secret path`)
+        assert.equal(out.includes('git+https://'), false, `${branch.label} must not leak raw VCS URL`)
+      }
+
+      // 4. --force overrides unmanaged legacy symlink & dep cleanly
+      symlinkSync(secretExtDir, join(unmanProf, 'node_modules', 'dsh-immersive-companion'))
+      const forceRes = spawnSync('bash', [installScript, '--profile-dir', unmanProf, '--force'], {
+        env: branch.makeEnv(dshHome),
+        encoding: 'utf8',
+      })
+      assert.equal(forceRes.status, 0, `${branch.label} --force legacy override failed: ${forceRes.stderr}`)
+      assert.equal(existsSync(join(unmanProf, 'node_modules', 'dsh-immersive-companion')), false)
+      assert.equal(lstatSync(join(unmanProf, 'node_modules', 'daybreak-for-dsh')).isSymbolicLink(), true)
+      const forcedPkg = JSON.parse(readFileSync(join(unmanProf, 'package.json'), 'utf8'))
+      assert.equal(forcedPkg.dependencies['dsh-immersive-companion'], undefined)
+      assert.equal(forcedPkg.dependencies['daybreak-for-dsh'], `file:${ROOT}`)
+      assert.deepEqual(forcedPkg.dsh.profile.bundles, ['daybreak-for-dsh'])
+      assert.equal(readFileSync(sentinelFile, 'utf8'), `keep-user-data-${branch.label}`)
+
+      // 5. Rollback restores LEGACY_LINK_BAK cleanly on simulated mv commit failure
+      const rbProf = join(dshHome, 'profiles', 'legacy-rollback')
+      mkdirSync(join(rbProf, 'node_modules'), { recursive: true })
+      const rbLegacyLink = join(rbProf, 'node_modules', 'dsh-immersive-companion')
+      symlinkSync(ROOT, rbLegacyLink)
+      const rbOrigPkgStr =
+        JSON.stringify(
+          {
+            name: 'legacy-rollback',
+            version: '1.0.0',
+            dependencies: { 'dsh-immersive-companion': `file:${ROOT}` },
+            dsh: { profile: { bundles: ['dsh-immersive-companion'] } },
+          },
+          null,
+          2,
+        ) + '\n'
+      writeFileSync(join(rbProf, 'package.json'), rbOrigPkgStr, 'utf8')
+
+      const rbRes = spawnSync('bash', [installScript, '--profile-dir', rbProf], {
+        env: branch.makeRollbackEnv(dshHome),
+        encoding: 'utf8',
+      })
+      assert.notEqual(rbRes.status, 0, `${branch.label} simulated commit failure must exit non-zero`)
+      assert.equal(lstatSync(rbLegacyLink).isSymbolicLink(), true, `${branch.label} must restore legacy symlink`)
+      assert.equal(readlinkSync(rbLegacyLink), ROOT)
+      assert.equal(
+        existsSync(join(rbProf, 'node_modules', 'daybreak-for-dsh')),
+        false,
+        `${branch.label} must remove newly placed daybreak-for-dsh on rollback`,
+      )
+      const nmLeftovers = readdirSync(join(rbProf, 'node_modules')).filter((n) => n.includes('.migrate.'))
+      assert.deepEqual(nmLeftovers, [], `${branch.label} must not leave LEGACY_LINK_BAK behind`)
+      assert.equal(readFileSync(join(rbProf, 'package.json'), 'utf8'), rbOrigPkgStr)
+      assert.equal(readFileSync(sentinelFile, 'utf8'), `keep-user-data-${branch.label}`)
+
+      // 6. --uninstall cleans BOTH new & managed legacy entries while preserving storages/immersive-companion/
+      const dualProf = join(dshHome, 'profiles', 'dual-uninst')
+      mkdirSync(join(dualProf, 'node_modules'), { recursive: true })
+      symlinkSync(ROOT, join(dualProf, 'node_modules', 'daybreak-for-dsh'))
+      symlinkSync(ROOT, join(dualProf, 'node_modules', 'dsh-immersive-companion'))
+      writeFileSync(
+        join(dualProf, 'package.json'),
+        JSON.stringify(
+          {
+            name: 'dual-uninst',
+            version: '1.0.0',
+            dependencies: {
+              'daybreak-for-dsh': `file:${ROOT}`,
+              'dsh-immersive-companion': `file:${ROOT}`,
+              keepme: '^2.0.0',
+            },
+            dsh: { profile: { bundles: ['keepme', 'daybreak-for-dsh', 'dsh-immersive-companion'] } },
+          },
+          null,
+          2,
+        ),
+      )
+
+      const uninstDual = spawnSync('bash', [installScript, '--profile-dir', dualProf, '--uninstall'], {
+        env: branch.makeEnv(dshHome),
+        encoding: 'utf8',
+      })
+      assert.equal(uninstDual.status, 0, `${branch.label} dual uninstall failed: ${uninstDual.stderr}`)
+      assert.equal(existsSync(join(dualProf, 'node_modules', 'daybreak-for-dsh')), false)
+      assert.equal(existsSync(join(dualProf, 'node_modules', 'dsh-immersive-companion')), false)
+      const dualPkg = JSON.parse(readFileSync(join(dualProf, 'package.json'), 'utf8'))
+      assert.equal(dualPkg.dependencies['daybreak-for-dsh'], undefined)
+      assert.equal(dualPkg.dependencies['dsh-immersive-companion'], undefined)
+      assert.equal(dualPkg.dependencies.keepme, '^2.0.0')
+      assert.deepEqual(dualPkg.dsh.profile.bundles, ['keepme'])
+      assert.equal(readFileSync(sentinelFile, 'utf8'), `keep-user-data-${branch.label}`)
+    }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

@@ -47,7 +47,7 @@ test('the panel imports the renderer directly instead of a runtime contract', ()
 test('no second renderer survives', () => {
   assert.equal(BUNDLE.includes('renderBlockList'), false)
   assert.equal(BUNDLE.includes('BLOCKS'), false)
-  assert.equal(BUNDLE.includes('BUILTIN'), false)
+  assert.equal(/\bBUILTIN\b/.test(BUNDLE), false)
   assert.equal(BUNDLE.includes('window.__immersive'), false)
 })
 
@@ -181,7 +181,7 @@ test('Daybreak for DSH, REVERIE, and Built by Cerberus0x compile cleanly into bu
     'server bundle contains REVERIE 记忆板 label',
   )
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.name, 'dsh-immersive-companion', 'package name preserved for install compatibility')
+  assert.equal(pkg.name, 'daybreak-for-dsh', 'package name updated to daybreak-for-dsh')
   assert.ok(pkg.description.includes('Daybreak for DSH') && pkg.description.includes('REVERIE'))
   assert.ok(pkg.author.includes('Cerberus0x'))
   for (const locFile of ['../locale/zh.json', '../locale/en.json']) {

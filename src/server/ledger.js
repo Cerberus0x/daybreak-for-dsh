@@ -1,5 +1,5 @@
 /**
- * Service side of dsh-immersive-companion.
+ * Service side of daybreak-for-dsh (storage namespace: immersive-companion).
  *
  * The panel is a ledger of the user's long-lived state with the agent: bond
  * values, unlocked achievements, match records, exam progress. It is not a
@@ -12,7 +12,7 @@
  *                       requires explicit user write grant + main-session verification)
  */
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -23,6 +23,8 @@ import {
   sanitizeSettingsForPublic,
   validateCustomEndpointUrl,
   ALLOWED_SCOPES,
+  ALLOWED_UI_DENSITIES,
+  ALLOWED_MEMORY_SCOPE_MODES,
 } from './settings.js'
 import { createMemoryBoardBridge } from './memory-provider.js'
 import { createMempipeRuntime, readSessionEvents } from './mempipe-runtime.js'
@@ -38,6 +40,7 @@ import {
   isEpochTainted,
   isHumanUserMessageEvent,
   isValidScopeKey,
+  LEGACY_UNASSIGNED_SCOPE,
   resolveScopeKey,
   scopeKeyForSessionId,
   seqRangesEqualJs,
@@ -46,6 +49,215 @@ import {
 } from './reverie-recent.js'
 
 export const LEDGER_NAME = 'immersive-companion'
+export const FOLLOW_MODEL_VALUE = '__follow__'
+
+const QUICK_NOTE_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
+const MAX_QUICK_NOTE_CHARS = 200
+const MAX_QUICK_NOTES = 20
+const FALLBACK_QUICK_NOTE_KEY = 'daybreak_saved_notes'
+const MAX_MODEL_SELECT_OPTIONS = 24
+const SIDECAR_META_KEY_RE =
+  /^(thread_id|updated_at|rollout_path|cwd|git_branch|rollout_slug|source_updated_at|scope_key|usage_count|last_usage)\s*:\s*(.*)$/i
+const SIDECAR_GENERIC_HEADER_KV_RE = /^([a-z][a-z0-9_-]{0,40})\s*:\s*(.*)$/i
+
+function parseSidecarTimestampMs(rawVal) {
+  if (typeof rawVal !== 'string') return 0
+  const s = rawVal.trim()
+  if (!s) return 0
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const num = Number(s)
+    if (!Number.isFinite(num) || num <= 0) return 0
+    const ms = num > 10_000_000_000 ? Math.trunc(num) : Math.trunc(num * 1000)
+    return Number.isFinite(new Date(ms).getTime()) ? ms : 0
+  }
+  const parsed = Date.parse(s)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0
+}
+
+function unquoteHeaderValue(rawVal) {
+  const trimmed = String(rawVal || '').trim()
+  return trimmed.replace(/^(['"])(.*)\1$/, '$2').trim()
+}
+
+function parseSidecarMarkdown(raw) {
+  const lines = String(raw || '').split(/\r?\n/)
+  const headerMeta = {}
+  let idx = 0
+  while (idx < lines.length && lines[idx].trim() === '') idx += 1
+
+  let bodyStart = idx
+  if (idx < lines.length && lines[idx].trim() === '---') {
+    let closeIdx = -1
+    const maxScan = Math.min(lines.length, idx + 40)
+    for (let k = idx + 1; k < maxScan; k += 1) {
+      const t = lines[k].trim()
+      if (t === '---') {
+        closeIdx = k
+        break
+      }
+      if (t !== '' && !SIDECAR_GENERIC_HEADER_KV_RE.test(t)) break
+    }
+    if (closeIdx > idx) {
+      for (let k = idx + 1; k < closeIdx; k += 1) {
+        const m = SIDECAR_GENERIC_HEADER_KV_RE.exec(lines[k].trim())
+        if (m) headerMeta[m[1].toLowerCase()] = unquoteHeaderValue(m[2])
+      }
+      bodyStart = closeIdx + 1
+    }
+  } else if (idx < lines.length) {
+    let blankIdx = idx
+    while (blankIdx < lines.length && lines[blankIdx].trim() !== '') blankIdx += 1
+
+    let allHeaderLike = blankIdx > idx
+    let hasKnownSidecarKey = false
+    for (let k = idx; k < blankIdx; k += 1) {
+      const t = lines[k].trim()
+      if (t === '---') continue
+      if (SIDECAR_META_KEY_RE.test(t)) {
+        hasKnownSidecarKey = true
+        continue
+      }
+      if (!SIDECAR_GENERIC_HEADER_KV_RE.test(t)) {
+        allHeaderLike = false
+        break
+      }
+    }
+
+    if (allHeaderLike && hasKnownSidecarKey) {
+      for (let k = idx; k < blankIdx; k += 1) {
+        const m = SIDECAR_GENERIC_HEADER_KV_RE.exec(lines[k].trim())
+        if (m) headerMeta[m[1].toLowerCase()] = unquoteHeaderValue(m[2])
+      }
+      bodyStart = blankIdx < lines.length ? blankIdx + 1 : blankIdx
+    } else {
+      // Fallback when header lines are not separated by a blank line from body.
+      let k = idx
+      let matchedKnown = false
+      while (k < lines.length) {
+        const t = lines[k].trim()
+        if (!t) {
+          if (matchedKnown) bodyStart = k + 1
+          break
+        }
+        if (t === '---') {
+          k += 1
+          if (matchedKnown) bodyStart = k
+          continue
+        }
+        const m = SIDECAR_META_KEY_RE.exec(t)
+        if (m) {
+          matchedKnown = true
+          headerMeta[m[1].toLowerCase()] = unquoteHeaderValue(m[2])
+          k += 1
+          bodyStart = k
+          continue
+        }
+        break
+      }
+    }
+  }
+
+  const contentLines = []
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim()
+    if (!trimmed || trimmed === '---') continue
+    if (SIDECAR_META_KEY_RE.test(trimmed)) continue
+    const cleaned = trimmed.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').trim()
+    if (cleaned) contentLines.push(cleaned)
+  }
+
+  return { headerMeta, contentLines }
+}
+
+function encodeModelChoice(provider, model) {
+  const p = typeof provider === 'string' ? provider.trim() : ''
+  const m = typeof model === 'string' ? model.trim() : ''
+  if (!p || !m) return FOLLOW_MODEL_VALUE
+  return p + '::' + m
+}
+
+function decodeModelChoice(raw) {
+  if (raw === FOLLOW_MODEL_VALUE || raw === '' || raw === null || raw === undefined) {
+    return { ok: true, provider: '', model: '' }
+  }
+  if (typeof raw !== 'string') return { ok: false }
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === FOLLOW_MODEL_VALUE) return { ok: true, provider: '', model: '' }
+  const idx = trimmed.indexOf('::')
+  if (idx <= 0 || idx >= trimmed.length - 2) return { ok: false }
+  const provider = trimmed.slice(0, idx).trim()
+  const model = trimmed.slice(idx + 2).trim()
+  if (!provider || !model || provider.length > 80 || model.length > 120) return { ok: false }
+  return { ok: true, provider, model }
+}
+
+function clipCodepoints(text, maxChars) {
+  const chars = Array.from(String(text || ''))
+  if (chars.length <= maxChars) return chars.join('')
+  return chars.slice(0, Math.max(0, maxChars - 1)).join('') + '…'
+}
+
+function buildModelSelectOptions(llmModels, currentChoice, isEn) {
+  const followLabel = isEn ? 'Follow active chat model' : '跟随当前对话模型'
+  const options = [{ value: FOLLOW_MODEL_VALUE, label: followLabel }]
+  const seen = new Set([FOLLOW_MODEL_VALUE])
+  const models = Array.isArray(llmModels) ? llmModels : []
+
+  const cur = typeof currentChoice === 'string' ? currentChoice.trim() : FOLLOW_MODEL_VALUE
+  const hasSaved = cur !== '' && cur !== FOLLOW_MODEL_VALUE
+  let savedFoundInHead = !hasSaved
+
+  const catalogEntries = []
+  for (const item of models) {
+    if (!item || typeof item !== 'object') continue
+    const val = typeof item.value === 'string' && item.value.trim()
+      ? item.value.trim()
+      : item.provider && item.id
+        ? String(item.provider).trim() + '::' + String(item.id).trim()
+        : ''
+    if (!val || val.length > 200 || seen.has(val)) continue
+    const pLabel = String(item.providerName || item.provider || '').trim()
+    const mLabel = String(item.name || item.id || val).trim()
+    const rawLabel = pLabel && mLabel && pLabel !== mLabel ? `${mLabel} · ${pLabel}` : mLabel || val
+    const label = clipCodepoints(rawLabel, 80)
+    if (!label) continue
+    catalogEntries.push({ value: val, label })
+  }
+
+  // Reserve slot for currently saved choice if it is not among the first (cap - 1) catalog entries.
+  const maxCatalog = MAX_MODEL_SELECT_OPTIONS - 1
+  if (hasSaved) {
+    const idx = catalogEntries.findIndex((entry) => entry.value === cur)
+    if (idx >= 0 && idx < maxCatalog) {
+      savedFoundInHead = true
+    } else if (idx >= maxCatalog) {
+      const savedEntry = catalogEntries[idx]
+      options.push(savedEntry)
+      seen.add(savedEntry.value)
+      savedFoundInHead = true
+    } else {
+      const decoded = decodeModelChoice(cur)
+      const fallbackLabel = decoded.ok && decoded.model
+        ? clipCodepoints(decoded.provider ? `${decoded.model} · ${decoded.provider}` : decoded.model, 80)
+        : clipCodepoints(cur, 80)
+      options.push({ value: cur, label: fallbackLabel })
+      seen.add(cur)
+      savedFoundInHead = true
+    }
+  }
+
+  for (const entry of catalogEntries) {
+    if (options.length >= MAX_MODEL_SELECT_OPTIONS) break
+    if (seen.has(entry.value)) continue
+    seen.add(entry.value)
+    options.push(entry)
+  }
+
+  if (!savedFoundInHead && hasSaved && options.length < MAX_MODEL_SELECT_OPTIONS && !seen.has(cur)) {
+    options.push({ value: cur, label: clipCodepoints(cur, 80) })
+  }
+  return options
+}
 
 const STATE_ROUTE = '/plugins/immersive-companion/state'
 const BUILD_ROUTE = '/plugins/immersive-companion/build'
@@ -458,8 +670,31 @@ function sameOrigin(req) {
 
 /* ------------------------------------------------------------------- apply */
 
-export function registerLedger(ctx) {
+export function registerLedger(ctx, hooks = {}) {
   noteLine('activated')
+
+  const companionListeners = new Set()
+  const llmAttachedListeners = new Set()
+
+  function notifyCompanionChange(sessionId = null) {
+    for (const listener of Array.from(companionListeners)) {
+      try {
+        listener(sessionId)
+      } catch {
+        /* listener isolation */
+      }
+    }
+  }
+
+  function notifyLlmAttached() {
+    for (const listener of Array.from(llmAttachedListeners)) {
+      try {
+        listener()
+      } catch {
+        /* listener isolation */
+      }
+    }
+  }
 
   const preExistingLedgerDb = existsSync(ledgerPath())
   let ledger = null
@@ -572,6 +807,10 @@ export function registerLedger(ctx) {
     noteLine,
     onRecordResult: ({ scopeKey, result }) => {
       if (result && result.fact_effects) void handleFactEffectsInvalidation(scopeKey, result.fact_effects)
+      notifyCompanionChange(null)
+    },
+    onUnavailableChange: () => {
+      notifyCompanionChange()
     },
   })
   reverieRecent = createReverieRecent({
@@ -1250,6 +1489,7 @@ export function registerLedger(ctx) {
           (r) =>
             r.targetSessionId === sessionId ||
             r.sourceThreadId === sessionId ||
+            r.stage === 'delete_scope' ||
             r.stage === 'unresolved_scope' ||
             r.stage === 'unresolved_l2_scope',
         )
@@ -1258,10 +1498,77 @@ export function registerLedger(ctx) {
 
     retryPendingInFlight = true
     let retried = 0
+    let resolvedDeleteScope = false
     const rebuiltAnyScopes = new Set()
     const deniedSet = new Set(reverieRecent.listDeniedIds('session'))
     try {
       for (const r of rows) {
+        if (r.stage === 'delete_scope') {
+          const delScope = r.sourceScopeKey || r.scopeKey
+          const delSid = r.sourceThreadId || r.targetSessionId
+          if (!isValidScopeKey(delScope) || !delSid) continue
+          retried += 1
+          const isPreV030Retry = reverieRecent.getPreV030ThreadIds().includes(delSid)
+          const retryExtraTexts =
+            r.fingerprint && Array.isArray(r.fingerprint.extraTexts) ? r.fingerprint.extraTexts : []
+          try {
+            const delRes = await mempipe.deleteSession({
+              scopeKey: delScope,
+              threadId: delSid,
+              isPreV030: isPreV030Retry,
+              extraTexts: retryExtraTexts,
+            })
+            invalidateLegacyUnassignedCache()
+            const freshLin = Array.isArray(delRes && delRes.lineage) ? delRes.lineage.slice() : []
+            if (freshLin.length === 0 && delRes && Number.isInteger(delRes.clean_epoch)) {
+              freshLin.push({ thread_id: delSid, first_pub_epoch: 1, removed_pub_epoch: delRes.clean_epoch })
+            }
+            const effLineage = freshLin.length > 0 ? freshLin : Array.isArray(r.lineage) ? r.lineage : []
+            const delFp = delRes && delRes.fingerprint && typeof delRes.fingerprint === 'object' ? delRes.fingerprint : null
+            const delFpHasData =
+              delFp &&
+              ((Array.isArray(delFp.terms) && delFp.terms.length > 0) ||
+                (Array.isArray(delFp.strong_terms) && delFp.strong_terms.length > 0) ||
+                (Array.isArray(delFp.sidecars) && delFp.sidecars.length > 0))
+            const effFingerprint = delFpHasData ? delFp : (r.fingerprint || delFp || null)
+            const bfs = await runDeletePropagationBfs({
+              initialItems: [{
+                sourceScopeKey: delScope,
+                sourceId: delSid,
+                lineage: effLineage,
+                fingerprint: effFingerprint,
+              }],
+              rootDeniedId: delSid,
+              deniedSet: new Set([delSid, ...deniedSet]),
+            })
+            for (const rs of bfs.rebuiltRecipientScopes || []) rebuiltAnyScopes.add(rs)
+            if (delRes && delRes.ok !== false && bfs.ok) {
+              reverieRecent.resolveDeletePropagation(r.scopeKey, r.sourceThreadId)
+              resolvedDeleteScope = true
+              if (
+                Number.isInteger(delRes.remaining_active) &&
+                delRes.remaining_active > 0 &&
+                delScope !== '_legacy_unassigned'
+              ) {
+                rebuiltAnyScopes.add(delScope)
+              }
+              if (isPreV030Retry && delRes.legacy_purge && delRes.legacy_purge.ok) {
+                const stillPendingForSid = reverieRecent
+                  .listPendingDeletePropagations()
+                  .some((p) => p.stage === 'delete_scope' && p.sourceThreadId === delSid)
+                if (!stillPendingForSid) {
+                  reverieRecent.setMeta('legacy_root_tainted', '0')
+                }
+              }
+            } else if (isPreV030Retry && delRes && delRes.legacy_purge && !delRes.legacy_purge.ok) {
+              reverieRecent.setMeta('legacy_root_tainted', '1')
+            }
+          } catch {
+            /* keep pending for subsequent retry */
+          }
+          continue
+        }
+
         if (r.stage === 'unresolved_scope' || r.stage === 'unresolved_l2_scope') {
           const tgtSid = r.targetSessionId || r.sourceThreadId
           const scopes = await resolveRecipientScopeKeysAsync(tgtSid, r.targetScopeKey ? [r.targetScopeKey] : [])
@@ -1426,11 +1733,12 @@ export function registerLedger(ctx) {
           if (bHandle && typeof bHandle.close === 'function') await bHandle.close().catch(() => {})
         }
       }
-      if (rebuiltAnyScopes.size > 0) {
+      if (rebuiltAnyScopes.size > 0 || resolvedDeleteScope) {
         for (const rs of rebuiltAnyScopes) {
           void mempipe.triggerConsolidate({ scopeKey: rs })
         }
         buildCrossProjectProfileForHost({ persist: true })
+        if (resolvedDeleteScope) notifyCompanionChange(null)
       }
       return { ok: true, retried, remaining: reverieRecent.listPendingDeletePropagations().length }
     } finally {
@@ -1738,6 +2046,7 @@ export function registerLedger(ctx) {
       }
     }
 
+    let appliedAny = false
     for (const targetLedgerId of targets) {
       const opId = targetLedgerId.startsWith('project:') ? opTag + '::project' : opTag
       try {
@@ -1752,12 +2061,14 @@ export function registerLedger(ctx) {
           ops,
           note: event.type === 'team/task' ? 'auto-sync DSH team/task' : 'auto-sync DSH goal',
         })
+        appliedAny = true
       } catch (error) {
         if (!(error instanceof LedgerError && (error.code === 'opId-conflict' || error.code === 'binding-changed'))) {
           noteLine('native-sync failed (' + targetLedgerId + '): ' + safeErrorCode(error, 'sync_error'))
         }
       }
     }
+    if (appliedAny) notifyCompanionChange(session.id)
   }
 
   function readSessionHeader(sessionId, exec) {
@@ -2082,6 +2393,19 @@ export function registerLedger(ctx) {
       llmService = (sub && sub.llm) || null
       noteLine('attached llm service')
       scheduleBackgroundMigration()
+      notifyLlmAttached()
+      if (sub && typeof sub.on === 'function') {
+        try {
+          const disposer = sub.on('llm/adapters-updated', () => {
+            notifyLlmAttached()
+          })
+          if (typeof disposer === 'function' && typeof sub.effect === 'function') {
+            sub.effect(() => disposer, 'immersive-companion: llm adapters updated')
+          }
+        } catch {
+          /* optional llm adapter updates */
+        }
+      }
     })
   } catch {
     /* optional llm service */
@@ -2297,7 +2621,7 @@ export function registerLedger(ctx) {
                   : true
                 const rawTs = event.time || event.createdAt || event.timestamp || Date.now()
                 const tsMs = typeof rawTs === 'number' ? rawTs : Date.parse(String(rawTs)) || Date.now()
-                reverieRecent.captureHumanMessage({
+                const capRes = reverieRecent.captureHumanMessage({
                   scopeKey: scopeInfo.scopeKey,
                   sessionId: session.id,
                   seq: Number.isInteger(event.seq) ? event.seq : null,
@@ -2305,6 +2629,7 @@ export function registerLedger(ctx) {
                   text,
                   isOwnSeq: isOwn,
                 })
+                if (capRes && capRes.stored) notifyCompanionChange(session.id)
               }
             }
           } catch {
@@ -2384,6 +2709,14 @@ export function registerLedger(ctx) {
       sub.on('session/disposed', (session) => {
         if (session && typeof session.id === 'string') {
           clearSessionPins(session.id)
+          try {
+            if (hooks && typeof hooks.onSessionDisposed === 'function') {
+              hooks.onSessionDisposed(session.id)
+            }
+          } catch {
+            /* ignore hook error */
+          }
+          notifyCompanionChange(session.id)
           const scopeInfo = resolveSessionScopeInfo(session.id, session)
           void flushUsageSpool(scopeInfo.scopeKey)
           void mempipe.recordDshSession(session, { scopeKey: scopeInfo.scopeKey }).then((res) => {
@@ -2816,6 +3149,7 @@ export function registerLedger(ctx) {
 
             const viewedLedgerId = viewBinding.persisted ? viewBinding.ledgerId : sessionLedgerId
             const primary = results.find((r) => r.ledgerId === viewedLedgerId) || results[0]
+            notifyCompanionChange(sessionId)
             const out = Object.assign({}, primary, {
               scope: scopeOf(primary.ledgerId),
               syncedLedgers: results.map((r) => ({
@@ -3972,6 +4306,876 @@ export function registerLedger(ctx) {
     }
   })
 
+  /* -------------------------------------------- shared operations & companionApi */
+
+  function commitSettingsPatch(cleanPatch, { rawApiKey = undefined, wantsClearKey = false } = {}) {
+    const patchToSave = Object.assign({}, cleanPatch)
+    if (
+      Object.prototype.hasOwnProperty.call(patchToSave, 'memoryRecentEnabled') &&
+      !Object.prototype.hasOwnProperty.call(patchToSave, 'memoryRecentConsentState')
+    ) {
+      patchToSave.memoryRecentConsentState = 'confirmed'
+    }
+    const hasKeyInput = typeof rawApiKey === 'string'
+    const keyMutating = hasKeyInput || wantsClearKey
+
+    const sPath = settingsPath()
+    const prevSettingsRaw = existsSync(sPath) ? readFileSync(sPath, 'utf8') : null
+    const restoreKey = keyMutating ? mempipe.captureKeySnapshot() : null
+
+    let next
+    try {
+      next = savePluginSettings(sPath, patchToSave)
+      if (wantsClearKey) {
+        mempipe.clearCustomApiKey()
+      } else if (hasKeyInput) {
+        mempipe.saveCustomApiKey(rawApiKey)
+      }
+      if (ledger !== null) {
+        ledger.recordAudit(
+          'settings',
+          'settings',
+          null,
+          buildSettingsAuditDetail(next, patchToSave, { hasKeyInput, wantsClearKey }),
+        )
+      }
+    } catch (writeErr) {
+      if (restoreKey) {
+        try {
+          restoreKey()
+        } catch {
+          /* ignore rollback error */
+        }
+      }
+      try {
+        if (prevSettingsRaw === null) {
+          try {
+            unlinkSync(sPath)
+          } catch {
+            /* ignore */
+          }
+        } else {
+          savePluginSettings(sPath, JSON.parse(prevSettingsRaw))
+        }
+      } catch {
+        /* ignore settings rollback error */
+      }
+      throw writeErr
+    }
+
+    mempipe.bumpConfigGeneration()
+    syncMemoryTools(next)
+    if (next.memoryBoardEnabled !== false) scheduleBackgroundMigration()
+    void mempipe.reconfigure()
+    notifyCompanionChange(null)
+    return {
+      ok: true,
+      settings: sanitizeSettingsForPublic(next),
+      memoryStats: mempipe.getStatsSync(),
+      hasCustomApiKey: mempipe.hasCustomApiKey(),
+    }
+  }
+
+  function saveSettingsPatch(rawPatch) {
+    if (!rawPatch || typeof rawPatch !== 'object' || Array.isArray(rawPatch)) {
+      return { ok: false, error: 'invalid-value', field: 'patch' }
+    }
+    const cleanPatch = {}
+    const checkBool = (key) => {
+      if (!Object.prototype.hasOwnProperty.call(rawPatch, key)) return true
+      if (typeof rawPatch[key] !== 'boolean') return false
+      cleanPatch[key] = rawPatch[key]
+      return true
+    }
+    const checkEnum = (key, allowed) => {
+      if (!Object.prototype.hasOwnProperty.call(rawPatch, key)) return true
+      if (typeof rawPatch[key] !== 'string' || !allowed.includes(rawPatch[key])) return false
+      cleanPatch[key] = rawPatch[key]
+      return true
+    }
+    const checkIntRange = (key, min, max) => {
+      if (!Object.prototype.hasOwnProperty.call(rawPatch, key)) return true
+      const rawVal = rawPatch[key]
+      const n = typeof rawVal === 'number' ? rawVal : typeof rawVal === 'string' && /^-?\d+$/.test(rawVal.trim()) ? Number(rawVal.trim()) : Number.NaN
+      if (!Number.isInteger(n) || n < min || n > max) return false
+      cleanPatch[key] = n
+      return true
+    }
+
+    if (!checkEnum('uiDensity', ALLOWED_UI_DENSITIES)) return { ok: false, error: 'invalid-value', field: 'uiDensity' }
+    if (!checkEnum('defaultScope', ALLOWED_SCOPES)) return { ok: false, error: 'invalid-value', field: 'defaultScope' }
+    if (!checkEnum('memoryScopeMode', ALLOWED_MEMORY_SCOPE_MODES)) return { ok: false, error: 'invalid-value', field: 'memoryScopeMode' }
+
+    for (const bKey of [
+      'proactiveAssist',
+      'autoSyncNativeTasks',
+      'memoryBoardEnabled',
+      'memoryRecentEnabled',
+      'memoryGlobalProfileEnabled',
+      'memoryToolsEnabled',
+      'lockGlobalUnderscoreKeys',
+      'devDiagnostics',
+    ]) {
+      if (!checkBool(bKey)) return { ok: false, error: 'invalid-value', field: bKey }
+    }
+
+    if (!checkIntRange('memoryBudgetTokens', 500, 8000)) return { ok: false, error: 'invalid-value', field: 'memoryBudgetTokens' }
+    if (!checkIntRange('memoryRecentBudgetTokens', 256, 1536)) return { ok: false, error: 'invalid-value', field: 'memoryRecentBudgetTokens' }
+    if (!checkIntRange('memoryRetentionDays', 7, 365)) return { ok: false, error: 'invalid-value', field: 'memoryRetentionDays' }
+
+    if (Object.prototype.hasOwnProperty.call(rawPatch, 'memoryExtractChoice')) {
+      const dec = decodeModelChoice(rawPatch.memoryExtractChoice)
+      if (!dec.ok) return { ok: false, error: 'invalid-value', field: 'memoryExtractChoice' }
+      cleanPatch.memoryExtractProvider = dec.provider
+      cleanPatch.memoryExtractModel = dec.model
+    } else {
+      if (Object.prototype.hasOwnProperty.call(rawPatch, 'memoryExtractProvider')) {
+        if (typeof rawPatch.memoryExtractProvider !== 'string' || rawPatch.memoryExtractProvider.length > 80) {
+          return { ok: false, error: 'invalid-value', field: 'memoryExtractProvider' }
+        }
+        cleanPatch.memoryExtractProvider = rawPatch.memoryExtractProvider.trim()
+      }
+      if (Object.prototype.hasOwnProperty.call(rawPatch, 'memoryExtractModel')) {
+        if (typeof rawPatch.memoryExtractModel !== 'string' || rawPatch.memoryExtractModel.length > 120) {
+          return { ok: false, error: 'invalid-value', field: 'memoryExtractModel' }
+        }
+        cleanPatch.memoryExtractModel = rawPatch.memoryExtractModel.trim()
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(rawPatch, 'memoryConsolidateChoice')) {
+      const dec = decodeModelChoice(rawPatch.memoryConsolidateChoice)
+      if (!dec.ok) return { ok: false, error: 'invalid-value', field: 'memoryConsolidateChoice' }
+      cleanPatch.memoryConsolidateProvider = dec.provider
+      cleanPatch.memoryConsolidateModel = dec.model
+    } else {
+      if (Object.prototype.hasOwnProperty.call(rawPatch, 'memoryConsolidateProvider')) {
+        if (typeof rawPatch.memoryConsolidateProvider !== 'string' || rawPatch.memoryConsolidateProvider.length > 80) {
+          return { ok: false, error: 'invalid-value', field: 'memoryConsolidateProvider' }
+        }
+        cleanPatch.memoryConsolidateProvider = rawPatch.memoryConsolidateProvider.trim()
+      }
+      if (Object.prototype.hasOwnProperty.call(rawPatch, 'memoryConsolidateModel')) {
+        if (typeof rawPatch.memoryConsolidateModel !== 'string' || rawPatch.memoryConsolidateModel.length > 120) {
+          return { ok: false, error: 'invalid-value', field: 'memoryConsolidateModel' }
+        }
+        cleanPatch.memoryConsolidateModel = rawPatch.memoryConsolidateModel.trim()
+      }
+    }
+
+    return commitSettingsPatch(cleanPatch, {})
+  }
+
+  async function runConsolidateMemories({ sessionId = '', scopeKey = '' } = {}) {
+    await retryPendingDeletePropagations()
+    const pendingTargetScopes = new Set()
+    for (const p of reverieRecent.listPendingDeletePropagations()) {
+      if (p && p.targetScopeKey && isValidScopeKey(p.targetScopeKey) && p.targetScopeKey !== '_legacy_unassigned') {
+        pendingTargetScopes.add(p.targetScopeKey)
+      }
+      if (
+        p &&
+        p.stage !== 'unresolved_scope' &&
+        p.stage !== 'unresolved_l2_scope' &&
+        p.scopeKey &&
+        isValidScopeKey(p.scopeKey) &&
+        p.scopeKey !== '_legacy_unassigned'
+      ) {
+        pendingTargetScopes.add(p.scopeKey)
+      }
+    }
+    let requestedScope =
+      typeof scopeKey === 'string' && isValidScopeKey(scopeKey.trim()) ? scopeKey.trim() : ''
+    if (!requestedScope && typeof sessionId === 'string' && sessionId.trim()) {
+      const liveSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(sessionId.trim()) : null
+      const info = resolveSessionScopeInfo(sessionId.trim(), liveSession)
+      if (info && isValidScopeKey(info.scopeKey)) requestedScope = info.scopeKey
+    }
+    const active = listActiveSessions().filter(
+      (s) => s && typeof s.id === 'string' && !reverieRecent.isDenied(s.id, 'session'),
+    )
+    // RV-008: group active sessions by resolved scopeKey and consolidate each scope independently.
+    const groups = new Map()
+    if (requestedScope) {
+      groups.set(requestedScope, active.filter((s) => resolveSessionScopeInfo(s.id, s).scopeKey === requestedScope))
+    } else {
+      for (const s of active) {
+        const skey = resolveSessionScopeInfo(s.id, s).scopeKey
+        if (!groups.has(skey)) groups.set(skey, [])
+        groups.get(skey).push(s)
+      }
+    }
+    if (groups.size === 0) {
+      groups.set(requestedScope || resolvePrimaryScopeKeyForSettings('') || '', [])
+    }
+
+    const scopeResults = {}
+    let primaryResult = null
+    let primaryScope = ''
+    for (const [skey, grpSessions] of groups.entries()) {
+      if (skey && pendingTargetScopes.has(skey)) {
+        const subRes = { ok: false, status: 'skipped', reason: 'delete_propagation_pending', exitCode: 1 }
+        scopeResults[skey] = subRes
+        if (!primaryResult || (!subRes.ok && primaryResult.ok)) {
+          primaryResult = subRes
+          primaryScope = skey
+        }
+        continue
+      }
+      const subRes = await mempipe.consolidateNow(grpSessions, { scopeKey: skey })
+      scopeResults[skey || 'legacy'] = subRes
+      if (!primaryResult || (!subRes.ok && primaryResult.ok)) {
+        primaryResult = subRes
+        primaryScope = skey
+      }
+    }
+    const rawResult = primaryResult || { ok: true, status: 'skipped', reason: 'no_changes', exitCode: 0 }
+    const memoryStats = mempipe.getStatsSync(primaryScope)
+    const result = Object.assign({}, rawResult, { scopeResults })
+    const isQuotaCode = (val) => {
+      const s = String(val || '')
+      return /^quota$/i.test(s) || /rate.?limit|too_many_requests|429/i.test(s)
+    }
+    const isPromotedBridgeCode = (val) => {
+      const s = String(val || '')
+      return isQuotaCode(s) || s === 'AUTH' || s === 'INVALID_REQUEST'
+    }
+    if (!result.ok && result.status !== 'disabled' && result.error !== 'memory-board-disabled') {
+      const statsErr = memoryStats && memoryStats.lastErrorCode ? String(memoryStats.lastErrorCode) : ''
+      const normalizePromoted = (val) => {
+        const s = String(val || '')
+        return isQuotaCode(s) && /^quota$/i.test(s) ? 'QUOTA' : s
+      }
+      if (isPromotedBridgeCode(statsErr) && !isPromotedBridgeCode(result.error)) {
+        const promoted = normalizePromoted(statsErr)
+        result.error = promoted
+        result.reason = promoted
+        if (result.status === 'partial') result.status = 'failed'
+      } else if (isPromotedBridgeCode(result.error) && !isPromotedBridgeCode(result.reason)) {
+        result.reason = normalizePromoted(result.error)
+      } else if (isPromotedBridgeCode(result.reason) && !isPromotedBridgeCode(result.error)) {
+        result.error = normalizePromoted(result.reason)
+      }
+    }
+    const statusCode = result.ok
+      ? 200
+      : result.status === 'disabled' || result.error === 'memory-board-disabled'
+        ? 409
+        : isQuotaCode(result.error) || isQuotaCode(result.reason)
+          ? 429
+          : 502
+    notifyCompanionChange(sessionId || null)
+    return { statusCode, payload: Object.assign({}, result, { memoryStats }) }
+  }
+
+  async function runDeleteMemorySession({ scopeKey = '', threadId = '' } = {}) {
+    const targetSid = String(threadId || '').trim()
+    if (!targetSid) {
+      return { statusCode: 400, payload: { ok: false, incomplete: false, error: 'sessionId-required' } }
+    }
+    const requestedScope = String(scopeKey || '').trim()
+    if (requestedScope && !isValidScopeKey(requestedScope)) {
+      return { statusCode: 400, payload: { ok: false, incomplete: false, error: 'invalid_scope_key' } }
+    }
+    const liveTarget = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(targetSid) : null
+    const historicalScopes =
+      reverieRecent && reverieRecent.available ? reverieRecent.listSessionScopes(targetSid) : []
+    // RV-013: resolve ALL recorded historical scopes for targetSid so closed sessions, mobile deletes, or mode shifts never miss.
+    // Keep strict single-scope behavior ONLY when explicitly targeting `_legacy_unassigned`.
+    const targetScopes =
+      requestedScope === LEGACY_UNASSIGNED_SCOPE
+        ? [LEGACY_UNASSIGNED_SCOPE]
+        : requestedScope
+          ? Array.from(new Set([requestedScope, ...historicalScopes]))
+          : Array.from(
+              new Set([
+                ...historicalScopes,
+                resolveSessionScopeInfo(targetSid, liveTarget).scopeKey,
+              ]),
+            )
+    if (targetScopes.length === 0 || targetScopes.some((k) => !isValidScopeKey(k))) {
+      return { statusCode: 400, payload: { ok: false, incomplete: false, error: 'invalid_scope_key' } }
+    }
+    if (!mempipe.available) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          incomplete: false,
+          error: mempipe.unavailableReason || 'mempipe-unavailable',
+        },
+      }
+    }
+    const isPreV030 = reverieRecent.getPreV030ThreadIds().includes(targetSid)
+    const extraTexts = reverieRecent.peekRecentTextsForSession(targetSid)
+    let localMutationsCommitted = false
+    const commitLocalDeleteMutations = () => {
+      if (localMutationsCommitted) return
+      localMutationsCommitted = true
+      reverieRecent.denyTarget(targetSid, { kind: 'session', scopeKey: targetScopes[0], reason: 'user_delete' })
+      reverieRecent.deleteRecentForSession(targetSid)
+      if (isPreV030) reverieRecent.setMeta('legacy_root_tainted', '1')
+    }
+
+    let overallOk = true
+    let completedAnyScope = false
+    let upfrontFailureCode = null
+    let anyLegacyPurgeSucceeded = false
+    let anyLegacyPurgeFailed = false
+    const failedDeleteScopes = []
+    const incompleteReasons = []
+    const removedSidecars = []
+    const allTainted = new Set()
+    const reextracted = []
+    let lastRemaining = 0
+    let lastLegacyPurge = null
+
+    for (const skey of targetScopes) {
+      let delRes = null
+      try {
+        delRes = await mempipe.deleteSession({
+          scopeKey: skey,
+          threadId: targetSid,
+          isPreV030,
+          extraTexts,
+        })
+      } catch (err) {
+        const code = safeErrorCode(err, 'delete_failed')
+        overallOk = false
+        incompleteReasons.push(code)
+        failedDeleteScopes.push({
+          scopeKey: skey,
+          error: code,
+          lineage: [],
+          fingerprint: { extraTexts },
+        })
+        if (!completedAnyScope && removedSidecars.length === 0 && allTainted.size === 0 && reextracted.length === 0) {
+          if (!upfrontFailureCode) upfrontFailureCode = code
+          if (code === 'python-missing' || code === 'mempipe-unavailable') break
+        }
+        continue
+      }
+      completedAnyScope = true
+      commitLocalDeleteMutations()
+      invalidateLegacyUnassignedCache()
+      if (delRes && Array.isArray(delRes.removed_sidecars)) removedSidecars.push(...delRes.removed_sidecars)
+      lastRemaining = delRes && Number.isInteger(delRes.remaining_active) ? delRes.remaining_active : lastRemaining
+      if (delRes && delRes.legacy_purge !== undefined && delRes.legacy_purge !== null) {
+        lastLegacyPurge = delRes.legacy_purge
+      }
+
+      // Build lineage list reflecting any newly computed clean epoch.
+      const rootLineage = Array.isArray(delRes && delRes.lineage) ? delRes.lineage.slice() : []
+      if (rootLineage.length === 0 && delRes && Number.isInteger(delRes.clean_epoch)) {
+        rootLineage.push({ thread_id: targetSid, first_pub_epoch: 1, removed_pub_epoch: delRes.clean_epoch })
+      }
+
+      if (!delRes || delRes.ok === false) {
+        overallOk = false
+        let scopeErr = 'delete_incomplete'
+        if (delRes && delRes.sidecar_errors) {
+          incompleteReasons.push('sidecar_unlink_failed')
+          scopeErr = 'sidecar_unlink_failed'
+        }
+        if (delRes && delRes.index_error) {
+          incompleteReasons.push(String(delRes.index_error))
+          scopeErr = String(delRes.index_error)
+        }
+        if (delRes && delRes.legacy_purge && !delRes.legacy_purge.ok) {
+          incompleteReasons.push('legacy_purge_failed')
+          scopeErr = 'legacy_purge_failed'
+        }
+        failedDeleteScopes.push({
+          scopeKey: skey,
+          error: scopeErr,
+          lineage: rootLineage,
+          fingerprint: Object.assign({}, (delRes && delRes.fingerprint) || {}, { extraTexts }),
+        })
+      }
+      if (isPreV030 && delRes && delRes.legacy_purge) {
+        if (delRes.legacy_purge.ok) {
+          anyLegacyPurgeSucceeded = true
+        } else {
+          anyLegacyPurgeFailed = true
+          reverieRecent.setMeta('legacy_root_tainted', '1')
+        }
+      }
+
+      // RV-015 + PR2-2: cross-scope persistent multi-hop BFS work-queue strictly targeting each recipient's own DB.
+      const deniedSet = new Set([targetSid, ...reverieRecent.listDeniedIds('session')])
+      const bfs = await runDeletePropagationBfs({
+        initialItems: [
+          {
+            sourceScopeKey: skey,
+            sourceId: targetSid,
+            lineage: rootLineage,
+            fingerprint: (delRes && delRes.fingerprint) || null,
+          },
+        ],
+        rootDeniedId: targetSid,
+        deniedSet,
+        allTainted,
+        reextracted,
+        incompleteReasons,
+      })
+      if (!bfs.ok) overallOk = false
+
+      if (lastRemaining > 0 && overallOk) {
+        void mempipe.triggerConsolidate({ scopeKey: skey })
+      }
+      // #3: Consolidate every recipient scope whose Stage 1 was cleanly rebuilt (even when deleted source scope is now empty).
+      if (bfs.rebuiltRecipientScopes) {
+        for (const rScope of bfs.rebuiltRecipientScopes) {
+          if (rScope && rScope !== skey) {
+            void mempipe.triggerConsolidate({ scopeKey: rScope })
+          } else if (rScope === skey && !(lastRemaining > 0 && overallOk)) {
+            void mempipe.triggerConsolidate({ scopeKey: rScope })
+          }
+        }
+      }
+    }
+
+    if (!overallOk && upfrontFailureCode && !completedAnyScope) {
+      const failStatus =
+        upfrontFailureCode === 'python-missing' || upfrontFailureCode === 'mempipe-unavailable' ? 503 : 502
+      return {
+        statusCode: failStatus,
+        payload: {
+          ok: false,
+          incomplete: false,
+          error: upfrontFailureCode,
+          reasons: Array.from(new Set(incompleteReasons)),
+          deleted: targetSid,
+          scopeKey: targetScopes[0],
+          scopes: targetScopes,
+          removedSidecars,
+          remainingActive: lastRemaining,
+          taintedSessions: Array.from(allTainted),
+          reextracted,
+          legacyPurge: lastLegacyPurge,
+        },
+      }
+    }
+
+    // At least one scope succeeded: durably enqueue any failed scopes for automatic background retry so
+    // `incomplete: true` never leaves orphaned sidecars/DB rows hidden behind `denied_targets`.
+    for (const failed of failedDeleteScopes) {
+      reverieRecent.enqueueDeletePropagation({
+        scopeKey: failed.scopeKey,
+        sourceThreadId: targetSid,
+        sourceScopeKey: failed.scopeKey,
+        targetScopeKey: failed.scopeKey,
+        targetSessionId: targetSid,
+        originSourceId: targetSid,
+        stage: 'delete_scope',
+        lineage: failed.lineage,
+        fingerprint: failed.fingerprint,
+        lastError: failed.error,
+      })
+    }
+    if (isPreV030) {
+      if (anyLegacyPurgeSucceeded && !anyLegacyPurgeFailed && failedDeleteScopes.length === 0) {
+        reverieRecent.setMeta('legacy_root_tainted', '0')
+      } else if (anyLegacyPurgeFailed || failedDeleteScopes.length > 0) {
+        reverieRecent.setMeta('legacy_root_tainted', '1')
+      }
+    }
+
+    // Refresh cached cross-project profile immediately so deleted sources are purged from global_profile.md.
+    buildCrossProjectProfileForHost({ persist: true })
+    notifyCompanionChange(null)
+
+    return {
+      statusCode: overallOk ? 200 : 502,
+      payload: {
+        ok: overallOk,
+        incomplete: !overallOk,
+        reasons: Array.from(new Set(incompleteReasons)),
+        deleted: targetSid,
+        scopeKey: targetScopes[0],
+        scopes: targetScopes,
+        removedSidecars,
+        remainingActive: lastRemaining,
+        taintedSessions: Array.from(allTainted),
+        reextracted,
+        legacyPurge: lastLegacyPurge,
+      },
+    }
+  }
+
+  function runUpgradeConsent({ enabled } = {}) {
+    const next = savePluginSettings(settingsPath(), {
+      memoryRecentEnabled: Boolean(enabled),
+      memoryRecentConsentState: 'confirmed',
+    })
+    notifyCompanionChange(null)
+    return { ok: true, settings: sanitizeSettingsForPublic(next) }
+  }
+
+  async function appendQuickNote(sessionId, rawText) {
+    try {
+      if (ledger === null) return { ok: false, error: 'ledger-unavailable', reason: 'ledger-unavailable' }
+      const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+      if (!sid) return { ok: false, error: 'no-session', reason: 'no-session' }
+      const cleaned = String(rawText || '')
+        .replace(QUICK_NOTE_CONTROL_RE, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (!cleaned) return { ok: false, error: 'empty-note', reason: 'empty-note' }
+      const note = clipCodepoints(cleaned, MAX_QUICK_NOTE_CHARS)
+
+      const actor = inspectActor(sid, null)
+      const targets = ['session:' + sid]
+      let ws = { available: false, id: null }
+      try {
+        ws = await resolveWorkspaceForSession(sid, actor.header)
+      } catch {
+        ws = { available: false, id: null }
+      }
+      if (ws.available && ws.id && actor.role !== 'subagent') {
+        const wsMeta = workspaceMetaForLedger('project:' + ws.id)
+        if (!(workspaceRegistry && wsMeta && wsMeta.exists === false)) {
+          targets.push('project:' + ws.id)
+        }
+      }
+
+      const opTag = 'quick-note-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const actorRole = actor.role === 'unknown' ? 'user' : actor.role
+      const writtenTargets = []
+      let written = 0
+      let savedCount = 0
+      let lastReason = null
+
+      const writeToKey = (targetLedgerId, key, prevAsset, opId) => {
+        const prevItems =
+          prevAsset && prevAsset.type === 'set' && Array.isArray(prevAsset.value)
+            ? prevAsset.value.filter((x) => typeof x === 'string' && x.trim().length > 0)
+            : []
+        const nextItems = [note, ...prevItems.filter((x) => x !== note)].slice(0, MAX_QUICK_NOTES)
+        ledger.apply({
+          sessionId: sid,
+          targetLedgerId,
+          op: 'set',
+          key,
+          type: 'set',
+          label: '已记笔记',
+          value: nextItems,
+          allowOverwrite: true,
+          actorRole,
+          actorPreset: actor.agentPreset,
+          opId,
+          note: 'quick note from dsh-go',
+        })
+        return nextItems.length
+      }
+
+      for (const targetLedgerId of targets) {
+        const baseOpId = targetLedgerId.startsWith('project:') ? opTag + '::project' : opTag
+        try {
+          const snap = ledger.snapshotOf(targetLedgerId)
+          const assets = snap && snap.assets ? snap.assets : {}
+          const primaryAsset = assets.saved_notes || null
+          let targetKey = 'saved_notes'
+          let prevAsset = primaryAsset
+
+          if (primaryAsset && primaryAsset.type !== 'set') {
+            const fallbackAsset = assets[FALLBACK_QUICK_NOTE_KEY] || null
+            if (fallbackAsset && fallbackAsset.type !== 'set') {
+              lastReason = 'type-mismatch'
+              noteLine('appendQuickNote skipped target=' + targetLedgerId + ' code=type-mismatch')
+              continue
+            }
+            targetKey = FALLBACK_QUICK_NOTE_KEY
+            prevAsset = fallbackAsset
+          }
+
+          try {
+            savedCount = writeToKey(targetLedgerId, targetKey, prevAsset, baseOpId)
+            written += 1
+            writtenTargets.push(targetLedgerId)
+          } catch (applyErr) {
+            if (targetKey === 'saved_notes' && applyErr instanceof LedgerError && applyErr.code === 'type-mismatch') {
+              const freshSnap = ledger.snapshotOf(targetLedgerId)
+              const freshFallback = freshSnap && freshSnap.assets ? freshSnap.assets[FALLBACK_QUICK_NOTE_KEY] || null : null
+              if (freshFallback && freshFallback.type !== 'set') {
+                lastReason = 'type-mismatch'
+                noteLine('appendQuickNote fallback skipped target=' + targetLedgerId + ' code=type-mismatch')
+                continue
+              }
+              savedCount = writeToKey(targetLedgerId, FALLBACK_QUICK_NOTE_KEY, freshFallback, baseOpId + '::fallback')
+              written += 1
+              writtenTargets.push(targetLedgerId)
+            } else {
+              throw applyErr
+            }
+          }
+        } catch (err) {
+          const code = err instanceof LedgerError ? err.code : safeErrorCode(err, 'write-failed')
+          lastReason = code
+          noteLine('appendQuickNote failed target=' + targetLedgerId + ' code=' + code)
+        }
+      }
+
+      if (written > 0) {
+        notifyCompanionChange(sid)
+        const out = { ok: true, note, targets: writtenTargets, count: savedCount }
+        if (lastReason) out.reason = lastReason
+        return out
+      }
+
+      const failCode = lastReason || 'write-failed'
+      return { ok: false, error: failCode, reason: failCode }
+    } catch (err) {
+      const code = err instanceof LedgerError ? err.code : safeErrorCode(err, 'write-failed')
+      noteLine('appendQuickNote unexpected error code=' + code)
+      return { ok: false, error: code, reason: code }
+    }
+  }
+
+  function listMemorySessionsOnDisk(scopeKey, { query = '', limit = 30 } = {}) {
+    const dir = isValidScopeKey(scopeKey)
+      ? join(mempipe.scopeHomeDir(scopeKey), 'memories_v2', 'rollout_summaries')
+      : join(memoryHomePath(), 'memories_v2', 'rollout_summaries')
+    if (!existsSync(dir)) return { totalCount: 0, items: [] }
+
+    let entries = []
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      return { totalCount: 0, items: [] }
+    }
+
+    const sessions = []
+    for (const name of entries) {
+      if (!name || name.startsWith('.') || !name.endsWith('.md')) continue
+      const fullPath = join(dir, name)
+      let st
+      try {
+        const lst = lstatSync(fullPath)
+        if (lst.isSymbolicLink() || !lst.isFile()) continue
+        st = statSync(fullPath)
+      } catch {
+        continue
+      }
+      let raw = ''
+      try {
+        raw = readFileSync(fullPath, 'utf8')
+      } catch {
+        continue
+      }
+      const { headerMeta, contentLines } = parseSidecarMarkdown(raw)
+      const headerTid = typeof headerMeta.thread_id === 'string' ? headerMeta.thread_id.split(/\s+/)[0] : ''
+      const tidMatch = !headerTid ? /^thread_id:\s*(\S+)/m.exec(raw) : null
+      const stem = name.slice(0, -3)
+      const fallbackTidMatch = /([A-Za-z0-9_-]{8,})$/.exec(stem)
+      const threadId = headerTid || (tidMatch && tidMatch[1] ? tidMatch[1].trim() : fallbackTidMatch ? fallbackTidMatch[1] : stem)
+      if (!threadId || (reverieRecent && reverieRecent.available && reverieRecent.isDenied(threadId, 'session'))) {
+        continue
+      }
+
+      const title = clipCodepoints(contentLines[0] || stem, 60)
+      const bodyText = contentLines.slice(1).join(' ') || contentLines[0] || ''
+      const subtitle = clipCodepoints(bodyText, 96)
+      const detail = clipCodepoints(contentLines.join('\n'), 600)
+      const parsedUpdatedAtMs =
+        parseSidecarTimestampMs(headerMeta.updated_at) || parseSidecarTimestampMs(headerMeta.source_updated_at)
+      const fileMtimeMs = Number.isFinite(st.mtimeMs) && st.mtimeMs > 0 ? Math.trunc(st.mtimeMs) : 0
+      const updatedMs = parsedUpdatedAtMs > 0 ? parsedUpdatedAtMs : fileMtimeMs
+      sessions.push({
+        threadId,
+        scopeKey: isValidScopeKey(scopeKey) ? scopeKey : '',
+        title,
+        subtitle,
+        detail,
+        updatedAt: updatedMs > 0 ? new Date(updatedMs).toISOString() : null,
+        updatedMs,
+      })
+    }
+
+    sessions.sort((a, b) => b.updatedMs - a.updatedMs || a.threadId.localeCompare(b.threadId))
+    const q = String(query || '').trim().toLowerCase()
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : []
+    const filtered = tokens.length === 0
+      ? sessions
+      : sessions.filter((item) => {
+          const hay = (item.title + '\n' + item.detail + '\n' + item.threadId).toLowerCase()
+          return tokens.every((tok) => hay.includes(tok))
+        })
+
+    return {
+      totalCount: sessions.length,
+      items: filtered.slice(0, Math.max(1, Math.min(limit, 50))).map(({ updatedMs: _m, ...rest }) => rest),
+    }
+  }
+
+  async function getCompanionData(sessionId) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+    const settings = loadPluginSettings()
+    const actor = sid ? inspectActor(sid, null) : { role: 'unknown', agentPreset: null, header: null }
+    const liveSession = sid && sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(sid) : null
+    const scopeInfo = sid
+      ? resolveSessionScopeInfo(sid, liveSession || (actor.header ? { header: actor.header } : null))
+      : null
+    const scopeKey = scopeInfo ? scopeInfo.scopeKey : resolvePrimaryScopeKeyForSettings('')
+    const ws = sid ? await resolveWorkspaceForSession(sid, actor.header) : { available: false, id: null, title: null }
+    const sessionBoard = ledger !== null && sid ? ledger.snapshotOf('session:' + sid) : { revision: 0, assets: {} }
+    const projectBoard = ledger !== null && ws.available && ws.id ? ledger.snapshotOf('project:' + ws.id) : null
+    const pendingIntents = ledger !== null && sid ? ledger.pendingIntents(sid, 20, false).length : 0
+    const memoryStats = mempipe.getStatsSync(scopeKey)
+    return {
+      available: ledger !== null,
+      sessionId: sid,
+      scopeKey,
+      hasWorkspace: Boolean(ws.available && ws.id),
+      workspaceTitle: ws.title || '',
+      sessionBoard,
+      projectBoard,
+      pendingIntents,
+      memoryEnabled: settings.memoryBoardEnabled !== false,
+      memoryAvailable: mempipe.available,
+      memoryUnavailableReason: mempipe.unavailableReason || null,
+      memoryStats,
+    }
+  }
+
+  async function getReverieData(sessionId, { query = '', selectedThreadId = '' } = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+    const settings = loadPluginSettings()
+    const actor = sid ? inspectActor(sid, null) : { role: 'unknown', agentPreset: null, header: null }
+    const liveSession = sid && sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(sid) : null
+    const scopeInfo = sid
+      ? resolveSessionScopeInfo(sid, liveSession || (actor.header ? { header: actor.header } : null))
+      : null
+    const scopeKey = scopeInfo ? scopeInfo.scopeKey : resolvePrimaryScopeKeyForSettings('')
+    const scopeName = scopeInfo && scopeInfo.kind === 'workspace' ? scopeInfo.displayName : ''
+    const memoryEnabled = settings.memoryBoardEnabled !== false
+    const available = mempipe.available
+    const unavailableReason = mempipe.unavailableReason || null
+    const pendingUpgradeConfirm =
+      memoryEnabled && settings.memoryRecentConsentState === 'pending_upgrade_confirm'
+    const stats = mempipe.getStatsSync(scopeKey)
+
+    let overview = {
+      summaryText: '',
+      sections: [],
+      health: { status: 'ok', errorCode: null, failedJobs: 0 },
+      itemCount: stats.itemCount || 0,
+      rolloutCount: stats.rolloutCount || 0,
+      lastUpdatedAt: stats.lastUpdatedAt || null,
+    }
+    let crossProjectItems = []
+
+    if (available && memoryEnabled) {
+      try {
+        const snap = await mempipe.asProvider().getSnapshot({ scopeKey })
+        if (snap && typeof snap === 'object') {
+          overview = {
+            summaryText: typeof snap.summaryText === 'string' ? snap.summaryText : '',
+            sections: Array.isArray(snap.sections) ? snap.sections : [],
+            health: snap.health || { status: 'ok', errorCode: null, failedJobs: 0 },
+            itemCount: snap.stats && Number.isFinite(snap.stats.total) ? snap.stats.total : stats.itemCount || 0,
+            rolloutCount: snap.stats && Number.isFinite(snap.stats.rollouts) ? snap.stats.rollouts : stats.rolloutCount || 0,
+            lastUpdatedAt: (snap.stats && snap.stats.lastConsolidatedAt) || stats.lastUpdatedAt || null,
+          }
+        }
+      } catch {
+        /* fallback to sync stats */
+      }
+      if (settings.memoryGlobalProfileEnabled !== false && settings.memoryScopeMode !== 'session') {
+        try {
+          const prof = buildCrossProjectProfileForHost({ currentScopeKey: scopeKey, excludeCurrentScope: true })
+          crossProjectItems = Array.isArray(prof.boardItems) ? prof.boardItems : []
+        } catch {
+          crossProjectItems = []
+        }
+      }
+    }
+
+    const rawQuery = Array.from(String(query ?? '')).slice(0, 80).join('')
+    const listed = available ? listMemorySessionsOnDisk(scopeKey, { query: rawQuery, limit: 30 }) : { totalCount: 0, items: [] }
+    const wantedTid = typeof selectedThreadId === 'string' ? selectedThreadId.trim() : ''
+    const selectedSession = wantedTid
+      ? listed.items.find((item) => item.threadId === wantedTid) || null
+      : null
+
+    let recentCount = 0
+    let recentItems = []
+    if (reverieRecent && reverieRecent.available && isValidScopeKey(scopeKey)) {
+      try {
+        recentCount = reverieRecent.countActiveRecent(scopeKey)
+        const sel = reverieRecent.selectRecentForTurn({
+          scopeKey,
+          currentSessionId: '__preview__',
+          queryText: '',
+          budgetTokens: settings.memoryRecentBudgetTokens,
+        })
+        if (sel && typeof sel.text === 'string' && sel.text) {
+          recentItems = sel.text
+            .split('\n')
+            .filter((line) => line.startsWith('- '))
+            .map((line) => clipCodepoints(line.slice(2).trim(), 140))
+            .filter(Boolean)
+            .slice(0, 12)
+        }
+      } catch {
+        recentItems = []
+      }
+    }
+
+    return {
+      available,
+      unavailableReason,
+      memoryEnabled,
+      scopeKey,
+      scopeName,
+      pendingUpgradeConfirm,
+      memoryRecentEnabled: settings.memoryRecentEnabled === true,
+      overview,
+      crossProjectItems,
+      query: rawQuery,
+      totalSessions: listed.totalCount,
+      sessions: listed.items,
+      selectedSession,
+      recentCount,
+      recentItems,
+    }
+  }
+
+  async function getSettingsFormData(locale = 'zh-CN') {
+    const isEn = typeof locale === 'string' && locale.toLowerCase().startsWith('en')
+    const loaded = loadPluginSettings()
+    const settings = sanitizeSettingsForPublic(loaded)
+    const llmModels = await mempipe.listAvailableDshModels().catch(() => [])
+    const memoryExtractChoice = encodeModelChoice(settings.memoryExtractProvider, settings.memoryExtractModel)
+    const memoryConsolidateChoice = encodeModelChoice(settings.memoryConsolidateProvider, settings.memoryConsolidateModel)
+    return {
+      settings,
+      form: {
+        uiDensity: settings.uiDensity,
+        proactiveAssist: Boolean(settings.proactiveAssist),
+        autoSyncNativeTasks: settings.autoSyncNativeTasks !== false,
+        defaultScope: settings.defaultScope,
+        memoryBoardEnabled: settings.memoryBoardEnabled !== false,
+        memoryRecentEnabled: settings.memoryRecentEnabled === true,
+        memoryGlobalProfileEnabled: settings.memoryGlobalProfileEnabled !== false,
+        memoryToolsEnabled: settings.memoryToolsEnabled !== false,
+        memoryScopeMode: settings.memoryScopeMode || 'project',
+        memoryBudgetTokens: settings.memoryBudgetTokens,
+        memoryRecentBudgetTokens: settings.memoryRecentBudgetTokens,
+        memoryRetentionDays: settings.memoryRetentionDays,
+        memoryExtractChoice,
+        memoryConsolidateChoice,
+      },
+      extractModelOptions: buildModelSelectOptions(llmModels, memoryExtractChoice, isEn),
+      consolidateModelOptions: buildModelSelectOptions(llmModels, memoryConsolidateChoice, isEn),
+      customModelActive: settings.memoryModelMode === 'custom',
+      hasCustomApiKey: mempipe.hasCustomApiKey(),
+      memoryAvailable: mempipe.available,
+      memoryUnavailableReason: mempipe.unavailableReason || null,
+      llmModelCount: Array.isArray(llmModels) ? llmModels.length : 0,
+    }
+  }
+
   /* ------------------------------------------------------------------ routes */
 
   ctx.inject(['webServer'], (sub) => {
@@ -4109,6 +5313,7 @@ export function registerLedger(ctx) {
             globalWriteGranted: requestGrant,
             actorSessionId: sessionId,
           })
+          notifyCompanionChange(sessionId)
 
           const payload = await buildStatePayload(sessionId, null)
           send(res, 200, Object.assign({ ok: true }, payload))
@@ -4224,66 +5429,15 @@ export function registerLedger(ctx) {
               }
             }
 
-            const hasKeyInput = typeof body.memoryCustomApiKey === 'string'
-            const wantsClearKey = body.clearCustomApiKey === true
-            const keyMutating = hasKeyInput || wantsClearKey
-
-            const sPath = settingsPath()
-            const prevSettingsRaw = existsSync(sPath) ? readFileSync(sPath, 'utf8') : null
-            const restoreKey = keyMutating ? mempipe.captureKeySnapshot() : null
-
             const cleanPatch = Object.assign({}, body)
             delete cleanPatch.memoryCustomApiKey
             delete cleanPatch.clearCustomApiKey
 
-            let next
-            try {
-              next = savePluginSettings(sPath, cleanPatch)
-              if (wantsClearKey) {
-                mempipe.clearCustomApiKey()
-              } else if (hasKeyInput) {
-                mempipe.saveCustomApiKey(body.memoryCustomApiKey)
-              }
-              ledger.recordAudit(
-                'settings',
-                'settings',
-                null,
-                buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey }),
-              )
-            } catch (writeErr) {
-              if (restoreKey) {
-                try {
-                  restoreKey()
-                } catch {
-                  /* ignore rollback error */
-                }
-              }
-              try {
-                if (prevSettingsRaw === null) {
-                  try {
-                    unlinkSync(sPath)
-                  } catch {
-                    /* ignore */
-                  }
-                } else {
-                  savePluginSettings(sPath, JSON.parse(prevSettingsRaw))
-                }
-              } catch {
-                /* ignore settings rollback error */
-              }
-              throw writeErr
-            }
-
-            mempipe.bumpConfigGeneration()
-            syncMemoryTools(next)
-            if (next.memoryBoardEnabled !== false) scheduleBackgroundMigration()
-            void mempipe.reconfigure()
-            send(res, 200, {
-              ok: true,
-              settings: sanitizeSettingsForPublic(next),
-              memoryStats: mempipe.getStatsSync(),
-              hasCustomApiKey: mempipe.hasCustomApiKey(),
+            const saved = commitSettingsPatch(cleanPatch, {
+              rawApiKey: typeof body.memoryCustomApiKey === 'string' ? body.memoryCustomApiKey : undefined,
+              wantsClearKey: body.clearCustomApiKey === true,
             })
+            send(res, 200, saved)
           } catch (error) {
             send(res, errorStatus(error), failure(error))
           }
@@ -4310,117 +5464,9 @@ export function registerLedger(ctx) {
           const url = new URL(req.url || '/', 'http://127.0.0.1')
           const body = await readJson(req).catch(() => ({}))
           const targetSid = String(body.sessionId || url.searchParams.get('sessionId') || '').trim()
-          if (!targetSid) {
-            send(res, 400, { error: 'sessionId-required' })
-            return
-          }
           const requestedScope = String(body.scopeKey || url.searchParams.get('scopeKey') || '').trim()
-          const liveTarget = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(targetSid) : null
-          // RV-013: resolve ALL recorded historical scopes for targetSid so closed sessions or mode shifts never miss.
-          const targetScopes = requestedScope
-            ? [requestedScope]
-            : Array.from(
-                new Set([
-                  ...reverieRecent.listSessionScopes(targetSid),
-                  resolveSessionScopeInfo(targetSid, liveTarget).scopeKey,
-                ]),
-              )
-          if (targetScopes.length === 0 || targetScopes.some((k) => !isValidScopeKey(k))) {
-            send(res, 400, { error: 'invalid_scope_key' })
-            return
-          }
-          const isPreV030 = reverieRecent.getPreV030ThreadIds().includes(targetSid)
-          reverieRecent.denyTarget(targetSid, { kind: 'session', scopeKey: targetScopes[0], reason: 'user_delete' })
-          const { extraTexts } = reverieRecent.deleteRecentForSession(targetSid)
-          if (isPreV030) reverieRecent.setMeta('legacy_root_tainted', '1')
-
-          let overallOk = true
-          const incompleteReasons = []
-          const removedSidecars = []
-          const allTainted = new Set()
-          const reextracted = []
-          let lastRemaining = 0
-          let lastLegacyPurge = null
-
-          for (const scopeKey of targetScopes) {
-            const delRes = await mempipe.deleteSession({
-              scopeKey,
-              threadId: targetSid,
-              isPreV030,
-              extraTexts,
-            })
-            invalidateLegacyUnassignedCache()
-            if (delRes && Array.isArray(delRes.removed_sidecars)) removedSidecars.push(...delRes.removed_sidecars)
-            lastRemaining = delRes && Number.isInteger(delRes.remaining_active) ? delRes.remaining_active : lastRemaining
-            if (delRes && delRes.legacy_purge !== undefined && delRes.legacy_purge !== null) {
-              lastLegacyPurge = delRes.legacy_purge
-            }
-            if (!delRes || delRes.ok === false) {
-              overallOk = false
-              if (delRes && delRes.sidecar_errors) incompleteReasons.push('sidecar_unlink_failed')
-              if (delRes && delRes.index_error) incompleteReasons.push(String(delRes.index_error))
-              if (delRes && delRes.legacy_purge && !delRes.legacy_purge.ok) incompleteReasons.push('legacy_purge_failed')
-            }
-            if (isPreV030 && delRes && delRes.legacy_purge && delRes.legacy_purge.ok) {
-              reverieRecent.setMeta('legacy_root_tainted', '0')
-            }
-
-            // Build lineage list reflecting any newly computed clean epoch.
-            const rootLineage = Array.isArray(delRes && delRes.lineage) ? delRes.lineage.slice() : []
-            if (rootLineage.length === 0 && delRes && Number.isInteger(delRes.clean_epoch)) {
-              rootLineage.push({ thread_id: targetSid, first_pub_epoch: 1, removed_pub_epoch: delRes.clean_epoch })
-            }
-
-            // RV-015 + PR2-2: cross-scope persistent multi-hop BFS work-queue strictly targeting each recipient's own DB.
-            const deniedSet = new Set([targetSid, ...reverieRecent.listDeniedIds('session')])
-            const bfs = await runDeletePropagationBfs({
-              initialItems: [
-                {
-                  sourceScopeKey: scopeKey,
-                  sourceId: targetSid,
-                  lineage: rootLineage,
-                  fingerprint: (delRes && delRes.fingerprint) || null,
-                },
-              ],
-              rootDeniedId: targetSid,
-              deniedSet,
-              allTainted,
-              reextracted,
-              incompleteReasons,
-            })
-            if (!bfs.ok) overallOk = false
-
-            if (lastRemaining > 0 && overallOk) {
-              void mempipe.triggerConsolidate({ scopeKey })
-            }
-            // #3: Consolidate every recipient scope whose Stage 1 was cleanly rebuilt (even when deleted source scope is now empty).
-            if (bfs.rebuiltRecipientScopes) {
-              for (const rScope of bfs.rebuiltRecipientScopes) {
-                if (rScope && rScope !== scopeKey) {
-                  void mempipe.triggerConsolidate({ scopeKey: rScope })
-                } else if (rScope === scopeKey && !(lastRemaining > 0 && overallOk)) {
-                  void mempipe.triggerConsolidate({ scopeKey: rScope })
-                }
-              }
-            }
-          }
-
-          // Refresh cached cross-project profile immediately so deleted sources are purged from global_profile.md.
-          buildCrossProjectProfileForHost({ persist: true })
-
-          send(res, overallOk ? 200 : 502, {
-            ok: overallOk,
-            incomplete: !overallOk,
-            reasons: Array.from(new Set(incompleteReasons)),
-            deleted: targetSid,
-            scopeKey: targetScopes[0],
-            scopes: targetScopes,
-            removedSidecars,
-            remainingActive: lastRemaining,
-            taintedSessions: Array.from(allTainted),
-            reextracted,
-            legacyPurge: lastLegacyPurge,
-          })
+          const out = await runDeleteMemorySession({ scopeKey: requestedScope, threadId: targetSid })
+          send(res, out.statusCode, out.payload)
         } catch (error) {
           send(res, errorStatus(error), failure(error))
         }
@@ -4481,6 +5527,7 @@ export function registerLedger(ctx) {
             reverieRecent.recordLegacyClaims(out.moved_ids, targetScopeKey)
             // RV-021: explicitly trigger scoped consolidation for target scope.
             void mempipe.triggerConsolidate({ scopeKey: targetScopeKey })
+            notifyCompanionChange(null)
           }
           send(res, 200, out)
         } catch (error) {
@@ -4509,6 +5556,7 @@ export function registerLedger(ctx) {
             return
           }
           const result = await mempipe.rebuildIndex(scopeKey)
+          notifyCompanionChange(null)
           send(res, 200, Object.assign({ ok: true, scopeKey: scopeKey || null }, result))
         } catch (error) {
           send(res, errorStatus(error), failure(error))
@@ -4530,12 +5578,7 @@ export function registerLedger(ctx) {
         }
         try {
           const body = await readJson(req)
-          const enabled = Boolean(body.enabled)
-          const next = savePluginSettings(settingsPath(), {
-            memoryRecentEnabled: enabled,
-            memoryRecentConsentState: 'confirmed',
-          })
-          send(res, 200, { ok: true, settings: sanitizeSettingsForPublic(next) })
+          send(res, 200, runUpgradeConsent({ enabled: Boolean(body.enabled) }))
         } catch (error) {
           send(res, errorStatus(error), failure(error))
         }
@@ -4556,100 +5599,10 @@ export function registerLedger(ctx) {
         }
         try {
           const body = await readJson(req).catch(() => ({}))
-          await retryPendingDeletePropagations()
-          const pendingTargetScopes = new Set()
-          for (const p of reverieRecent.listPendingDeletePropagations()) {
-            if (p && p.targetScopeKey && isValidScopeKey(p.targetScopeKey) && p.targetScopeKey !== '_legacy_unassigned') {
-              pendingTargetScopes.add(p.targetScopeKey)
-            }
-            if (
-              p &&
-              p.stage !== 'unresolved_scope' &&
-              p.stage !== 'unresolved_l2_scope' &&
-              p.scopeKey &&
-              isValidScopeKey(p.scopeKey) &&
-              p.scopeKey !== '_legacy_unassigned'
-            ) {
-              pendingTargetScopes.add(p.scopeKey)
-            }
-          }
-          const requestedScope = typeof body.scopeKey === 'string' && isValidScopeKey(body.scopeKey.trim())
-            ? body.scopeKey.trim()
-            : ''
-          const active = listActiveSessions().filter(
-            (s) => s && typeof s.id === 'string' && !reverieRecent.isDenied(s.id, 'session'),
-          )
-          // RV-008: group active sessions by resolved scopeKey and consolidate each scope independently.
-          const groups = new Map()
-          if (requestedScope) {
-            groups.set(requestedScope, active.filter((s) => resolveSessionScopeInfo(s.id, s).scopeKey === requestedScope))
-          } else {
-            for (const s of active) {
-              const skey = resolveSessionScopeInfo(s.id, s).scopeKey
-              if (!groups.has(skey)) groups.set(skey, [])
-              groups.get(skey).push(s)
-            }
-          }
-          if (groups.size === 0) {
-            groups.set(requestedScope || '', [])
-          }
-
-          const scopeResults = {}
-          let primaryResult = null
-          let primaryScope = ''
-          for (const [skey, grpSessions] of groups.entries()) {
-            if (skey && pendingTargetScopes.has(skey)) {
-              const subRes = { ok: false, status: 'skipped', reason: 'delete_propagation_pending', exitCode: 1 }
-              scopeResults[skey] = subRes
-              if (!primaryResult || (!subRes.ok && primaryResult.ok)) {
-                primaryResult = subRes
-                primaryScope = skey
-              }
-              continue
-            }
-            const subRes = await mempipe.consolidateNow(grpSessions, { scopeKey: skey })
-            scopeResults[skey || 'legacy'] = subRes
-            if (!primaryResult || (!subRes.ok && primaryResult.ok)) {
-              primaryResult = subRes
-              primaryScope = skey
-            }
-          }
-          const rawResult = primaryResult || { ok: true, status: 'skipped', reason: 'no_changes', exitCode: 0 }
-          const memoryStats = mempipe.getStatsSync(primaryScope)
-          const result = Object.assign({}, rawResult, { scopeResults })
-          const isQuotaCode = (val) => {
-            const s = String(val || '')
-            return /^quota$/i.test(s) || /rate.?limit|too_many_requests|429/i.test(s)
-          }
-          const isPromotedBridgeCode = (val) => {
-            const s = String(val || '')
-            return isQuotaCode(s) || s === 'AUTH' || s === 'INVALID_REQUEST'
-          }
-          if (!result.ok && result.status !== 'disabled' && result.error !== 'memory-board-disabled') {
-            const statsErr = memoryStats && memoryStats.lastErrorCode ? String(memoryStats.lastErrorCode) : ''
-            const normalizePromoted = (val) => {
-              const s = String(val || '')
-              return isQuotaCode(s) && /^quota$/i.test(s) ? 'QUOTA' : s
-            }
-            if (isPromotedBridgeCode(statsErr) && !isPromotedBridgeCode(result.error)) {
-              const promoted = normalizePromoted(statsErr)
-              result.error = promoted
-              result.reason = promoted
-              if (result.status === 'partial') result.status = 'failed'
-            } else if (isPromotedBridgeCode(result.error) && !isPromotedBridgeCode(result.reason)) {
-              result.reason = normalizePromoted(result.error)
-            } else if (isPromotedBridgeCode(result.reason) && !isPromotedBridgeCode(result.error)) {
-              result.error = normalizePromoted(result.reason)
-            }
-          }
-          const statusCode = result.ok
-            ? 200
-            : result.status === 'disabled' || result.error === 'memory-board-disabled'
-              ? 409
-              : isQuotaCode(result.error) || isQuotaCode(result.reason)
-                ? 429
-                : 502
-          send(res, statusCode, Object.assign({}, result, { memoryStats }))
+          const out = await runConsolidateMemories({
+            scopeKey: typeof body.scopeKey === 'string' ? body.scopeKey : '',
+          })
+          send(res, out.statusCode, out.payload)
         } catch (error) {
           send(res, 500, Object.assign(failure(error), { memoryStats: mempipe.getStatsSync() }))
         }
@@ -4751,6 +5704,7 @@ export function registerLedger(ctx) {
             updates: body.updates,
             actorSessionId: body.actorSessionId || 'settings',
           })
+          notifyCompanionChange(null)
           send(res, 200, result)
         } catch (error) {
           send(res, errorStatus(error), failure(error))
@@ -4785,6 +5739,7 @@ export function registerLedger(ctx) {
             actorSessionId: body.actorSessionId || 'settings',
             expectedToRevision: Number.isInteger(body.expectedToRevision) ? body.expectedToRevision : undefined,
           })
+          notifyCompanionChange(null)
           send(res, 200, result)
         } catch (error) {
           send(res, errorStatus(error), failure(error))
@@ -4815,7 +5770,9 @@ export function registerLedger(ctx) {
               send(res, 400, { error: 'sessionId-required' })
               return
             }
-            send(res, 200, ledger.unbindSession(body.sessionId, body.actorSessionId || 'settings'))
+            const unbindRes = ledger.unbindSession(body.sessionId, body.actorSessionId || 'settings')
+            notifyCompanionChange(body.sessionId)
+            send(res, 200, unbindRes)
             return
           }
           if (body.action === 'clear') {
@@ -4823,7 +5780,9 @@ export function registerLedger(ctx) {
               send(res, 400, { error: 'ledgerId-required' })
               return
             }
-            send(res, 200, ledger.clearLedger(body.ledgerId, body.actorSessionId || 'settings'))
+            const clearRes = ledger.clearLedger(body.ledgerId, body.actorSessionId || 'settings')
+            notifyCompanionChange(null)
+            send(res, 200, clearRes)
             return
           }
           send(res, 400, { error: 'invalid-action', allowed: ['unbind', 'clear'] })
@@ -4886,6 +5845,7 @@ export function registerLedger(ctx) {
             send(res, 409, Object.assign({ sourceSessionId: sessionId, bindingVersion: effective.bindingVersion }, result))
             return
           }
+          notifyCompanionChange(sessionId)
           send(res, 200, Object.assign({ sourceSessionId: sessionId }, result))
         } catch (error) {
           send(res, errorStatus(error), failure(error))
@@ -4981,6 +5941,7 @@ export function registerLedger(ctx) {
             assetInstance: envelope.assetInstance,
             at: envelope.at || new Date().toISOString(),
           })
+          notifyCompanionChange(envelope.sourceSessionId || envelope.targetSessionId || null)
           send(res, 200, result)
         } catch (error) {
           send(res, errorStatus(error), failure(error))
@@ -4989,4 +5950,41 @@ export function registerLedger(ctx) {
       'immersive-companion: intent route',
     )
   })
+
+  return {
+    subscribe(listener) {
+      if (typeof listener !== 'function') return () => {}
+      companionListeners.add(listener)
+      return () => {
+        companionListeners.delete(listener)
+      }
+    },
+    onLlmAttached(listener) {
+      if (typeof listener !== 'function') return () => {}
+      llmAttachedListeners.add(listener)
+      return () => {
+        llmAttachedListeners.delete(listener)
+      }
+    },
+    getCompanionData,
+    getReverieData,
+    consolidateReverie(sessionId, opts = {}) {
+      return runConsolidateMemories({
+        sessionId: typeof sessionId === 'string' ? sessionId : '',
+        scopeKey: opts && typeof opts.scopeKey === 'string' ? opts.scopeKey : '',
+      }).then((out) => out.payload)
+    },
+    deleteReverieSession(sessionId, { scopeKey = '', threadId = '' } = {}) {
+      return runDeleteMemorySession({
+        scopeKey,
+        threadId: threadId || sessionId || '',
+      }).then((out) => out.payload)
+    },
+    dismissUpgradeConfirm(enabled) {
+      return runUpgradeConsent({ enabled: Boolean(enabled) })
+    },
+    appendQuickNote,
+    getSettingsFormData,
+    saveSettingsPatch,
+  }
 }

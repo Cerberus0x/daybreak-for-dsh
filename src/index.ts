@@ -10,11 +10,17 @@
  */
 import { registerOpenui } from './server/openui.js'
 import { registerLedger } from './server/ledger.js'
+import { registerDshGo } from './server/dsh-go.js'
 
 export const name = 'immersive'
 export const inject: string[] = []
 
 export function apply(ctx: any): void {
-  registerOpenui(ctx)
-  registerLedger(ctx)
+  const openuiHandle = registerOpenui(ctx)
+  const companionApi = registerLedger(ctx, {
+    onSessionDisposed: (sessionId: string) => {
+      openuiHandle?.clearSession?.(sessionId)
+    },
+  })
+  registerDshGo(ctx, { companionApi, openuiHandle })
 }

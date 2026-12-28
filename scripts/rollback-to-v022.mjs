@@ -175,8 +175,12 @@ function main() {
       'print(json.dumps(res, ensure_ascii=False))',
       'sys.exit(0 if res.get("ok") else 2)',
     ].join('; ')
+    const pythonBin =
+      typeof process.env.DAYBREAK_PYTHON === 'string' && process.env.DAYBREAK_PYTHON.trim()
+        ? process.env.DAYBREAK_PYTHON.trim()
+        : 'python3'
     const proc = spawnSync(
-      'python3',
+      pythonBin,
       ['-B', '-c', pyCode, mempipeDir, legacyHome, existsSync(backupDbPath) ? backupDbPath : '', JSON.stringify(targetDenied)],
       { encoding: 'utf8', env: Object.assign({}, process.env, { PYTHONDONTWRITEBYTECODE: '1' }) },
     )

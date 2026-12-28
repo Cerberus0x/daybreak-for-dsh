@@ -302,6 +302,28 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         )
 
 
+def configure_sqlite_journal_mode(conn: sqlite3.Connection, busy_timeout_ms: int = 30000) -> str:
+    """Enable WAL journaling when supported, falling back to DELETE on PRoot/restricted FS."""
+    timeout_ms = max(0, int(busy_timeout_ms))
+    wal_ok = False
+    try:
+        row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
+        wal_ok = mode == "wal"
+    except sqlite3.OperationalError:
+        wal_ok = False
+
+    if wal_ok:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
+        return "wal"
+
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
+    return "delete"
+
+
 def db(cfg: Config) -> sqlite3.Connection:
     """isolation_level=None：由我们显式控制事务边界，避免隐式 BEGIN 把半成品提交。"""
     if cfg.read_only:
@@ -319,9 +341,7 @@ def db(cfg: Config) -> sqlite3.Connection:
     conn = sqlite3.connect(cfg.db_path, isolation_level=None, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=OFF")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=30000")
+    configure_sqlite_journal_mode(conn, busy_timeout_ms=30000)
     existing = {
         r[0]
         for r in conn.execute(
