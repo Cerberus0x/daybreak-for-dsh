@@ -11,6 +11,8 @@ import {
   createCardActionHub,
   extractCardActions,
   jsonBytes,
+  measureDshUiBytes,
+  toolCard,
   VIEW_KEY,
 } from '../src/server/dsh-go-openui.js'
 import { registerOpenui, validateOpenuiProgram } from '../src/server/openui.js'
@@ -205,6 +207,10 @@ function assertReadOnlyToolCard(view, label) {
   assert.ok(view && typeof view === 'object' && !Array.isArray(view), `${label}: view must be object`)
   assertViewStyleCompliance(view, label)
   assert.equal(hasBindingExpression(view), false, `${label}: tool card must have zero bindings/bind`)
+  assert.ok(
+    measureDshUiBytes(view) <= CARD_MAX_BYTES,
+    `${label}: measureDshUiBytes ${measureDshUiBytes(view)} > ${CARD_MAX_BYTES}`,
+  )
   for (const node of collectViewNodes(view)) {
     assert.equal(
       FORBIDDEN_TOOLCARD_TYPES.has(node.type),
@@ -1655,6 +1661,7 @@ test('Consumer-grade bilingual UX copy hygiene across ALL new dsh-Go zh & en str
     collectStringsFromObj(buildStripStatusData({ sessionBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 2, total: 3 } } } } }, locale), bucket)
     collectStringsFromObj(buildStripStatusData({ sessionBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 3, total: 3 } } } } }, locale), bucket)
     collectStringsFromObj(buildCompanionPanelData({ hasWorkspace: false, sessionBoard: { assets: {} }, projectBoard: null }, [{ id: 'a1', kind: 'insert', label: 'Ask', text: 'hi' }, { id: 'a2', kind: 'copy', label: 'Copy', text: 'hi' }, { id: 'a3', kind: 'link', label: 'Doc', url: 'https://example.com' }], locale), bucket)
+    collectStringsFromObj(buildReveriePanelData({ overview: { lastUpdatedAt: '2026-12-27T20:11:00Z' }, sessions: [{ threadId: 't-ts', title: 'Chat', updatedAt: '2026-12-27T20:11:00Z' }], recentItems: [], memoryRecentEnabled: true }, locale), bucket)
     collectStringsFromObj(buildReveriePanelData({ overview: {}, sessions: [], recentItems: [], memoryRecentEnabled: true }, locale), bucket)
     collectStringsFromObj(buildReveriePanelData({ overview: {}, totalSessions: 2, sessions: [], query: 'nonexistent', recentItems: [], memoryRecentEnabled: true }, locale), bucket)
     collectStringsFromObj(buildSettingsPanelData({ form: { uiDensity: 'balanced', defaultScope: 'session', memoryScopeMode: 'project', memoryRetentionDays: 30 } }, locale), bucket)
@@ -3720,4 +3727,645 @@ test('F2 multi-scope partial worker crash (scopeA crash + scopeB ok, and scopeA 
     if (prevPy === undefined) delete process.env.DAYBREAK_PYTHON
     else process.env.DAYBREAK_PYTHON = prevPy
   }
+})
+
+test('real-device UI polish: single-line defaultScope label, compact progress ring caption, and single open_reverie action in empty Companion view', () => {
+  // 1. defaultScope segmented options stay compact & single-line
+  const zhSettingsView = buildSettingsView({ ...V2_FULL_CAPS, locale: 'zh-CN' }, { form: {} })
+  const zhDefaultScope = collectViewNodes(zhSettingsView).find(
+    (n) => n.type === 'segmented' && n.bind === 'data.defaultScope',
+  )
+  assert.ok(zhDefaultScope, 'zh settings view must include defaultScope segmented control')
+  assert.deepEqual(
+    zhDefaultScope.options.map((o) => o.label),
+    ['仅本对话', '项目共用', '记忆板'],
+  )
+
+  const enSettingsView = buildSettingsView({ ...V2_FULL_CAPS, locale: 'en-US' }, { form: {} })
+  const enDefaultScope = collectViewNodes(enSettingsView).find(
+    (n) => n.type === 'segmented' && n.bind === 'data.defaultScope',
+  )
+  assert.ok(enDefaultScope, 'en settings view must include defaultScope segmented control')
+  assert.deepEqual(
+    enDefaultScope.options.map((o) => o.label),
+    ['This chat', 'Project', 'Memory'],
+  )
+
+  // 2. Compact ring captions while keeping descriptive progressLabel for v1 / summary
+  const idleData = buildCompanionPanelData({ sessionBoard: { assets: {} }, projectBoard: { assets: {} } }, [], 'zh-CN')
+  assert.equal(idleData.sessionProgressRingCaption, '—')
+  assert.equal(idleData.projectProgressRingCaption, '—')
+  assert.equal(idleData.sessionProgressLabel, '暂无进行中任务')
+
+  const smallRatioData = buildCompanionPanelData(
+    {
+      sessionBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 3, total: 6 } } } },
+      projectBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 3, total: 6 } } } },
+    },
+    [],
+    'zh-CN',
+  )
+  assert.equal(smallRatioData.sessionProgressRingCaption, '3/6')
+  assert.equal(smallRatioData.projectProgressRingCaption, '3/6')
+  assert.equal(smallRatioData.sessionProgressLabel, '已完成 3/6')
+
+  const largeRatioData = buildCompanionPanelData(
+    {
+      sessionBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 1200, total: 2400 } } } },
+      projectBoard: { assets: { dsh_live_progress: { type: 'progress', value: { current: 1200, total: 2400 } } } },
+    },
+    [],
+    'zh-CN',
+  )
+  assert.equal(largeRatioData.sessionProgressRingCaption, '50%')
+  assert.equal(largeRatioData.projectProgressRingCaption, '50%')
+  assert.equal(largeRatioData.sessionProgressLabel, '已完成 1200/2400')
+
+  // 3. Companion v2 view binds ring captions to compact fields & has only 1 open_reverie action when empty
+  const emptyCompView = buildCompanionView({ ...V2_FULL_CAPS, locale: 'zh-CN' }, getCompanionViewState({}, [], 'zh-CN'))
+  const compNodes = collectViewNodes(emptyCompView)
+  const rings = compNodes.filter((n) => n.type === 'progress' && n.shape === 'ring')
+  assert.equal(rings.length, 2)
+  assert.deepEqual(rings[0].caption, { $: 'data.sessionProgressRingCaption' })
+  assert.deepEqual(rings[1].caption, { $: 'data.projectProgressRingCaption' })
+
+  const emptyStates = compNodes.filter((n) => n.type === 'emptyState')
+  assert.equal(emptyStates.length, 3)
+  assert.equal(emptyStates.every((n) => n.action === undefined), true, 'emptyStates must not duplicate the footer open_reverie button')
+
+  const openReverieActions = []
+  for (const n of compNodes) {
+    if (n.type === 'actions' && Array.isArray(n.items)) {
+      for (const item of n.items) {
+        if (item.action === 'open_reverie' || item.action?.id === 'open_reverie') openReverieActions.push(item)
+      }
+    }
+    if (n.action === 'open_reverie' || n.action?.id === 'open_reverie') openReverieActions.push(n.action)
+  }
+  assert.equal(openReverieActions.length, 1, 'empty companion view must expose exactly one open_reverie action')
+})
+
+test('real-device UI polish round 2: deduplicate leading render_ui card Title & compact REVERIE list timestamps', () => {
+  // 1a. Exact real-device render_ui inline card shape (Col([Card([Title, Badges, Checkboxes]), Button]))
+  const realCardProg = [
+    'root = Col([card, copyBtn])',
+    '$done1 = true',
+    '$done2 = false',
+    'card = Card([Title("Starlight-77 · Daybreak v0.3.1 测试"), Row([Badge("Android"), Badge("1/2 已完成")]), Checkbox($done1, "确认应用启动与版本号"), Checkbox($done2, "检查伴侣面板与卡片渲染")])',
+    'copyBtn = Button("复制清单", @CopyToClipboard("Starlight-77 checklist"))',
+  ].join('\n')
+  assert.equal(validateOpenuiProgram(realCardProg).ok, true)
+  const realCard = buildDshGoToolCard(realCardProg)
+  assertReadOnlyToolCard(realCard, 'polish2-real-card')
+  assert.equal(realCard.v, 2)
+  assert.equal(realCard.title, 'Starlight-77 · Daybreak v0.3.1 测试')
+  const realCardNodes = collectViewNodes(realCard)
+  assert.equal(
+    realCardNodes.some((n) => n.type === 'text' && n.text === 'Starlight-77 · Daybreak v0.3.1 测试'),
+    false,
+    'inner Card must not repeat the outer card title heading',
+  )
+  assert.ok(realCardNodes.some((n) => n.type === 'stack' && n.style?.card === 'outlined'), 'bordered Card container remains intact')
+  assert.ok(realCardNodes.some((n) => n.type === 'badge' && n.text === 'Android'))
+  assert.ok(realCardNodes.some((n) => n.type === 'keyValue' && n.items.length === 2))
+  assert.ok(realCardNodes.some((n) => n.type === 'text' && n.text.includes('伴生板')), 'Companion action hint stays intact')
+
+  // 1b. Root Card([Title, Text, Button]), top-level Col([Title, Divider, Text]), header Row([Title, Spacer, Badge]), centered Row([Spacer, Title, Spacer])
+  const rootCardProg = 'root = Card([Title("Pasta night"), Text("4 guests"), Button("Copy", @CopyToClipboard("pasta"))])'
+  const rootCard = buildDshGoToolCard(rootCardProg, { lang: 'en' })
+  assertReadOnlyToolCard(rootCard, 'polish2-root-card')
+  assert.equal(rootCard.title, 'Pasta night')
+  assert.equal(collectViewNodes(rootCard).some((n) => n.type === 'text' && n.text === 'Pasta night'), false)
+  assert.ok(collectViewNodes(rootCard).some((n) => n.type === 'text' && n.text === '4 guests'))
+
+  const dividerAfterTitleProg = 'root = Col([Title("Order Breakdown"), Divider(), Text("Total: $65.00")])'
+  const dividerCard = buildDshGoToolCard(dividerAfterTitleProg, { lang: 'en' })
+  assertReadOnlyToolCard(dividerCard, 'polish2-divider-after-title')
+  assert.equal(dividerCard.title, 'Order Breakdown')
+  assert.deepEqual(dividerCard.children, [{ type: 'text', text: 'Total: $65.00' }], 'leading Title and dangling Divider both stripped')
+
+  const headerRowProg = 'root = Col([Card([Row([Title("Header Title"), Spacer(), Badge("v1")]), Text("Body copy")])])'
+  const headerRowCard = buildDshGoToolCard(headerRowProg, { lang: 'en' })
+  assertReadOnlyToolCard(headerRowCard, 'polish2-header-row')
+  assert.equal(headerRowCard.title, 'Header Title')
+  const headerRowNodes = collectViewNodes(headerRowCard)
+  assert.equal(headerRowNodes.some((n) => n.type === 'text' && n.text === 'Header Title'), false)
+  assert.equal(headerRowNodes.some((n) => n.type === 'spacer'), false, 'orphaned Spacer after stripped Title in Row is dropped')
+  assert.ok(headerRowNodes.some((n) => n.type === 'badge' && n.text === 'v1'))
+  assert.ok(headerRowNodes.some((n) => n.type === 'text' && n.text === 'Body copy'))
+
+  const centeredRowProg = 'root = Col([Row([Spacer(), Title("Centered Title"), Spacer()]), Text("Below")])'
+  const centeredRowCard = buildDshGoToolCard(centeredRowProg, { lang: 'en' })
+  assertReadOnlyToolCard(centeredRowCard, 'polish2-centered-row')
+  assert.equal(centeredRowCard.title, 'Centered Title')
+  assert.deepEqual(centeredRowCard.children, [{ type: 'text', text: 'Below' }])
+
+  // 1c. Secondary distinct section Title is preserved while leading Title is deduplicated
+  const multiSectionProg = 'root = Col([Title("Build a bookcase"), Text("Four steps"), Card([Title("Step 1"), Text("Lay out parts")])])'
+  const multiSectionCard = buildDshGoToolCard(multiSectionProg, { lang: 'en' })
+  assertReadOnlyToolCard(multiSectionCard, 'polish2-multi-section')
+  assert.equal(multiSectionCard.title, 'Build a bookcase')
+  const multiSectionNodes = collectViewNodes(multiSectionCard)
+  assert.equal(multiSectionNodes.some((n) => n.type === 'text' && n.text === 'Build a bookcase'), false)
+  assert.ok(multiSectionNodes.some((n) => n.type === 'text' && n.text === 'Step 1' && n.style?.size === 'title'))
+
+  // 1d. Peer multi-card / Grid / Row / Carousel layouts preserve ALL peer card titles symmetrically
+  const peerCardsProg = 'root = Col([Card([Title("Step 1"), Text("Do X")]), Card([Title("Step 2"), Text("Do Y")])])'
+  const peerCards = buildDshGoToolCard(peerCardsProg, { lang: 'en' })
+  assertReadOnlyToolCard(peerCards, 'polish2-peer-cards')
+  assert.ok(collectViewNodes(peerCards).some((n) => n.type === 'text' && n.text === 'Step 1'))
+  assert.ok(collectViewNodes(peerCards).some((n) => n.type === 'text' && n.text === 'Step 2'))
+
+  const gridCardsProg = 'root = Col([Grid([Card([Title("Plan A"), Text("$10")]), Card([Title("Plan B"), Text("$20")])], 2)])'
+  const gridCards = buildDshGoToolCard(gridCardsProg, { lang: 'en' })
+  assertReadOnlyToolCard(gridCards, 'polish2-grid-cards')
+  assert.ok(collectViewNodes(gridCards).some((n) => n.type === 'text' && n.text === 'Plan A'))
+  assert.ok(collectViewNodes(gridCards).some((n) => n.type === 'text' && n.text === 'Plan B'))
+
+  const sideBySideRowProg = 'root = Col([Row([Card([Title("Left"), Text("1")]), Card([Title("Right"), Text("2")])])])'
+  const sideBySideRow = buildDshGoToolCard(sideBySideRowProg, { lang: 'en' })
+  assertReadOnlyToolCard(sideBySideRow, 'polish2-side-by-side-row')
+  assert.ok(collectViewNodes(sideBySideRow).some((n) => n.type === 'text' && n.text === 'Left'))
+  assert.ok(collectViewNodes(sideBySideRow).some((n) => n.type === 'text' && n.text === 'Right'))
+
+  // Multi-column Row with non-container right siblings (List / Text / Table) preserves left-side Title
+  const rowCardList = buildDshGoToolCard('root = Col([Row([Card([Title("Left"), Text("1")]), List([ListItem("Right item")])])])', { lang: 'en' })
+  assertReadOnlyToolCard(rowCardList, 'polish2-row-card-list')
+  assert.ok(collectViewNodes(rowCardList).some((n) => n.type === 'text' && n.text === 'Left'))
+
+  const rowCardText = buildDshGoToolCard('root = Col([Row([Card([Title("Left"), Text("1")]), Text("Right side")])])', { lang: 'en' })
+  assertReadOnlyToolCard(rowCardText, 'polish2-row-card-text')
+  assert.ok(collectViewNodes(rowCardText).some((n) => n.type === 'text' && n.text === 'Left'))
+
+  const rowColTable = buildDshGoToolCard('root = Col([Row([Col([Title("Left Col"), Text("Intro")]), Table(["A"], [[1]])])])', { lang: 'en' })
+  assertReadOnlyToolCard(rowColTable, 'polish2-row-col-table')
+  assert.ok(collectViewNodes(rowColTable).some((n) => n.type === 'text' && n.text === 'Left Col'))
+
+  // Header Row with title+subtitle Col on the left and Badge companion on the right deduplicates Title cleanly
+  const rowColBadge = buildDshGoToolCard('root = Col([Row([Col([Title("Page Title"), Caption("Subtitle")]), Spacer(), Badge("Active")]), Divider(), Text("Body")])', { lang: 'en' })
+  assertReadOnlyToolCard(rowColBadge, 'polish2-row-col-badge')
+  assert.equal(rowColBadge.title, 'Page Title')
+  assert.equal(collectViewNodes(rowColBadge).some((n) => n.type === 'text' && n.text === 'Page Title'), false)
+  assert.ok(collectViewNodes(rowColBadge).some((n) => n.type === 'text' && n.text === 'Subtitle'))
+  assert.ok(collectViewNodes(rowColBadge).some((n) => n.type === 'badge' && n.text === 'Active'))
+
+  // Peer titled non-card Col stacks & peer titled Rows stay symmetric, while page-header Col + nested Card deduplicates page header
+  const peerGappedCols = buildDshGoToolCard('root = Col([Col([Title("Section 1"), Text("A")], 2), Col([Title("Section 2"), Text("B")], 2)])', { lang: 'en' })
+  assertReadOnlyToolCard(peerGappedCols, 'polish2-peer-gapped-cols')
+  assert.ok(collectViewNodes(peerGappedCols).some((n) => n.type === 'text' && n.text === 'Section 1'))
+  assert.ok(collectViewNodes(peerGappedCols).some((n) => n.type === 'text' && n.text === 'Section 2'))
+
+  const cardPeerGappedCols = buildDshGoToolCard('root = Col([Card([Col([Title("Part 1"), Text("A")], 2), Col([Title("Part 2"), Text("B")], 2)])])', { lang: 'en' })
+  assertReadOnlyToolCard(cardPeerGappedCols, 'polish2-card-peer-gapped-cols')
+  assert.ok(collectViewNodes(cardPeerGappedCols).some((n) => n.type === 'text' && n.text === 'Part 1'))
+  assert.ok(collectViewNodes(cardPeerGappedCols).some((n) => n.type === 'text' && n.text === 'Part 2'))
+
+  const peerTitledRows = buildDshGoToolCard('root = Col([Row([Title("Item 1"), Spacer(), Badge("OK")]), Row([Title("Item 2"), Spacer(), Badge("Wait")])])', { lang: 'en' })
+  assertReadOnlyToolCard(peerTitledRows, 'polish2-peer-titled-rows')
+  assert.ok(collectViewNodes(peerTitledRows).some((n) => n.type === 'text' && n.text === 'Item 1'))
+  assert.ok(collectViewNodes(peerTitledRows).some((n) => n.type === 'text' && n.text === 'Item 2'))
+
+  const pageHeadPlusCard = buildDshGoToolCard(
+    'root = Col([Col([Title("Build a small bookcase"), Text("Four steps")], 2), Card([Row([Badge("Step 1"), Spacer(), Caption("25%")]), Title("Lay out"), Text("Parts")])])',
+    { lang: 'en' },
+  )
+  assertReadOnlyToolCard(pageHeadPlusCard, 'polish2-page-head-plus-card')
+  assert.equal(pageHeadPlusCard.title, 'Build a small bookcase')
+  assert.equal(collectViewNodes(pageHeadPlusCard).some((n) => n.type === 'text' && n.text === 'Build a small bookcase'), false)
+  assert.ok(collectViewNodes(pageHeadPlusCard).some((n) => n.type === 'text' && n.text === 'Lay out'))
+
+  // 1e. Boundary cases: Title > 80 chars preserved intact, Title-only card stays valid non-empty v2, Title+Button deduplicates cleanly, fallback Text not stripped
+  const longTitle = 'A'.repeat(95)
+  const longTitleCard = buildDshGoToolCard(`root = Col([Title(${JSON.stringify(longTitle)}), Text("Body")])`, { lang: 'en' })
+  assertReadOnlyToolCard(longTitleCard, 'polish2-long-title')
+  assert.equal(longTitleCard.title.length, 80)
+  assert.ok(
+    collectViewNodes(longTitleCard).some((n) => n.type === 'text' && n.text === longTitle),
+    'Title > 80 chars truncated in view.title must preserve full text in body',
+  )
+
+  const titleOnlyCard = buildDshGoToolCard('root = Col([Title("Only Heading")])', { lang: 'en' })
+  assertReadOnlyToolCard(titleOnlyCard, 'polish2-title-only')
+  assert.equal(titleOnlyCard.v, 2)
+  assert.equal(titleOnlyCard.title, 'Only Heading')
+  assert.ok(Array.isArray(titleOnlyCard.children) && titleOnlyCard.children.length === 1)
+
+  const titleBtnOnlyCard = buildDshGoToolCard('root = Col([Title("Ready"), Button("Go", @ToAssistant("go"))])', { lang: 'en' })
+  assertReadOnlyToolCard(titleBtnOnlyCard, 'polish2-title-btn-only')
+  assert.equal(titleBtnOnlyCard.v, 2)
+  assert.equal(titleBtnOnlyCard.title, 'Ready')
+  assert.equal(collectViewNodes(titleBtnOnlyCard).some((n) => n.type === 'text' && n.text === 'Ready'), false)
+  assert.equal(titleBtnOnlyCard.children.length, 1)
+
+  const fallbackTextCard = buildDshGoToolCard('root = Col([Text("Plain lead line"), Table(["K", "V"], [["a", 1]])])', { lang: 'en' })
+  assertReadOnlyToolCard(fallbackTextCard, 'polish2-fallback-text')
+  assert.equal(fallbackTextCard.title, 'Plain lead line')
+  assert.ok(
+    collectViewNodes(fallbackTextCard).some((n) => n.type === 'text' && n.text === 'Plain lead line'),
+    'regular non-Title Text used as fallback title must remain in body',
+  )
+
+  // 2. Compact list-row & overview timestamps in REVERIE and Companion (e.g. `12/28 04:11`, zero CJK 月/日)
+  const dec28 = new Date(2026, 11, 28, 4, 11, 0).getTime()
+  const jan5 = new Date(2026, 0, 5, 4, 5, 0).getTime()
+  const revFixture = {
+    overview: { lastUpdatedAt: dec28 },
+    sessions: [
+      { threadId: 't1', title: 'Single-turn verification chat', subtitle: 'The assistant confirmed launch', updatedAt: dec28 },
+      { threadId: 't2', title: 'Single-digit date test', subtitle: 'Morning sync', updatedAt: jan5 },
+      { threadId: 't3', title: 'No timestamp', subtitle: 'Fallback', updatedAt: '' },
+      { threadId: 't4', title: 'Non-finite number', subtitle: 'Fallback', updatedAt: Number.POSITIVE_INFINITY },
+      { threadId: 't5', title: 'Unparseable long label', subtitle: 'Fallback', updatedAt: 'very-long-unparseable-timestamp-label-value' },
+      { threadId: 't6', title: 'Out-of-range finite ms', subtitle: 'Fallback', updatedAt: 1e20 },
+      { threadId: 't7', title: 'Invalid Date object', subtitle: 'Fallback', updatedAt: new Date(Number.NaN) },
+      { threadId: 't8', title: 'Boolean garbage', subtitle: 'Fallback', updatedAt: true },
+    ],
+    recentItems: [],
+  }
+
+  for (const locale of ['zh-CN', 'en-US']) {
+    const revData = buildReveriePanelData(revFixture, locale)
+    assert.equal(revData.sessionList[0].trailing, '12/28 04:11', `${locale} list trailing must use compact M/D HH:MM`)
+    assert.equal(revData.sessionList[1].trailing, '1/5 04:05', `${locale} single-digit date stays compact`)
+    assert.equal(revData.sessionList[2].trailing, '')
+    assert.equal(revData.sessionList[3].trailing, '')
+    assert.ok(cpLen(revData.sessionList[4].trailing) <= 16, `${locale} unparseable trailing must stay <= 16 codepoints`)
+    assert.equal(revData.sessionList[5].trailing, '', `${locale} out-of-range timestamp must never render NaN/NaN`)
+    assert.equal(revData.sessionList[6].trailing, '', `${locale} Invalid Date object must never render "Invalid Date"`)
+    assert.equal(revData.sessionList[7].trailing, '', `${locale} non-string/non-date garbage must render empty`)
+    assert.equal(/[月日]/.test(revData.sessionList[0].trailing), false, `${locale} list trailing must not contain 月/日`)
+
+    const expectedUpdated = locale === 'en-US' ? 'Updated 12/28 04:11' : '更新于 12/28 04:11'
+    assert.equal(revData.updatedCaption, expectedUpdated)
+
+    // Invalid / blank lastUpdatedAt must fall back cleanly instead of emitting dangling "更新于 " / "Updated " / "NaN/NaN"
+    const expectedWaiting = locale === 'en-US' ? 'Waiting for first sync' : '等待首次整理'
+    for (const badTs of ['   ', Number.POSITIVE_INFINITY, 1e20, new Date(Number.NaN), true]) {
+      const badRev = buildReveriePanelData({ overview: { lastUpdatedAt: badTs }, sessions: [], recentItems: [] }, locale)
+      assert.equal(badRev.updatedCaption, expectedWaiting, `${locale} invalid lastUpdatedAt (${String(badTs)}) must fall back`)
+    }
+
+    const filterPatch = buildReverieFilterPatch(revFixture, locale)
+    assert.equal(filterPatch.sessionList[0].trailing, '12/28 04:11')
+    assert.equal(filterPatch.sessionList[1].trailing, '1/5 04:05')
+    assert.equal(filterPatch.sessionList[5].trailing, '')
+
+    const pastMs = Date.now() - 60_000
+    const futureMs = Date.now() + 86_400_000
+    const compDeadline = buildCompanionPanelData(
+      {
+        sessionBoard: {
+          assets: {
+            ddl: { type: 'deadline', label: '截止', value: dec28 },
+            pastDdl: { type: 'deadline', label: '已超时', value: pastMs },
+            futureDdl: { type: 'deadline', label: '未超时', value: futureMs },
+            badDdl: { type: 'deadline', label: '无效', value: 1e20 },
+          },
+        },
+        projectBoard: null,
+      },
+      [],
+      locale,
+    )
+    assert.equal(compDeadline.sessionKeyValues.length, 3, 'invalid out-of-range deadline must be skipped cleanly')
+    assert.equal(compDeadline.sessionKeyValues[0].value, '12/28 04:11')
+    assert.equal(compDeadline.sessionKeyValues[1].tone, 'warn', 'numeric overdue deadline must get warn tone')
+    assert.equal(compDeadline.sessionKeyValues[2].tone, 'info', 'numeric future deadline must get info tone')
+  }
+})
+
+test('boost review P1-1: measureDshUiBytes charges 6 bytes per <0x20 char across tool cards, multiline Code/Text, and toolCard()', () => {
+  // Direct unit checks matching dsh-Go plugin-kit view-check.js stringBytes / measureJson
+  assert.equal(measureDshUiBytes('\n'), 8)
+  assert.equal(measureDshUiBytes('\t'), 8)
+  assert.equal(measureDshUiBytes('\r'), 8)
+  assert.equal(measureDshUiBytes('"\\'), 6)
+  assert.equal(measureDshUiBytes('🎉'), 6)
+  assert.equal(measureDshUiBytes('中'), 5)
+  assert.equal(measureDshUiBytes(null), 4)
+  assert.equal(measureDshUiBytes(true), 4)
+  assert.equal(measureDshUiBytes(false), 5)
+  let deep = { x: 1 }
+  for (let i = 0; i < 66; i++) deep = { a: deep }
+  assert.equal(measureDshUiBytes(deep), Number.POSITIVE_INFINITY)
+
+  // 1. Multiline Code card whose untrimmed jsonBytes would be <= 7600 while measureDshUiBytes > 8192
+  const codeChunk = Array.from({ length: 160 }, (_, i) => `\tconst v${i} = ${i};`).join('\n').slice(0, 1150)
+  const codeProg = [
+    'root = Col([Title("Multiline Code Card"), c0, c1, c2, c3, c4])',
+    `c0 = Code(${JSON.stringify(codeChunk)}, "js")`,
+    `c1 = Code(${JSON.stringify(codeChunk)}, "js")`,
+    `c2 = Code(${JSON.stringify(codeChunk)}, "js")`,
+    `c3 = Code(${JSON.stringify(codeChunk)}, "js")`,
+    `c4 = Code(${JSON.stringify(codeChunk)}, "js")`,
+  ].join('\n')
+  const rawCodeMock = {
+    v: 2,
+    type: 'stack',
+    title: 'Multiline Code Card',
+    children: Array.from({ length: 5 }, () => ({ type: 'codeBlock', code: codeChunk, language: 'js' })),
+  }
+  assert.ok(jsonBytes(rawCodeMock) <= 7600, `fixture raw jsonBytes ${jsonBytes(rawCodeMock)} must fit <= 7600`)
+  assert.ok(measureDshUiBytes(rawCodeMock) > CARD_MAX_BYTES, `fixture raw measureDshUiBytes ${measureDshUiBytes(rawCodeMock)} must exceed 8192`)
+
+  const codeCard = buildDshGoToolCard(codeProg, { lang: 'en' })
+  assertReadOnlyToolCard(codeCard, 'boost-p1-multiline-code')
+  assert.ok(jsonBytes(codeCard) <= CARD_MAX_BYTES)
+  assert.ok(measureDshUiBytes(codeCard) <= CARD_MAX_BYTES)
+
+  // 2. Multiline Text card whose untrimmed jsonBytes would be <= 7600 while measureDshUiBytes > 8192
+  const textChunk = Array.from({ length: 300 }, (_, i) => `L${i}`).join('\n').slice(0, 1500)
+  const textProg = [
+    'root = Col([Title("Multiline Text Card"), t0, t1, t2, t3])',
+    `t0 = Text(${JSON.stringify(textChunk)})`,
+    `t1 = Text(${JSON.stringify(textChunk)})`,
+    `t2 = Text(${JSON.stringify(textChunk)})`,
+    `t3 = Text(${JSON.stringify(textChunk)})`,
+  ].join('\n')
+  const rawTextMock = {
+    v: 2,
+    type: 'stack',
+    title: 'Multiline Text Card',
+    children: Array.from({ length: 4 }, () => ({ type: 'text', text: textChunk })),
+  }
+  assert.ok(jsonBytes(rawTextMock) <= 7600, `fixture raw text jsonBytes ${jsonBytes(rawTextMock)} must fit <= 7600`)
+  assert.ok(measureDshUiBytes(rawTextMock) > CARD_MAX_BYTES, `fixture raw text measureDshUiBytes ${measureDshUiBytes(rawTextMock)} must exceed 8192`)
+
+  const textCard = buildDshGoToolCard(textProg, { lang: 'en' })
+  assertReadOnlyToolCard(textCard, 'boost-p1-multiline-text')
+  assert.ok(jsonBytes(textCard) <= CARD_MAX_BYTES)
+  assert.ok(measureDshUiBytes(textCard) <= CARD_MAX_BYTES)
+
+  // 3. toolCard() rejects view whose jsonBytes <= 8192 but measureDshUiBytes > 8192
+  const oversizedControlView = {
+    v: 2,
+    type: 'stack',
+    children: [{ type: 'codeBlock', code: '\t\n'.repeat(1000) }],
+  }
+  assert.ok(jsonBytes(oversizedControlView) < CARD_MAX_BYTES)
+  assert.ok(measureDshUiBytes(oversizedControlView) > CARD_MAX_BYTES)
+
+  const errors = []
+  const guardReject = toolCard(() => oversizedControlView, { onError: (e) => errors.push(e) })
+  assert.deepEqual(guardReject({}, {}), {}, 'toolCard must reject views exceeding measureDshUiBytes')
+  assert.equal(errors.length, 1)
+  assert.ok(errors[0] instanceof RangeError)
+
+  const smallMultilineView = { v: 2, type: 'stack', children: [{ type: 'codeBlock', code: 'a\nb\tc' }] }
+  const guardAccept = toolCard(() => smallMultilineView)
+  assert.deepEqual(guardAccept({}, {})[VIEW_KEY], smallMultilineView)
+
+  // 4. All-whitespace / all-newline Code > 1200 chars is dropped instead of clipping to whitespace + ellipsis
+  for (const blankCode of [' '.repeat(1300), '\n'.repeat(1300)]) {
+    const blankCodeCard = buildDshGoToolCard(
+      `root = Col([Title("Blank Code"), Code(${JSON.stringify(blankCode)}, "txt"), Text("Body")])`,
+      { lang: 'en' },
+    )
+    assertReadOnlyToolCard(blankCodeCard, 'boost-p1-blank-code-over-max')
+    assert.equal(
+      collectViewNodes(blankCodeCard).some((n) => n.type === 'codeBlock'),
+      false,
+      'whitespace-only Code over MAX_CODE_CHARS must be dropped instead of emitting blank codeBlock',
+    )
+  }
+
+  // 5. Pass 2 chart shrinking clips long control-char-dense series names cleanly within measureDshUiBytes budget
+  const denseSeriesKeys = Array.from({ length: 6 }, (_, i) => `S${i}${'\u0001'.repeat(190)}`)
+  const denseChartRows = Array.from({ length: 40 }, (_, r) => {
+    const row = { cat: `C${r}${'\u0001'.repeat(100)}` }
+    for (const k of denseSeriesKeys) row[k] = r + 1
+    return row
+  })
+  const denseChartCard = buildDshGoToolCard(
+    `root = Col([Title("Dense Chart"), Chart("bar", ${JSON.stringify(denseChartRows)}, "cat", ${JSON.stringify(denseSeriesKeys)})])`,
+    { lang: 'en' },
+  )
+  assertReadOnlyToolCard(denseChartCard, 'boost-p1-dense-chart-pass2')
+  const chartNode = collectViewNodes(denseChartCard).find((n) => n.type === 'chart')
+  assert.ok(chartNode, 'dense control-char Chart must survive Pass 2 shrinking instead of collapsing')
+  assert.ok(
+    chartNode.series.every((s) => typeof s.name === 'string' && s.name.length <= 48 && s.name.isWellFormed()),
+    'Pass 2 chart shrinking must clip series[].name <= 48 without lone surrogates',
+  )
+})
+
+test('boost review P2-1: stripLeadingDuplicateTitle keeps multi-column Row([Title, Title]) and Row([Title, Card]) symmetric', () => {
+  const rowTwoTitles = buildDshGoToolCard('root = Col([Row([Title("Col 1"), Title("Col 2")])])', { lang: 'en' })
+  assertReadOnlyToolCard(rowTwoTitles, 'boost-p2-1-row-two-titles')
+  const twoTitleNodes = collectViewNodes(rowTwoTitles)
+  assert.ok(twoTitleNodes.some((n) => n.type === 'text' && n.text === 'Col 1'), 'left Title preserved in Row([Title, Title])')
+  assert.ok(twoTitleNodes.some((n) => n.type === 'text' && n.text === 'Col 2'), 'right Title preserved in Row([Title, Title])')
+
+  const rowTitleCard = buildDshGoToolCard(
+    'root = Col([Row([Title("Left"), Card([Title("Right"), Text("R")])])])',
+    { lang: 'en' },
+  )
+  assertReadOnlyToolCard(rowTitleCard, 'boost-p2-1-row-title-card')
+  const titleCardNodes = collectViewNodes(rowTitleCard)
+  assert.ok(titleCardNodes.some((n) => n.type === 'text' && n.text === 'Left'), 'left Title preserved in Row([Title, Card])')
+  assert.ok(titleCardNodes.some((n) => n.type === 'text' && n.text === 'Right'), 'right Card Title preserved in Row([Title, Card])')
+
+  // Header rows with companion nodes (Badge / Caption / muted Text) still strip cleanly
+  const headerBadgeRow = buildDshGoToolCard(
+    'root = Col([Row([Title("Header"), Spacer(), Badge("OK")]), Text("Body")])',
+    { lang: 'en' },
+  )
+  assertReadOnlyToolCard(headerBadgeRow, 'boost-p2-1-header-badge')
+  assert.equal(headerBadgeRow.title, 'Header')
+  assert.equal(collectViewNodes(headerBadgeRow).some((n) => n.type === 'text' && n.text === 'Header'), false)
+  assert.ok(collectViewNodes(headerBadgeRow).some((n) => n.type === 'badge' && n.text === 'OK'))
+
+  const headerCaptionRow = buildDshGoToolCard(
+    'root = Col([Row([Title("Header"), Caption("2m ago")]), Text("Body")])',
+    { lang: 'en' },
+  )
+  assertReadOnlyToolCard(headerCaptionRow, 'boost-p2-1-header-caption')
+  assert.equal(headerCaptionRow.title, 'Header')
+  assert.equal(collectViewNodes(headerCaptionRow).some((n) => n.type === 'text' && n.text === 'Header'), false)
+  assert.ok(collectViewNodes(headerCaptionRow).some((n) => n.type === 'text' && n.text === '2m ago'))
+})
+
+test('boost review P2-2: surrogate-pair safe clip never produces lone surrogates on emoji boundaries', () => {
+  const hasLoneSurrogate = (s) => !s.isWellFormed()
+
+  // Even emoji boundary: 45 * 2 = 90 UTF-16 code units clipped to 80
+  const emojiTitleEven = '🎉'.repeat(45)
+  const cardEven = buildDshGoToolCard(`root = Col([Title(${JSON.stringify(emojiTitleEven)}), Text("ok")])`, { lang: 'en' })
+  assertReadOnlyToolCard(cardEven, 'boost-p2-2-emoji-even')
+  assert.ok(cardEven.title.length <= 80)
+  assert.equal(hasLoneSurrogate(cardEven.title), false, 'even emoji clip must have zero lone surrogates')
+  assert.equal(cardEven.title, '🎉'.repeat(39) + '…')
+
+  // Odd emoji boundary: 1 + 45 * 2 = 91 UTF-16 code units clipped to 80
+  const emojiTitleOdd = 'a' + '🎉'.repeat(45)
+  const cardOdd = buildDshGoToolCard(`root = Col([Title(${JSON.stringify(emojiTitleOdd)}), Text("ok")])`, { lang: 'en' })
+  assertReadOnlyToolCard(cardOdd, 'boost-p2-2-emoji-odd')
+  assert.equal(cardOdd.title.length, 80)
+  assert.equal(hasLoneSurrogate(cardOdd.title), false, 'odd emoji clip must have zero lone surrogates')
+  assert.equal(cardOdd.title, 'a' + '🎉'.repeat(39) + '…')
+
+  // Badge (200), action label (40), action text (1500)
+  const emojiProg = [
+    'root = Col([b, btn])',
+    `b = Badge(${JSON.stringify('🚀'.repeat(120))}, "info")`,
+    `btn = Button(${JSON.stringify('🔥'.repeat(30))}, @ToAssistant(${JSON.stringify('🎯'.repeat(900))}))`,
+  ].join('\n')
+  const emojiCard = buildDshGoToolCard(emojiProg, { lang: 'en' })
+  assertReadOnlyToolCard(emojiCard, 'boost-p2-2-emoji-badge')
+  assert.equal(hasLoneSurrogate(JSON.stringify(emojiCard)), false, 'rendered card JSON must have zero lone surrogates')
+  const badgeNode = collectViewNodes(emojiCard).find((n) => n.type === 'badge')
+  assert.ok(badgeNode && badgeNode.text.length <= 200 && badgeNode.text.isWellFormed())
+
+  const actions = extractCardActions(emojiProg)
+  assert.equal(actions.length, 1)
+  assert.ok(actions[0].label.length <= 40 && actions[0].label.isWellFormed())
+  assert.ok(actions[0].text.length <= 1500 && actions[0].text.isWellFormed())
+})
+
+test('boost review P2-3: extractInputSummaryPair strips whitespace and empty HTML before fallback labels', () => {
+  const inputProg = [
+    'root = Form([i1, i2, ta, sel, seg, rad, sl, cb1, cb2, dp])',
+    '$v = "val"',
+    '$m = "opt_a"',
+    '$n = 42',
+    '$c = true',
+    '$d = "2026-12-28"',
+    'i1 = Input($v, "   ", "text", "   ")',
+    'i2 = Input($v, "<b></b>", "text", "Email address")',
+    'ta = TextArea($v, "  \\t ", "<i></i>")',
+    'sel = Select($m, [{ value: "opt_a", label: "<b></b>" }], "   ")',
+    'seg = SegmentedControl($m, [{ value: "opt_a", label: "A" }])',
+    'rad = RadioGroup($m, [{ value: "opt_a", label: "A" }], "   ")',
+    'sl = Slider($n, 0, 100, 1, "   ", "%")',
+    'cb1 = Checkbox($c, "   ")',
+    'cb2 = Checkbox($c, "<b></b>")',
+    'dp = DatePicker($d, "<div></div>")',
+  ].join('\n')
+  assert.equal(validateOpenuiProgram(inputProg).ok, true, 'P2-3 input fixture must be valid OpenUI')
+
+  for (const lang of ['en', 'zh']) {
+    const view = buildDshGoToolCard(inputProg, { lang })
+    assertReadOnlyToolCard(view, `boost-p2-3-inputs-${lang}`)
+    const kv = collectViewNodes(view).find((n) => n.type === 'keyValue')
+    assert.ok(kv && kv.items.length === 10, `${lang}: expected 10 keyValue items`)
+    for (const [idx, pair] of kv.items.entries()) {
+      assert.ok(typeof pair[0] === 'string' && pair[0].trim().length > 0, `${lang} item ${idx} label must be non-empty`)
+      assert.ok(typeof pair[1] === 'string' && pair[1].trim().length > 0, `${lang} item ${idx} value must be non-empty`)
+    }
+    assert.equal(kv.items[0][0], lang === 'zh' ? '输入项' : 'Field')
+    assert.equal(kv.items[1][0], 'Email address', 'HTML-only Input label falls back to cleaned placeholder')
+    assert.equal(kv.items[2][0], lang === 'zh' ? '输入项' : 'Field')
+    assert.equal(kv.items[3][0], lang === 'zh' ? '选项' : 'Selection')
+    assert.equal(kv.items[3][1], 'opt_a', 'HTML-only option label falls back to option value')
+    assert.equal(kv.items[4][0], lang === 'zh' ? '选项' : 'Selection')
+    assert.equal(kv.items[5][0], lang === 'zh' ? '选项' : 'Selection')
+    assert.equal(kv.items[6][0], lang === 'zh' ? '数值' : 'Value')
+    assert.equal(kv.items[7][0], lang === 'zh' ? '选项' : 'Item')
+    assert.equal(kv.items[8][0], lang === 'zh' ? '选项' : 'Item')
+    assert.equal(kv.items[9][0], lang === 'zh' ? '日期' : 'Date')
+  }
+
+  // Standalone single Checkbox with whitespace / HTML-only / HTML-comment-only label stays valid non-empty keyValue
+  const singleCb = buildDshGoToolCard('root = Col([Checkbox(true, "<b>   </b>")])', { lang: 'en' })
+  assertReadOnlyToolCard(singleCb, 'boost-p2-3-single-cb')
+  const singleKv = collectViewNodes(singleCb).find((n) => n.type === 'keyValue')
+  assert.deepEqual(singleKv?.items, [['Item', 'Checked']])
+
+  const commentDp = buildDshGoToolCard('root = Col([DatePicker("2026-12-28", "<!-- hidden -->")])', { lang: 'en' })
+  assertReadOnlyToolCard(commentDp, 'boost-p2-3-comment-dp')
+  const commentKv = collectViewNodes(commentDp).find((n) => n.type === 'keyValue')
+  assert.deepEqual(commentKv?.items, [['Date', '2026-12-28']])
+})
+
+test('boost review P2-4: whitespace-only labels fall back cleanly across all 5 dsh-go-views sites, clipped workspaceTitle/scopeName, and reference-safe actionHintNode', () => {
+  for (const locale of ['zh-CN', 'en-US']) {
+    const isEn = locale === 'en-US'
+
+    // 1. projectLedgerBoard asset labels + 2. cardActionList title + workspaceTitle clipping/fallback
+    const compData = buildCompanionPanelData(
+      {
+        hasWorkspace: true,
+        workspaceTitle: '   \t\n  ',
+        sessionBoard: {
+          assets: {
+            goal: { type: 'text', label: '   ', value: 'Ship v0.3.1' },
+            '   ': { type: 'number', label: '\t\n', value: 7 },
+            rec: { type: 'record', label: '  ', value: { '   ': 'v1', env: 'prod' } },
+            notes: { type: 'set', label: '   ', value: ['Remember tests'] },
+            tasks: { type: 'set', label: 'Tasks', value: ['[x] \u0007', '[x] Real step'] },
+          },
+        },
+        projectBoard: { assets: {} },
+      },
+      [{ id: 'act_1', kind: 'copy', label: '   ', text: 'npm test' }],
+      locale,
+    )
+    assert.equal(compData.sessionKeyValues[0].label, 'goal', `${locale}: whitespace asset label falls back to key`)
+    assert.equal(compData.sessionKeyValues[1].label, isEn ? 'Item' : '记录', `${locale}: whitespace label+key falls back cleanly`)
+    assert.equal(compData.sessionKeyValues[2].label, 'rec', `${locale}: whitespace record subkey has no dangling separator`)
+    assert.equal(compData.sessionKeyValues[3].label, 'rec · env')
+    assert.equal(compData.sessionNotes[0].subtitle, 'notes')
+    assert.equal(compData.sessionSteps.length, 1, `${locale}: control-char-only step is skipped`)
+    assert.equal(compData.cardActionList[0].title, isEn ? 'Card action' : '卡片操作')
+    assert.equal(compData.projectFocus, isEn ? 'Updates as you chat' : '随对话自动同步', `${locale}: whitespace workspaceTitle falls back`)
+    assert.equal(compData.v1SummaryItems[2].value, '0', `${locale}: whitespace workspaceTitle leaves clean v1 count`)
+
+    const longWsComp = buildCompanionPanelData(
+      { hasWorkspace: true, workspaceTitle: 'W'.repeat(80) + '\n\tTail', sessionBoard: { assets: {} }, projectBoard: { assets: {} } },
+      [],
+      locale,
+    )
+    assert.ok(cpLen(longWsComp.projectFocus) <= 48, `${locale}: workspaceTitle clipped to <= 48 codepoints`)
+    assert.equal(/[\r\n\t]/.test(longWsComp.projectFocus), false)
+
+    // 3. projectReverieSelected selectedTitle, 4. projectReverieSessions title, 5. projectReverieOverview secTitle, scopeName
+    const revInput = {
+      scopeName: '   \n ',
+      overview: {
+        summaryText: 'Summary body',
+        sections: [{ title: '   ', items: ['Key preference'] }],
+      },
+      sessions: [{ threadId: 't-ws', title: '   ', subtitle: 'Sub' }],
+      selectedSession: { threadId: 't-ws', title: '   ', detail: 'Details' },
+      recentItems: [],
+    }
+    const revData = buildReveriePanelData(revInput, locale)
+    assert.equal(revData.selectedTitle, isEn ? 'Selected chat' : '已选记忆条目')
+    assert.equal(revData.sessionList[0].title, isEn ? 'Past chat' : '历史对话')
+    assert.equal(revData.overviewHighlights[0].label, isEn ? 'Highlight' : '记忆要点')
+    assert.equal(revData.scopeCaption, isEn ? 'Current scope' : '当前范围')
+
+    const selPatch = buildReverieSelectionPatch(revInput, locale)
+    assert.equal(selPatch.selectedTitle, isEn ? 'Selected chat' : '已选记忆条目')
+    const filterPatch = buildReverieFilterPatch(revInput, locale)
+    assert.equal(filterPatch.sessionList[0].title, isEn ? 'Past chat' : '历史对话')
+
+    // Whitespace / control-char-only selectedSession.detail falls back to selectedSession.subtitle before empty copy
+    const wsDetailInput = {
+      ...revInput,
+      selectedSession: { threadId: 't-ws', title: '   ', detail: '  \n\t\u0007 ', subtitle: 'Subtitle fallback' },
+    }
+    assert.equal(buildReveriePanelData(wsDetailInput, locale).selectedDetail, 'Subtitle fallback')
+    assert.equal(buildReverieSelectionPatch(wsDetailInput, locale).selectedDetail, 'Subtitle fallback')
+    assert.equal(buildReverieFilterPatch(wsDetailInput, locale).selectedDetail, 'Subtitle fallback')
+
+    const longScopeRev = buildReveriePanelData({ scopeName: 'S'.repeat(80) + '\t\nExtra', overview: {}, sessions: [], recentItems: [] }, locale)
+    assert.ok(cpLen(longScopeRev.scopeCaption) <= 52, `${locale}: scopeName clipped in scopeCaption`)
+    assert.equal(/[\r\n\t]/.test(longScopeRev.scopeCaption), false)
+  }
+
+  // Reference guard `c !== actionHintNode` in Pass 2 preserves user Text whose text equals ACTION_HINT_EN
+  const hintCopy = 'Open the Companion sheet to tap card actions'
+  const manyBlocks = Array.from({ length: 20 }, (_, i) => `b${i} = Text("Block ${i}: ${'detail '.repeat(35)}")`)
+  const bNames = Array.from({ length: 20 }, (_, i) => `b${i}`).join(', ')
+  const hintClashProg = [
+    `root = Col([userHint, ${bNames}, act])`,
+    `userHint = Text(${JSON.stringify(hintCopy)})`,
+    ...manyBlocks,
+    'act = Button("Run", @ToAssistant("run now"))',
+  ].join('\n')
+  const hintClashCard = buildDshGoToolCard(hintClashProg, { lang: 'en' })
+  assertReadOnlyToolCard(hintClashCard, 'boost-p2-4-action-hint-ref')
+  const matchingHintNodes = collectViewNodes(hintClashCard).filter((n) => n.type === 'text' && n.text === hintCopy)
+  assert.equal(matchingHintNodes.length, 2, 'Pass 2 must keep user-authored Text matching hint text plus appended actionHintNode')
 })

@@ -101,6 +101,70 @@ export function jsonBytes(value) {
   return text === undefined ? 0 : Buffer.byteLength(text, 'utf8')
 }
 
+function dshUiStringBytes(s) {
+  let n = 2
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c === 0x22 || c === 0x5c) n += 2
+    else if (c < 0x20) n += 6
+    else if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xd800 && c <= 0xdfff) n += 2
+    else n += 3
+  }
+  return n
+}
+
+/**
+ * Mirrors dsh-Go `measureDshUiJson` (`plugin-kit/lib/view-check.js`), which charges
+ * 6 bytes for every control char (`< 0x20`, including `\n`, `\t`, `\r`).
+ */
+export function measureDshUiBytes(value, maxDepth = 64) {
+  let bytes = 0
+  const walk = (v, depth) => {
+    if (depth > maxDepth) return false
+    if (v === null || v === undefined) {
+      bytes += 4
+      return true
+    }
+    if (typeof v === 'boolean') {
+      bytes += v ? 4 : 5
+      return true
+    }
+    if (typeof v === 'number') {
+      bytes += Number.isFinite(v) ? String(v).length : 4
+      return true
+    }
+    if (typeof v === 'string') {
+      bytes += dshUiStringBytes(v)
+      return true
+    }
+    if (Array.isArray(v)) {
+      bytes += 2 + (v.length === 0 ? 0 : v.length - 1)
+      for (const item of v) {
+        if (!walk(item, depth + 1)) return false
+      }
+      return true
+    }
+    if (typeof v === 'object') {
+      const entries = Object.entries(v)
+      bytes += 2 + (entries.length === 0 ? 0 : entries.length - 1)
+      for (const [k, x] of entries) {
+        bytes += dshUiStringBytes(k) + 1
+        if (!walk(x, depth + 1)) return false
+      }
+      return true
+    }
+    bytes += 4
+    return true
+  }
+  return walk(value, 1) ? bytes : Number.POSITIVE_INFINITY
+}
+
+function effectiveViewBytes(value) {
+  return Math.max(jsonBytes(value), measureDshUiBytes(value))
+}
+
 export function toolCard(build, options = {}) {
   const maxBytes = options.maxBytes ?? CARD_MAX_BYTES
   return (args, value) => {
@@ -115,8 +179,9 @@ export function toolCard(build, options = {}) {
     try {
       const view = toLosslessJson(build(args, value))
       if (view === undefined || view === null || typeof view !== 'object' || Array.isArray(view)) return extra
-      if (jsonBytes(view) > maxBytes) {
-        options.onError?.(new RangeError(`tool card is ${jsonBytes(view)} bytes, over ${maxBytes}`))
+      const size = effectiveViewBytes(view)
+      if (size > maxBytes) {
+        options.onError?.(new RangeError(`tool card is ${size} bytes, over ${maxBytes}`))
         return extra
       }
       return { ...extra, [VIEW_KEY]: view }
@@ -713,8 +778,16 @@ function parseAndEvaluate(input, opts = {}) {
 
 function clip(str, max) {
   if (typeof str !== 'string') return ''
-  if (str.length <= max) return str
-  return max <= 1 ? str.slice(0, max) : `${str.slice(0, max - 1)}…`
+  const limit = Math.floor(Number(max))
+  if (!Number.isFinite(limit) || limit <= 0) return ''
+  if (str.length <= limit) return str
+  let end = limit <= 1 ? limit : limit - 1
+  while (end > 0) {
+    const last = str.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+    else break
+  }
+  return limit <= 1 ? str.slice(0, end) : `${str.slice(0, end)}…`
 }
 
 function cleanWhitespace(str) {
@@ -765,7 +838,8 @@ function stripHtmlKeepInlineMd(raw) {
   // Replace <br> and block endings with spaces/newlines.
   s = s.replace(/<\s*br\s*\/?>/gi, '\n')
   s = s.replace(/<\/\s*(p|div|li|h[1-6]|tr)\s*>/gi, '\n')
-  // Strip remaining HTML tags.
+  // Strip HTML comments and remaining HTML tags.
+  s = s.replace(/<!--[\s\S]*?-->/g, '')
   s = s.replace(/<\/?[a-zA-Z][^>]*>/g, '')
   // Decode minimal common HTML entities.
   s = s
@@ -943,7 +1017,7 @@ function resolveOptionLabel(value, options) {
     if (typeof opt === 'string') {
       if (opt === strVal) return opt
     } else if (opt && typeof opt === 'object') {
-      if (String(opt.value) === strVal) return stripHtmlKeepInlineMd(opt.label || opt.value)
+      if (String(opt.value) === strVal) return stripHtmlKeepInlineMd(opt.label) || stripHtmlKeepInlineMd(opt.value)
     }
   }
   return strVal
@@ -1203,30 +1277,33 @@ function extractInputSummaryPair(el, isZh) {
   switch (el.typeName) {
     case 'Input':
     case 'TextArea': {
-      const label = clip(stripHtmlKeepInlineMd(p.label || p.placeholder || (isZh ? '输入项' : 'Field')), MAX_LABEL_CHARS)
+      const label = clip(
+        stripHtmlKeepInlineMd(p.label) || stripHtmlKeepInlineMd(p.placeholder) || (isZh ? '输入项' : 'Field'),
+        MAX_LABEL_CHARS,
+      )
       const val = clip(formatScalar(p.value) || stripHtmlKeepInlineMd(p.placeholder || '') || '—', MAX_LABEL_CHARS)
       return [label, val]
     }
     case 'Select':
     case 'SegmentedControl':
     case 'RadioGroup': {
-      const label = clip(stripHtmlKeepInlineMd(p.label || (isZh ? '选项' : 'Selection')), MAX_LABEL_CHARS)
+      const label = clip(stripHtmlKeepInlineMd(p.label) || (isZh ? '选项' : 'Selection'), MAX_LABEL_CHARS)
       const val = clip(resolveOptionLabel(p.value, p.options) || stripHtmlKeepInlineMd(p.placeholder || '') || '—', MAX_LABEL_CHARS)
       return [label, val]
     }
     case 'Slider': {
-      const label = clip(stripHtmlKeepInlineMd(p.label || (isZh ? '数值' : 'Value')), MAX_LABEL_CHARS)
+      const label = clip(stripHtmlKeepInlineMd(p.label) || (isZh ? '数值' : 'Value'), MAX_LABEL_CHARS)
       const num = typeof p.value === 'number' && Number.isFinite(p.value) ? String(p.value) : formatScalar(p.value)
       const unit = typeof p.unit === 'string' ? p.unit.trim() : ''
       return [label, clip(num ? `${num}${unit}` : '—', MAX_LABEL_CHARS)]
     }
     case 'Checkbox': {
-      const label = clip(stripHtmlKeepInlineMd(p.label || (isZh ? '选项' : 'Item')), MAX_LABEL_CHARS)
+      const label = clip(stripHtmlKeepInlineMd(p.label) || (isZh ? '选项' : 'Item'), MAX_LABEL_CHARS)
       const checked = Boolean(p.checked)
       return [label, checked ? (isZh ? '已选' : 'Checked') : (isZh ? '未选' : 'Unchecked')]
     }
     case 'DatePicker': {
-      const label = clip(stripHtmlKeepInlineMd(p.label || (isZh ? '日期' : 'Date')), MAX_LABEL_CHARS)
+      const label = clip(stripHtmlKeepInlineMd(p.label) || (isZh ? '日期' : 'Date'), MAX_LABEL_CHARS)
       const val = clip(formatScalar(p.value) || '—', MAX_LABEL_CHARS)
       return [label, val]
     }
@@ -1258,7 +1335,7 @@ function transpileListItem(rawItem) {
     return out
   }
   if (rawItem && typeof rawItem === 'object') {
-    const title = clip(stripHtmlKeepInlineMd(rawItem.title || rawItem.label || ''), MAX_LABEL_CHARS)
+    const title = clip(stripHtmlKeepInlineMd(rawItem.title) || stripHtmlKeepInlineMd(rawItem.label), MAX_LABEL_CHARS)
     if (!title) return null
     const out = { title }
     if (rawItem.description) {
@@ -1368,7 +1445,8 @@ function buildFlashcardSection(el, idx, isZh) {
   const backParts = []
   const backText = flattenInlineText(p.back)
   if (backText) backParts.push(backText)
-  if (p.hint) backParts.push(`${isZh ? '提示' : 'Hint'}: ${stripHtmlKeepInlineMd(p.hint)}`)
+  const hintText = p.hint ? stripHtmlKeepInlineMd(p.hint) : ''
+  if (hintText) backParts.push(`${isZh ? '提示' : 'Hint'}: ${hintText}`)
   const body = clip(backParts.join('\n') || '—', MAX_TEXT_CHARS)
   return { label: front, children: [{ type: 'text', text: body }] }
 }
@@ -1631,7 +1709,8 @@ function transpileElement(el, state, depth) {
     }
 
     case 'Code': {
-      const code = typeof p.code === 'string' ? clip(p.code, MAX_CODE_CHARS) : ''
+      if (typeof p.code !== 'string' || !p.code.trim()) return null
+      const code = clip(p.code, MAX_CODE_CHARS)
       if (!code.trim()) return null
       const out = { type: 'codeBlock', code }
       if (typeof p.language === 'string' && p.language.trim()) {
@@ -1771,6 +1850,124 @@ function transpileElement(el, state, depth) {
 
 const LAYOUT_ONLY_TYPES = new Set(['spacer', 'divider'])
 
+function dropLeadingLayoutOnly(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return []
+  let idx = 0
+  while (idx < nodes.length && LAYOUT_ONLY_TYPES.has(nodes[idx]?.type)) {
+    idx += 1
+  }
+  return idx > 0 ? nodes.slice(idx) : nodes
+}
+
+function isTitleHeadingNode(node) {
+  return (
+    Boolean(node) &&
+    node.type === 'text' &&
+    node.style?.size === 'title' &&
+    node.style?.weight === 'semibold'
+  )
+}
+
+function isDuplicateTitleNode(node, title) {
+  return isTitleHeadingNode(node) && node.text === title
+}
+
+function hasTitleHeading(node, depth = 0) {
+  if (depth > 4 || !node || typeof node !== 'object') return false
+  if (isTitleHeadingNode(node)) return true
+  if (Array.isArray(node.children)) {
+    return node.children.some((c) => hasTitleHeading(c, depth + 1))
+  }
+  return false
+}
+
+function startsWithTitleHeading(node, depth = 0) {
+  if (depth > 4 || !node || typeof node !== 'object') return false
+  if (isTitleHeadingNode(node)) return true
+  if ((node.type === 'stack' || node.type === 'row') && Array.isArray(node.children)) {
+    const first = node.children.find((c) => !LAYOUT_ONLY_TYPES.has(c?.type))
+    return first ? startsWithTitleHeading(first, depth + 1) : false
+  }
+  return false
+}
+
+function isHeaderCompanionNode(node) {
+  return (
+    Boolean(node) &&
+    (node.type === 'badge' ||
+      (node.type === 'text' && (node.style?.size === 'caption' || node.tone === 'muted')))
+  )
+}
+
+/**
+ * Strip a leading inner `Title` heading that duplicates the outer tool card `view.title`.
+ * Preserves peer headings inside multi-card stacks, peer titled section stacks/rows,
+ * multi-column rows, grids, carousels, and other section containers so layouts never
+ * become asymmetric.
+ */
+function stripLeadingDuplicateTitle(nodes, title) {
+  if (!Array.isArray(nodes) || nodes.length === 0 || !title) {
+    return { nodes: Array.isArray(nodes) ? nodes : [], removed: false }
+  }
+  let firstIdx = 0
+  while (firstIdx < nodes.length && LAYOUT_ONLY_TYPES.has(nodes[firstIdx]?.type)) {
+    firstIdx += 1
+  }
+  if (firstIdx >= nodes.length) {
+    return { nodes, removed: false }
+  }
+  const prefix = firstIdx > 0 ? nodes.slice(0, firstIdx) : []
+  const first = nodes[firstIdx]
+  const rest = nodes.slice(firstIdx + 1)
+
+  if (isDuplicateTitleNode(first, title)) {
+    return { nodes: dropLeadingLayoutOnly(rest), removed: true }
+  }
+  if (first && first.type === 'stack' && Array.isArray(first.children)) {
+    const isCardContainer = Boolean(first.style?.card)
+    const hasTitledSiblingCard =
+      isCardContainer && rest.some((sib) => Boolean(sib?.style?.card) && hasTitleHeading(sib))
+    const hasPeerTitledStack =
+      !isCardContainer &&
+      rest.some((sib) => sib?.type === 'stack' && !sib.style?.card && startsWithTitleHeading(sib))
+    if (!hasTitledSiblingCard && !hasPeerTitledStack) {
+      const inner = stripLeadingDuplicateTitle(first.children, title)
+      if (inner.removed) {
+        const cleanedInner = dropLeadingLayoutOnly(inner.nodes)
+        const nextNodes = cleanedInner.length > 0
+          ? [...prefix, { ...first, children: cleanedInner }, ...rest]
+          : dropLeadingLayoutOnly(rest)
+        return { nodes: nextNodes, removed: true }
+      }
+    }
+  }
+  if (first && first.type === 'row' && Array.isArray(first.children)) {
+    const isCardContainer = Boolean(first.style?.card)
+    const hasTitledSiblingCard =
+      isCardContainer && rest.some((sib) => Boolean(sib?.style?.card) && hasTitleHeading(sib))
+    const hasPeerTitledRow =
+      !isCardContainer &&
+      rest.some((sib) => sib?.type === 'row' && !sib.style?.card && startsWithTitleHeading(sib))
+    const nonLayout = first.children.filter((c) => !LAYOUT_ONLY_TYPES.has(c?.type))
+    const rowFirst = nonLayout[0]
+    const rowSiblings = nonLayout.slice(1)
+    const isMultiColumnRow =
+      rowSiblings.length > 0 &&
+      (Boolean(rowFirst?.style?.card) || !rowSiblings.every(isHeaderCompanionNode))
+    if (!hasTitledSiblingCard && !hasPeerTitledRow && !isMultiColumnRow) {
+      const inner = stripLeadingDuplicateTitle(first.children, title)
+      if (inner.removed) {
+        const cleanedInner = dropLeadingLayoutOnly(inner.nodes)
+        const nextNodes = cleanedInner.length > 0
+          ? [...prefix, { ...first, children: cleanedInner }, ...rest]
+          : dropLeadingLayoutOnly(rest)
+        return { nodes: nextNodes, removed: true }
+      }
+    }
+  }
+  return { nodes, removed: false }
+}
+
 /** Simplify redundant plain single-child stack wrappers and drop spacer/divider-only containers. */
 function simplifyViewNode(node, isRoot = false) {
   if (!node || typeof node !== 'object') return null
@@ -1847,7 +2044,7 @@ function measureViewTree(view) {
   }
 
   walk(view, 1)
-  return { nodes, maxDepth, maxChildren, bytes: jsonBytes(view) }
+  return { nodes, maxDepth, maxChildren, bytes: effectiveViewBytes(view) }
 }
 
 function withinToolCardTarget(view) {
@@ -1937,6 +2134,7 @@ function shrinkNodePass(node, level) {
       const categories = node.categories.slice(0, chartPtsCap).map((c) => clip(String(c), 24))
       const series = node.series.slice(0, level >= 2 ? 3 : MAX_CHART_SERIES).map((s) => ({
         ...s,
+        ...(typeof s.name === 'string' ? { name: clip(s.name, 48) } : {}),
         values: s.values.slice(0, categories.length),
       }))
       const hasFinite = series.some((s) => s.values.some((v) => typeof v === 'number' && Number.isFinite(v)))
@@ -1980,7 +2178,7 @@ function buildMinimalV1Summary(evaluatedRoot, title, isZh, hasActions) {
     children: [{ type: 'text', text }],
   }
   const clean = toLosslessJson(v1)
-  if (!clean || jsonBytes(clean) > TARGET_MAX_BYTES) return null
+  if (!clean || effectiveViewBytes(clean) > TARGET_MAX_BYTES) return null
   return clean
 }
 
@@ -2077,14 +2275,28 @@ export function transpileOpenuiTree(evaluatedRoot, opts = {}) {
     else if (mapped) rootChildren = [mapped]
   }
 
+  // Simplify first so empty/spacer-only wrappers are collapsed before title extraction & dedup.
+  const preSimplified = simplifyViewNode({ type: 'stack', children: rootChildren }, true)
+  const simplifiedChildren = Array.isArray(preSimplified?.children) ? preSimplified.children : []
+
   // Fallback title from first non-empty text if no Title component was present.
-  const title = state.title || extractFallbackTitle(rootChildren)
+  const title = state.title || extractFallbackTitle(simplifiedChildren) || extractFallbackTitle(rootChildren)
 
   const actionHintNode = hasActions
     ? { type: 'text', text: isZh ? ACTION_HINT_ZH : ACTION_HINT_EN, tone: 'muted', style: { size: 'caption' } }
     : null
 
-  const rawRootChildren = [...rootChildren]
+  // The dsh-Go host already renders `view.title` prominently as the tool card's header,
+  // so strip a leading inner `Title` heading when it matches `state.title` and remaining
+  // content exists (avoiding double-title cards while keeping Title-only cards valid).
+  const deduped = state.title
+    ? stripLeadingDuplicateTitle(simplifiedChildren, state.title)
+    : { nodes: simplifiedChildren, removed: false }
+  const rawRootChildren =
+    deduped.removed && (deduped.nodes.length > 0 || actionHintNode !== null)
+      ? deduped.nodes
+      : simplifiedChildren
+
   if (rawRootChildren.length === 0 && !actionHintNode) {
     return buildMinimalV1Summary(evaluatedRoot, title, isZh, hasActions)
   }
@@ -2123,7 +2335,7 @@ export function transpileOpenuiTree(evaluatedRoot, opts = {}) {
 
   const suffix = actionHintNode ? [truncationNote, actionHintNode] : [truncationNote]
   const maxBodyChildren = Math.max(1, TARGET_MAX_CHILDREN - suffix.length)
-  const rawBody = view.children.filter((c) => !actionHintNode || c?.text !== actionHintNode.text)
+  const rawBody = view.children.filter((c) => c !== actionHintNode)
 
   const maxKeep = Math.min(rawBody.length, maxBodyChildren)
   const shrunkByLevel = [0, 1, 2, 3].map((level) =>

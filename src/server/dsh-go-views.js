@@ -291,19 +291,38 @@ export function buildStripStatusData(companionData, locale) {
 
 /* -------------------------------------------------------- companion panel */
 
-function formatShortTimestamp(raw, isEn) {
-  const ms = typeof raw === 'number' ? raw : Date.parse(String(raw || ''))
-  if (!Number.isFinite(ms)) return truncateCodepoints(String(raw || ''), 40)
-  try {
-    const d = new Date(ms)
-    const m = d.getMonth() + 1
-    const day = d.getDate()
-    const hh = String(d.getHours()).padStart(2, '0')
-    const mm = String(d.getMinutes()).padStart(2, '0')
-    return isEn ? `${m}/${day} ${hh}:${mm}` : `${m}月${day}日 ${hh}:${mm}`
-  } catch {
-    return ''
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return Number.NaN
+    const d = new Date(raw)
+    return Number.isNaN(d.getTime()) ? Number.NaN : d.getTime()
   }
+  if (raw instanceof Date) {
+    const t = raw.getTime()
+    return Number.isFinite(t) ? t : Number.NaN
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return Number.NaN
+    const parsed = Date.parse(trimmed)
+    if (!Number.isFinite(parsed)) return Number.NaN
+    const d = new Date(parsed)
+    return Number.isNaN(d.getTime()) ? Number.NaN : d.getTime()
+  }
+  return Number.NaN
+}
+
+function formatShortTimestamp(raw, maxFallbackChars = 40) {
+  const ms = parseTimestampMs(raw)
+  if (!Number.isFinite(ms)) {
+    return typeof raw === 'string' ? truncateCodepoints(raw, maxFallbackChars) : ''
+  }
+  const d = new Date(ms)
+  const m = d.getMonth() + 1
+  const day = d.getDate()
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${m}/${day} ${hh}:${mm}`
 }
 
 function parseChecklistItem(raw) {
@@ -318,6 +337,7 @@ function projectLedgerBoard(board, isEn) {
   const assets = board && board.assets && typeof board.assets === 'object' ? board.assets : {}
   let progressValue = 0
   let progressLabel = isEn ? 'No active tasks' : '暂无进行中任务'
+  let progressRingCaption = '—'
   let focusCaption = isEn ? 'Updates as you chat' : '随对话自动同步'
   let visibleCount = 0
   const steps = []
@@ -331,6 +351,8 @@ function projectLedgerBoard(board, isEn) {
     if (tot > 0) {
       progressValue = Math.max(0, Math.min(100, Math.round((cur / tot) * 100)))
       progressLabel = isEn ? `${cur} of ${tot} done` : `已完成 ${cur}/${tot}`
+      const ratioStr = `${cur}/${tot}`
+      progressRingCaption = ratioStr.length <= 6 ? ratioStr : `${progressValue}%`
     }
   }
 
@@ -338,7 +360,7 @@ function projectLedgerBoard(board, isEn) {
   for (const [key, asset] of Object.entries(assets)) {
     if (key.startsWith('_') || !asset || typeof asset !== 'object') continue
     visibleCount += 1
-    const label = truncateCodepoints(asset.label || key, 48)
+    const label = truncateCodepoints(asset.label, 48) || truncateCodepoints(key, 48) || (isEn ? 'Item' : '记录')
     switch (asset.type) {
       case 'progress': {
         if (asset !== primaryProg && asset.value && typeof asset.value === 'object') {
@@ -359,7 +381,8 @@ function projectLedgerBoard(board, isEn) {
             if (steps.length >= 12) break
             const parsed = parseChecklistItem(raw)
             if (parsed && parsed.label) {
-              steps.push({ label: truncateCodepoints(parsed.label, 100), status: parsed.status })
+              const cleanLabel = truncateCodepoints(parsed.label, 100)
+              if (cleanLabel) steps.push({ label: cleanLabel, status: parsed.status })
             } else {
               const clean = truncateCodepoints(String(raw || ''), 100)
               if (clean) steps.push({ label: clean, status: 'todo' })
@@ -403,8 +426,9 @@ function projectLedgerBoard(board, isEn) {
         if (asset.value && typeof asset.value === 'object') {
           for (const [rk, rv] of Object.entries(asset.value)) {
             if (keyValues.length >= 24) break
+            const subKey = truncateCodepoints(rk, 48)
             keyValues.push({
-              label: truncateCodepoints(`${label} · ${rk}`, 48),
+              label: subKey ? truncateCodepoints(`${label} · ${subKey}`, 48) : label,
               value: truncateCodepoints(String(rv ?? ''), 120),
             })
           }
@@ -423,12 +447,13 @@ function projectLedgerBoard(board, isEn) {
         break
       }
       case 'deadline': {
-        const at = Date.parse(String(asset.value || ''))
+        const at = parseTimestampMs(asset.value)
         const overdue = Number.isFinite(at) && at <= nowMs
-        if (keyValues.length < 24) {
+        const formatted = formatShortTimestamp(asset.value)
+        if (formatted && keyValues.length < 24) {
           keyValues.push({
             label,
-            value: formatShortTimestamp(asset.value, isEn),
+            value: formatted,
             tone: overdue ? 'warn' : 'info',
           })
         }
@@ -444,6 +469,7 @@ function projectLedgerBoard(board, isEn) {
     isEmpty: visibleCount === 0,
     progressValue,
     progressLabel,
+    progressRingCaption,
     focusCaption,
     steps,
     keyValues,
@@ -501,12 +527,14 @@ export function buildCompanionPanelData(companionData, cardActions, locale, { ma
         ? (isEn ? 'Copy to clipboard' : '复制到剪贴板')
         : (isEn ? 'Fill into message box' : '填入消息输入框')
     return {
-      title: truncateCodepoints(act.label || (isEn ? 'Card action' : '卡片操作'), 60),
+      title: truncateCodepoints(act.label, 60) || (isEn ? 'Card action' : '卡片操作'),
       subtitle,
       icon,
       action: { id: 'run_card_action', args: { actionId: String(act.id || '') } },
     }
   })
+
+  const workspaceTitle = truncateCodepoints(companionData?.workspaceTitle, 48)
 
   const v1SummaryItems = [
     {
@@ -520,7 +548,7 @@ export function buildCompanionPanelData(companionData, cardActions, locale, { ma
     {
       label: isEn ? 'Project board' : '项目共用板',
       value: companionData?.hasWorkspace
-        ? (companionData.workspaceTitle ? `${companionData.workspaceTitle} (${projectProj.visibleCount})` : String(projectProj.visibleCount))
+        ? (workspaceTitle ? `${workspaceTitle} (${projectProj.visibleCount})` : String(projectProj.visibleCount))
         : (isEn ? 'Not in a project' : '当前不在项目目录'),
     },
   ]
@@ -528,6 +556,7 @@ export function buildCompanionPanelData(companionData, cardActions, locale, { ma
   return fitDataBudget({
     sessionProgressValue: sessionProj.progressValue,
     sessionProgressLabel: sessionProj.progressLabel,
+    sessionProgressRingCaption: sessionProj.progressRingCaption,
     sessionItemCount: String(sessionProj.visibleCount),
     sessionFocus: sessionProj.focusCaption,
     sessionSteps: sessionProj.steps,
@@ -535,9 +564,10 @@ export function buildCompanionPanelData(companionData, cardActions, locale, { ma
     sessionNotes: sessionProj.notes,
     projectProgressValue: projectProj.progressValue,
     projectProgressLabel: projectProj.progressLabel,
+    projectProgressRingCaption: projectProj.progressRingCaption,
     projectItemCount: String(projectProj.visibleCount),
     projectFocus: companionData?.hasWorkspace
-      ? (companionData.workspaceTitle || projectProj.focusCaption)
+      ? (workspaceTitle || projectProj.focusCaption)
       : (isEn ? 'Open a project folder to share' : '进入项目目录后自动同步'),
     projectSteps: projectProj.steps,
     projectKeyValues: projectProj.keyValues,
@@ -599,7 +629,7 @@ export function buildCompanionView(caps, state = {}) {
           value: { $: 'data.sessionProgressValue' },
           max: 100,
           label: isEn ? 'Progress' : '任务进度',
-          caption: { $: 'data.sessionProgressLabel' },
+          caption: { $: 'data.sessionProgressRingCaption' },
           tone: 'info',
         },
         {
@@ -622,11 +652,6 @@ export function buildCompanionView(caps, state = {}) {
       message: isEn
         ? 'Tasks, milestones, and saved notes from this chat appear here automatically'
         : '对话中的进度、待办与你记下的笔记会自动整理到这里',
-      action: {
-        label: isEn ? 'View memory' : '查看记忆',
-        icon: 'book',
-        action: 'open_reverie',
-      },
     })
   }
 
@@ -641,7 +666,7 @@ export function buildCompanionView(caps, state = {}) {
           value: { $: 'data.projectProgressValue' },
           max: 100,
           label: isEn ? 'Project progress' : '项目进度',
-          caption: { $: 'data.projectProgressLabel' },
+          caption: { $: 'data.projectProgressRingCaption' },
           tone: 'good',
         },
         {
@@ -726,11 +751,13 @@ function projectReverieSelected(reverieData, isEn) {
   const sessions = Array.isArray(reverieData?.sessions) ? reverieData.sessions : []
   const noFilterMatches = !sel && hasQuery && sessions.length === 0
   const selectedTitle = sel
-    ? truncateCodepoints(sel.title || (isEn ? 'Selected chat' : '已选记忆条目'), 72)
+    ? (truncateCodepoints(sel.title, 72) || (isEn ? 'Selected chat' : '已选记忆条目'))
     : noFilterMatches
       ? (isEn ? 'No matching memories' : '没有找到匹配的记忆')
       : (isEn ? 'Tap a chat above to inspect or remove it' : '点选上方一条对话记忆查看详情或删除')
-  const rawSelDetail = sel ? truncateMultiline(sel.detail || sel.subtitle || '', 600) : ''
+  const rawSelDetail = sel
+    ? (truncateMultiline(sel.detail, 600) || truncateMultiline(sel.subtitle, 600))
+    : ''
   const selectedDetail = sel
     ? (rawSelDetail || (isEn ? 'No extra details for this chat' : '这段对话暂无更多详细摘录'))
     : noFilterMatches
@@ -746,9 +773,9 @@ function projectReverieSelected(reverieData, isEn) {
 function projectReverieSessions(reverieData, isEn) {
   const sessions = Array.isArray(reverieData?.sessions) ? reverieData.sessions : []
   return sessions.slice(0, 30).map((s) => ({
-    title: truncateCodepoints(s.title || (isEn ? 'Past chat' : '历史对话'), 72),
+    title: truncateCodepoints(s.title, 72) || (isEn ? 'Past chat' : '历史对话'),
     subtitle: truncateCodepoints(s.subtitle || '', 96),
-    trailing: s.updatedAt ? formatShortTimestamp(s.updatedAt, isEn) : '',
+    trailing: s.updatedAt ? formatShortTimestamp(s.updatedAt, 16) : '',
     icon: 'note',
     action: {
       id: 'select_session',
@@ -771,7 +798,7 @@ function projectReverieOverview(reverieData, isEn) {
   const sections = Array.isArray(overview.sections) ? overview.sections : []
   for (const sec of sections) {
     if (!sec || !Array.isArray(sec.items)) continue
-    const secTitle = truncateCodepoints(sec.title || (isEn ? 'Highlight' : '记忆要点'), 40)
+    const secTitle = truncateCodepoints(sec.title, 40) || (isEn ? 'Highlight' : '记忆要点')
     for (const raw of sec.items) {
       if (overviewHighlights.length >= 16) break
       const txt = typeof raw === 'string' ? raw : raw && typeof raw.text === 'string' ? raw.text : ''
@@ -865,14 +892,17 @@ export function buildReveriePanelData(reverieData, locale, { maxBytes = MAX_DATA
     },
   ]
 
+  const formattedUpdatedAt = overview.lastUpdatedAt ? formatShortTimestamp(overview.lastUpdatedAt) : ''
+  const scopeName = truncateCodepoints(reverieData?.scopeName, 40)
+
   return fitDataBudget({
     itemCount: String(Number(overview.itemCount) || 0),
     rolloutCount: String(Number(overview.rolloutCount) || 0),
-    scopeCaption: reverieData?.scopeName
-      ? (isEn ? `Project · ${reverieData.scopeName}` : `项目 · ${reverieData.scopeName}`)
+    scopeCaption: scopeName
+      ? (isEn ? `Project · ${scopeName}` : `项目 · ${scopeName}`)
       : (isEn ? 'Current scope' : '当前范围'),
-    updatedCaption: overview.lastUpdatedAt
-      ? (isEn ? `Updated ${formatShortTimestamp(overview.lastUpdatedAt, true)}` : `更新于 ${formatShortTimestamp(overview.lastUpdatedAt, false)}`)
+    updatedCaption: formattedUpdatedAt
+      ? (isEn ? `Updated ${formattedUpdatedAt}` : `更新于 ${formattedUpdatedAt}`)
       : (isEn ? 'Waiting for first sync' : '等待首次整理'),
     summaryText,
     overviewHighlights,
@@ -1238,7 +1268,7 @@ export function buildSettingsView(caps, formInfo) {
         options: [
           { value: 'session', label: isEn ? 'This chat' : '仅本对话' },
           { value: 'project', label: isEn ? 'Project' : '项目共用' },
-          { value: 'global', label: isEn ? 'Memory' : 'REVERIE 记忆' },
+          { value: 'global', label: isEn ? 'Memory' : '记忆板' },
         ],
       },
       { type: 'divider', size: 'S' },
