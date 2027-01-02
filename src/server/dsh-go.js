@@ -230,6 +230,22 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
       }
     }
 
+    const recordPanelCaps = (caps) => {
+      try {
+        companionApi.hostDiagnostics?.recordHostCaps(caps, { bridgeVersion: dshGo.bridge })
+      } catch {
+        /* ignore diagnostics errors */
+      }
+    }
+
+    const recordCapOutcome = (key, outcome) => {
+      try {
+        companionApi.hostDiagnostics?.recordAttempt(key, outcome)
+      } catch {
+        /* ignore diagnostics errors */
+      }
+    }
+
     /* ---------------------------------------------------- 1. strip_status */
     effect(
       () =>
@@ -251,6 +267,7 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
               const data = await companionApi.getCompanionData(sid)
               if (disposed) return
               emit(buildStripStatusData(data, caps?.locale))
+              recordCapOutcome('composerStrip', 'succeeded')
             } catch {
               if (!disposed) {
                 emit(buildStripStatusData(null, caps?.locale))
@@ -296,10 +313,14 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
       () =>
         dshGo.panel('companion', {
           async view(scope, caps) {
+            recordPanelCaps(caps)
             const sid = (scope && typeof scope.sessionId === 'string' && scope.sessionId) || ''
             const data = await companionApi.getCompanionData(sid).catch(() => null)
             const cardActions = readCardActions(sid)
-            return buildCompanionView(caps, getCompanionViewState(data, cardActions, caps?.locale))
+            const view = buildCompanionView(caps, getCompanionViewState(data, cardActions, caps?.locale))
+            recordCapOutcome('panels', 'succeeded')
+            if (view && view.v === 2) recordCapOutcome('v2Views', 'succeeded')
+            return view
           },
           data(scope, emit, caps) {
             let disposed = false
@@ -419,13 +440,17 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
       () =>
         dshGo.panel('reverie', {
           async view(scope, caps) {
+            recordPanelCaps(caps)
             const sid = (scope && typeof scope.sessionId === 'string' && scope.sessionId) || ''
             const ui = getReverieUiState(scope)
             const raw = await companionApi
               .getReverieData(sid, { query: ui.query, selectedThreadId: ui.selectedThreadId })
               .catch(() => ({ available: false, unavailableReason: 'mempipe-unavailable' }))
             syncReverieUiAfterEmptyCheck(ui, raw)
-            return buildReverieView(caps, getReverieViewState(raw, caps?.locale))
+            const view = buildReverieView(caps, getReverieViewState(raw, caps?.locale))
+            recordCapOutcome('panels', 'succeeded')
+            if (view && view.v === 2) recordCapOutcome('v2Views', 'succeeded')
+            return view
           },
           data(scope, emit, caps) {
             let disposed = false
@@ -735,8 +760,15 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
         dshGo.panel('settings', {
           // P0-5 & P0-6: async view inlines concrete non-empty `options` arrays (1-24 items, '__follow__' sentinel).
           async view(scope, caps) {
+            recordPanelCaps(caps)
             const formInfo = await companionApi.getSettingsFormData(caps?.locale)
-            return buildSettingsView(caps, formInfo)
+            const view = buildSettingsView(caps, formInfo)
+            recordCapOutcome('panels', 'succeeded')
+            if (view && view.v === 2) recordCapOutcome('v2Views', 'succeeded')
+            if (view && Array.isArray(view.children) && view.children.some((c) => c && c.type === 'collapsible')) {
+              recordCapOutcome('collapsible', 'succeeded')
+            }
+            return view
           },
           data(scope, emit, caps) {
             let disposed = false
@@ -785,6 +817,12 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
             const unsub = companionApi.subscribe(() => {
               if (!disposed) schedule()
             })
+            const unsubDiag =
+              companionApi.hostDiagnostics && typeof companionApi.hostDiagnostics.subscribe === 'function'
+                ? companionApi.hostDiagnostics.subscribe(() => {
+                    if (!disposed) schedule()
+                  })
+                : () => {}
 
             void push()
 
@@ -795,6 +833,7 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
                 timer = null
               }
               try { unsub() } catch { /* ignore */ }
+              try { unsubDiag() } catch { /* ignore */ }
             }
           },
           actions: {
@@ -840,8 +879,10 @@ export function registerDshGo(ctx, { companionApi, openuiHandle } = {}) {
           const sid = (scope && typeof scope.sessionId === 'string' && scope.sessionId) || ''
           const res = await companionApi.appendQuickNote(sid, rawMessage)
           if (!res || res.ok !== true) {
+            recordCapOutcome('messageActions', 'failed')
             return { toast: truncateToastText(isEn ? 'Unable to save note right now' : '当前无法写入伴生板') }
           }
+          recordCapOutcome('messageActions', 'succeeded')
           return { toast: truncateToastText(isEn ? 'Saved to Companion board' : '已记入伴生板') }
         }),
       'daybreak: dsh-go remember_note',

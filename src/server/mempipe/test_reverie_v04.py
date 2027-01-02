@@ -579,9 +579,14 @@ class ReverieV04Tests(unittest.TestCase):
                 scope_key="ws_6666000066660000",
             )
             try:
+                from datetime import datetime, timedelta, timezone
+                base_ts = datetime.now(timezone.utc) - timedelta(hours=1)
+                ts1 = (base_ts + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ts2 = (base_ts + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ts3 = (base_ts + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 evs_full = [
-                    {"type": "user/message", "seq": 1, "time": "2026-12-01T00:00:01Z", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "KEEP_EVIDENCE_ALPHA"}]}},
-                    {"type": "assistant/message", "seq": 2, "time": "2026-12-01T00:00:02Z", "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_EVIDENCE_OMEGA"}]}}},
+                    {"type": "user/message", "seq": 1, "time": ts1, "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "KEEP_EVIDENCE_ALPHA"}]}},
+                    {"type": "assistant/message", "seq": 2, "time": ts2, "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_EVIDENCE_OMEGA"}]}}},
                 ]
                 with mock.patch.object(
                     mempipe,
@@ -598,9 +603,9 @@ class ReverieV04Tests(unittest.TestCase):
                 eng.mark_taint_reextract("t-pr2-6", True, exclude_seq_ranges=[[2, 2]])
                 eng.cfg.rollout_token_limit = 60
                 evs_keep_2w = [
-                    {"type": "user/message", "seq": 1, "time": "2026-12-01T00:00:01Z", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "KEEP_EVIDENCE_ALPHA"}]}},
-                    {"type": "assistant/message", "seq": 2, "time": "2026-12-01T00:00:02Z", "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_EVIDENCE_OMEGA"}]}}},
-                    {"type": "user/message", "seq": 3, "time": "2026-12-01T00:00:03Z", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "SECOND_WINDOW_FILLER_" * 15}]}},
+                    {"type": "user/message", "seq": 1, "time": ts1, "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "KEEP_EVIDENCE_ALPHA"}]}},
+                    {"type": "assistant/message", "seq": 2, "time": ts2, "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_EVIDENCE_OMEGA"}]}}},
+                    {"type": "user/message", "seq": 3, "time": ts3, "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "SECOND_WINDOW_FILLER_" * 15}]}},
                 ]
                 payload_2w = adapter.from_dsh_v4_events(evs_keep_2w, thread_id="t-pr2-6", cwd="/ws")
 

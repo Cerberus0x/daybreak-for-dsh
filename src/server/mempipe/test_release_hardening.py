@@ -1312,12 +1312,13 @@ class P110LongSessionAndSameSecondTests(unittest.TestCase):
             home = Path(tmp)
             prompts: list[str] = []
 
-            events = [{"type": "session", "id": "s-long-30", "cwd": "/ws", "createdAt": 1796174700000}]
+            base_ms = (int(time.time()) - 3600) * 1000
+            events = [{"type": "session", "id": "s-long-30", "cwd": "/ws", "createdAt": base_ms}]
             for i in range(30):
                 events.append({
                     "type": "user/message",
                     "seq": i + 1,
-                    "time": 1796174701000 + i * 100,
+                    "time": base_ms + 1000 + i * 100,
                     "data": {
                         "source": {"kind": "user"},
                         "content": [{"type": "text", "text": f"MARKER_{i:02d}_" + ("X" * 90)}],
@@ -1766,11 +1767,12 @@ class P1NeedsSyncReplayTests(unittest.TestCase):
                 llm_calls["n"] += 1
                 return {"output_text": json.dumps({"rollout_summary": "- sync survives failure", "rollout_slug": "sync-fix"})}
 
+            now_s = int(time.time()) - 3600
             payload = {
                 "thread_id": "t-needs-sync",
                 "cwd": "/ws/sync-project",
-                "updated_at": 1796176000,
-                "updated_at_ms": 1796176000000,
+                "updated_at": now_s,
+                "updated_at_ms": now_s * 1000,
                 "last_event_seq": 1,
                 "items": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "remember sync"}]}],
             }
@@ -1821,11 +1823,12 @@ class P1NeedsSyncReplayTests(unittest.TestCase):
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"INT_SYNC_{i:02d}_" + ("K" * 130)}]}
                 for i in range(4)
             ]
+            now_s = int(time.time()) - 3600
             payload = {
                 "thread_id": "t-inter-sync",
                 "cwd": "/ws/inter-sync",
-                "updated_at": 1796176500,
-                "updated_at_ms": 1796176500000,
+                "updated_at": now_s,
+                "updated_at_ms": now_s * 1000,
                 "last_event_seq": 4,
                 "items": items,
             }
@@ -1936,11 +1939,12 @@ class P1NeedsSyncReplayTests(unittest.TestCase):
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"FAIL_W2_{i:02d}_" + ("R" * 130)}]}
                 for i in range(4)
             ]
+            now_s3 = int(time.time()) - 3600
             payload3 = {
                 "thread_id": "t-inter-fail-w2",
                 "cwd": "/ws/inter-fail-w2",
-                "updated_at": 1796176600,
-                "updated_at_ms": 1796176600000,
+                "updated_at": now_s3,
+                "updated_at_ms": now_s3 * 1000,
                 "last_event_seq": 4,
                 "items": items3,
             }
@@ -2192,11 +2196,12 @@ class P1Phase2DetailedStatusTests(unittest.TestCase):
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"V1_ITEM_{i:02d}_" + ("Q" * 100)}]}
                 for i in range(6)
             ]
+            now_s = int(time.time()) - 3600
             payload = {
                 "thread_id": "t-v1-merge",
                 "cwd": "/ws/v1",
-                "updated_at": 1796177000,
-                "updated_at_ms": 1796177000000,
+                "updated_at": now_s,
+                "updated_at_ms": now_s * 1000,
                 "last_event_seq": 6,
                 "items": items,
             }

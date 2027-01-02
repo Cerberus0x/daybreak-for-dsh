@@ -8,6 +8,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { createParser, createStore, evaluate, evaluateRoot, isElementNode } from '@openuidev/lang-core'
+import { createCardRegistry } from '../companion/board-engine.js'
 import { normalizeOpenuiProgram } from '../lint.ts'
 
 // ── Budget & protocol constants (aligned with dsh-Go plugin-kit) ──────────
@@ -43,8 +44,8 @@ const DEFAULT_MAX_ACTION_URL_CHARS = 2048
 const DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i
 const CJK_RE = /[\u4e00-\u9fff]/
 
-const ACTION_HINT_ZH = '需要点选操作时，可打开下方「伴生板」'
-const ACTION_HINT_EN = 'Open the Companion sheet to tap card actions'
+const ACTION_HINT_ZH = '需要点选操作时，打开下方「伴生板 → 卡片操作」'
+const ACTION_HINT_EN = 'Open Companion → Card Actions to tap buttons'
 const TRUNCATION_NOTE_ZH = '部分内容已精简，完整内容可在桌面端查看'
 const TRUNCATION_NOTE_EN = 'Content summarized for compact view'
 
@@ -1151,93 +1152,106 @@ export function extractCardActions(parsedOrProgram, opts = {}) {
   return results
 }
 
-// ── Bounded per-session card action hub (LRU) ─────────────────────────────
+function stripInlineMarkdown(text) {
+  return String(text || '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Extract a concise human-readable card title from an OpenUI program string,
+ * ParseResult, or evaluated ElementNode.
+ */
+export function extractCardTitle(parsedOrProgram, opts = {}) {
+  try {
+    const evaluatedRoot = parseAndEvaluate(parsedOrProgram, opts)
+    if (!evaluatedRoot) return ''
+    const MAX_DEPTH = 24
+    const childContainers = (node) => {
+      const p = node.props || {}
+      const out = []
+      if (p.children != null) out.push(p.children)
+      if (p.items != null) out.push(p.items)
+      if (p.content != null) out.push(p.content)
+      if (p.front != null) out.push(p.front)
+      return out
+    }
+    const findExplicitHeading = (node, depth = 0) => {
+      if (depth > MAX_DEPTH || !node) return ''
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findExplicitHeading(item, depth)
+          if (hit) return hit
+        }
+        return ''
+      }
+      if (!isElementNode(node)) return ''
+      if (node.typeName === 'Title' || node.typeName === 'CardHeader' || node.typeName === 'Heading') {
+        const text = stripInlineMarkdown(
+          flattenInlineText(node.props?.title ?? node.props?.text ?? node.props?.children),
+        )
+        if (text) return clip(text, MAX_TITLE_CHARS)
+      }
+      for (const next of childContainers(node)) {
+        const hit = findExplicitHeading(next, depth + 1)
+        if (hit) return hit
+      }
+      return ''
+    }
+    const explicit = findExplicitHeading(evaluatedRoot)
+    if (explicit) return explicit
+    const findFallbackTitleProp = (node, depth = 0) => {
+      if (depth > MAX_DEPTH || !node) return ''
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findFallbackTitleProp(item, depth)
+          if (hit) return hit
+        }
+        return ''
+      }
+      if (!isElementNode(node)) return ''
+      if (node.typeName !== 'ListItem' && node.typeName !== 'Table' && node.props?.title) {
+        const text = stripInlineMarkdown(flattenInlineText(node.props.title))
+        if (text) return clip(text, MAX_TITLE_CHARS)
+      }
+      for (const next of childContainers(node)) {
+        const hit = findFallbackTitleProp(next, depth + 1)
+        if (hit) return hit
+      }
+      return ''
+    }
+    return findFallbackTitleProp(evaluatedRoot)
+  } catch {
+    return ''
+  }
+}
+
+// ── Bounded per-session card action hub (Seam 2 registry wrapper) ─────────
 
 export function createCardActionHub(opts = {}) {
-  const maxSessions = Number.isInteger(opts.maxSessions) && opts.maxSessions > 0
-    ? opts.maxSessions
-    : DEFAULT_MAX_SESSIONS
-  const maxActionsPerSession = Number.isInteger(opts.maxActionsPerSession) && opts.maxActionsPerSession > 0
-    ? opts.maxActionsPerSession
-    : DEFAULT_MAX_ACTIONS_PER_SESSION
-  const maxTextChars = Number.isInteger(opts.maxTextChars) && opts.maxTextChars > 0
-    ? opts.maxTextChars
-    : DEFAULT_MAX_ACTION_TEXT_CHARS
-  const maxUrlChars = Number.isInteger(opts.maxUrlChars) && opts.maxUrlChars > 0
-    ? opts.maxUrlChars
-    : DEFAULT_MAX_ACTION_URL_CHARS
-
-  const sessions = new Map()
-  const listeners = new Set()
-
-  const notify = (sessionId) => {
-    for (const fn of listeners) {
-      try {
-        fn(sessionId)
-      } catch {
-        // isolate subscriber errors
-      }
-    }
-  }
-
-  const sanitizeList = (rawActions) => {
-    if (!Array.isArray(rawActions)) return []
-    const out = []
-    const seen = new Set()
-    for (const item of rawActions) {
-      if (out.length >= maxActionsPerSession) break
-      const clean = normalizeActionEntry(item, maxTextChars, maxUrlChars)
-      if (!clean) continue
-      const key = `${clean.kind}\0${clean.kind === 'link' ? clean.url : clean.text}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      const id = typeof item.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(item.id)
-        ? item.id
-        : `act_${out.length + 1}`
-      out.push({ id, ...clean })
-    }
-    return out
-  }
-
-  return {
-    set(sessionId, actions) {
-      const key = String(sessionId || '__default__')
-      const clean = sanitizeList(actions)
-      sessions.delete(key)
-      sessions.set(key, clean)
-      while (sessions.size > maxSessions) {
-        const oldestKey = sessions.keys().next().value
-        sessions.delete(oldestKey)
-      }
-      notify(key)
-      return clean.map((a) => ({ ...a }))
-    },
-    get(sessionId) {
-      const key = String(sessionId || '__default__')
-      if (!sessions.has(key)) return []
-      const list = sessions.get(key)
-      // Touch LRU recency.
-      sessions.delete(key)
-      sessions.set(key, list)
-      return list.map((a) => ({ ...a }))
-    },
-    clear(sessionId) {
-      const key = String(sessionId || '__default__')
-      const existed = sessions.delete(key)
-      if (existed) notify(key)
-      return existed
-    },
-    subscribe(listener) {
-      if (typeof listener !== 'function') return () => {}
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    size() {
-      return sessions.size
-    },
-  }
+  return createCardRegistry({
+    maxSessions: Number.isInteger(opts.maxSessions) && opts.maxSessions > 0 ? opts.maxSessions : DEFAULT_MAX_SESSIONS,
+    maxCardsPerSession: Number.isInteger(opts.maxCardsPerSession) && opts.maxCardsPerSession > 0
+      ? opts.maxCardsPerSession
+      : 8,
+    maxActionsPerSession: Number.isInteger(opts.maxActionsPerSession) && opts.maxActionsPerSession > 0
+      ? opts.maxActionsPerSession
+      : DEFAULT_MAX_ACTIONS_PER_SESSION,
+    maxTextChars: Number.isInteger(opts.maxTextChars) && opts.maxTextChars > 0
+      ? opts.maxTextChars
+      : DEFAULT_MAX_ACTION_TEXT_CHARS,
+    maxUrlChars: Number.isInteger(opts.maxUrlChars) && opts.maxUrlChars > 0
+      ? opts.maxUrlChars
+      : DEFAULT_MAX_ACTION_URL_CHARS,
+    normalizeAction: normalizeActionEntry,
+  })
 }
 
 // ── OpenUI -> dsh-Go v2 node transpilation (all 52 schema components) ─────

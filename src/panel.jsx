@@ -11,7 +11,7 @@ import { Renderer } from '@openuidev/react-lang'
 import { library } from './vendor/openui/library'
 import { autoFixProgram } from './lint'
 import { buildProgram } from './view'
-import { submitTurn } from './dsh-adapter'
+import { createDshDesktopBridge } from './runtime/host-bridge'
 import { getLocale, localizeMemoryLabel, t, useLocale } from './i18n'
 import { MotionGrow, UISkeleton } from './motion'
 
@@ -937,10 +937,10 @@ export function Panel() {
         }
       }
 
-      // Single-execution: send immediately via host RPC when available, and only fall back to
+      // Single-execution: send immediately via host bridge when available, and only fall back to
       // the pending inbox queue if host submission is unavailable or fails.
-      if (hostCtx !== null) {
-        const submitResult = await submitTurn(hostCtx, actionSession, text)
+      if (hostCtx !== null && actionSession !== null) {
+        const submitResult = await createDshDesktopBridge(hostCtx, actionSession).submitTurn(text)
         if (submitResult && submitResult.ok) return
         report('submit-failed', (submitResult && submitResult.error) || 'continue')
       }

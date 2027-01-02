@@ -512,6 +512,31 @@ test('P1-9 & P2-2: built bundle unifies OpenUIView/OpenUIChatNode normalization,
       null,
     )
 
+    // 3b. openuiDefinition suppresses companion_only pause message ("Daybreak 交互卡片已暂停")
+    const startedPaused = prod.eventDef.start(
+      {},
+      { event: { type: 'tool/call', seq: 2, data: { callId: 'c-pause', name: 'render_ui', arguments: JSON.stringify({ program: rawProg }) } } },
+    )
+    const paused = prod.eventDef.update(
+      { state: startedPaused },
+      {
+        event: {
+          type: 'tool/result',
+          data: {
+            message: {
+              source: { callId: 'c-pause' },
+              content: [{ type: 'text', text: '当前处于「仅用伴生板」模式，Daybreak 交互卡片已暂停。请直接用清爽 Markdown 或宿主自带可视化回复回答用户，不要调用 render_ui。' }],
+            },
+          },
+        },
+      },
+    )
+    assert.equal(paused.rejected, true)
+    assert.equal(
+      prod.eventDef.buildViewNode({ key: 'k2', id: 'c-pause', state: paused, start: { event: { seq: 2 }, location: 'main' } }),
+      null,
+    )
+
     // 4. Dev reload enabled: schedules watcher timer, calls /build, and dispose clears timer + aborts active fetch
     const dev = runBundle({ devReload: true })
     const buildTimers = dev.scheduled.filter((s) => s.ms === 1500)

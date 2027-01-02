@@ -535,12 +535,16 @@ test('P1-1: state-store memory cache avoids JSON parse thrash, survives quota er
     else globalThis.localStorage = prevStorage
   }
 
-  // Both OpenUIChatNode and OpenUIView memoize initialState & onStateUpdate and pass them to <Renderer>
+  // Both OpenUIChatNode and OpenUIView memoize hostBridge, initialState & onStateUpdate and pass them to <Renderer>
   const tailSrc = read('src/openui-tail.tsx')
   const entrySrc = read('src/client-entry.tsx')
-  assert.ok(tailSrc.includes('useMemo(() => loadState(sessionId, callId), [sessionId, callId])'))
+  assert.ok(tailSrc.includes('useMemo(() => createDshDesktopBridge(ctx, sessionId), [ctx, sessionId])'))
+  assert.ok(tailSrc.includes('useMemo(() => hostBridge.loadState(callId), [hostBridge, callId])'))
+  assert.ok(tailSrc.includes('hostBridge.saveState(callId, state)'))
   assert.ok(tailSrc.includes('initialState={initialState}') && tailSrc.includes('onStateUpdate={handleStateUpdate}'))
-  assert.ok(entrySrc.includes('useMemo(() => loadState(sessionId, callId), [sessionId, callId])'))
+  assert.ok(entrySrc.includes('useMemo(() => createDshDesktopBridge(ctx, sessionId), [ctx, sessionId])'))
+  assert.ok(entrySrc.includes('useMemo(() => hostBridge.loadState(callId), [hostBridge, callId])'))
+  assert.ok(entrySrc.includes('hostBridge.saveState(callId, state)'))
   assert.ok(entrySrc.includes('initialState={initialState}') && entrySrc.includes('onStateUpdate={onStateUpdate}'))
   assert.ok(entrySrc.includes("const callId = String(props.block?.id ?? 'view')"))
 

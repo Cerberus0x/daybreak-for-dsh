@@ -22,5 +22,6 @@ export function apply(ctx: any): void {
       openuiHandle?.clearSession?.(sessionId)
     },
   })
+  openuiHandle?.setSettingsGetter?.(() => companionApi?.getSettings?.())
   registerDshGo(ctx, { companionApi, openuiHandle })
 }
