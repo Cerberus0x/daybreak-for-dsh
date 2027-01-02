@@ -10,6 +10,14 @@
  *   - Consumer-grade bilingual copy (`zh` / `en`): zero dev jargon, `你` not `您`, no `!`/`！`/`～`, no trailing period on short hints/toasts/labels, zero Chinese characters in English.
  */
 
+import {
+  countVisibleAssets,
+  findPrimaryProgress,
+  formatShortTimestamp,
+  projectCompanionBoard,
+  projectStripStatus,
+} from '../companion/board-engine.js'
+
 export const MAX_DATA_BYTES = 28 * 1024
 export const MAX_PATCH_BYTES = 14 * 1024
 const STRIP_MAX_CHARS = 24
@@ -90,6 +98,7 @@ const KNOWN_BUDGET_ARRAY_KEYS = [
   'v1SummaryItems',
   'recentSummary',
   'summaryItems',
+  'diagnosticItems',
 ]
 
 const MULTILINE_BUDGET_TEXT_KEYS = new Set(['selectedDetail', 'summaryText'])
@@ -211,270 +220,19 @@ export function fitDataBudget(rawData, maxBytes = MAX_DATA_BYTES) {
 
 /* ---------------------------------------------------------- strip status */
 
-function findPrimaryProgress(assets) {
-  if (!assets || typeof assets !== 'object') return null
-  if (assets.dsh_live_progress && assets.dsh_live_progress.type === 'progress') {
-    return assets.dsh_live_progress
-  }
-  for (const [key, asset] of Object.entries(assets)) {
-    if (key.startsWith('_') || !asset || asset.type !== 'progress') continue
-    return asset
-  }
-  return null
-}
-
-function countVisibleAssets(assets) {
-  if (!assets || typeof assets !== 'object') return 0
-  let count = 0
-  for (const key of Object.keys(assets)) {
-    if (!key.startsWith('_')) count += 1
-  }
-  return count
-}
-
 export function buildStripStatusData(companionData, locale) {
-  const isEn = isEnglishLocale(locale)
-  const sessionAssets = companionData?.sessionBoard?.assets || {}
-  const projectAssets = companionData?.projectBoard?.assets || {}
-  const prog = findPrimaryProgress(sessionAssets) || findPrimaryProgress(projectAssets)
-
-  if (prog && prog.value && typeof prog.value === 'object') {
-    const cur = Number.isFinite(Number(prog.value.current)) ? Math.max(0, Math.round(Number(prog.value.current))) : 0
-    const tot = Number.isFinite(Number(prog.value.total)) ? Math.max(0, Math.round(Number(prog.value.total))) : 0
-    if (tot > 0) {
-      const done = cur >= tot
-      const text = done
-        ? (isEn ? `Phase done ${cur}/${tot}` : `本阶段已完成 ${cur}/${tot}`)
-        : (isEn ? `Tasks ${cur}/${tot}` : `任务进度 ${cur}/${tot}`)
-      return {
-        text: truncateStripText(text),
-        icon: done ? 'check' : 'sparkle',
-        tone: done ? 'good' : 'info',
-      }
-    }
-  }
-
-  const pending = Number(companionData?.pendingIntents) || 0
-  if (pending > 0) {
-    return {
-      text: truncateStripText(isEn ? `${pending} action waiting` : `${pending} 项操作待处理`),
-      icon: 'bell',
-      tone: 'warn',
-    }
-  }
-
-  const itemCount = countVisibleAssets(sessionAssets) + countVisibleAssets(projectAssets)
-  if (itemCount > 0) {
-    return {
-      text: truncateStripText(isEn ? `Companion · ${itemCount} items` : `伴生板 · ${itemCount} 项记录`),
-      icon: 'panel',
-      tone: 'info',
-    }
-  }
-
-  const memStats = companionData?.memoryStats
-  const memCount = (memStats && (Number(memStats.itemCount) || Number(memStats.rolloutCount))) || 0
-  if (companionData?.memoryEnabled && companionData?.memoryAvailable && memCount > 0) {
-    return {
-      text: truncateStripText(isEn ? `REVERIE · ${memCount} notes` : `REVERIE · ${memCount} 条记忆`),
-      icon: 'sparkle',
-      tone: 'muted',
-    }
-  }
-
+  const proj = projectStripStatus(companionData, locale)
   return {
-    text: truncateStripText(isEn ? 'Companion ready' : '伴生已就绪'),
-    icon: 'sparkle',
-    tone: 'muted',
+    text: proj.text,
+    icon: proj.icon,
+    tone: proj.tone,
   }
 }
 
 /* -------------------------------------------------------- companion panel */
 
-function parseTimestampMs(raw) {
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw)) return Number.NaN
-    const d = new Date(raw)
-    return Number.isNaN(d.getTime()) ? Number.NaN : d.getTime()
-  }
-  if (raw instanceof Date) {
-    const t = raw.getTime()
-    return Number.isFinite(t) ? t : Number.NaN
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim()
-    if (!trimmed) return Number.NaN
-    const parsed = Date.parse(trimmed)
-    if (!Number.isFinite(parsed)) return Number.NaN
-    const d = new Date(parsed)
-    return Number.isNaN(d.getTime()) ? Number.NaN : d.getTime()
-  }
-  return Number.NaN
-}
-
-function formatShortTimestamp(raw, maxFallbackChars = 40) {
-  const ms = parseTimestampMs(raw)
-  if (!Number.isFinite(ms)) {
-    return typeof raw === 'string' ? truncateCodepoints(raw, maxFallbackChars) : ''
-  }
-  const d = new Date(ms)
-  const m = d.getMonth() + 1
-  const day = d.getDate()
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mm = String(d.getMinutes()).padStart(2, '0')
-  return `${m}/${day} ${hh}:${mm}`
-}
-
-function parseChecklistItem(raw) {
-  const s = String(raw || '').trim()
-  if (/^\[x\]\s+/i.test(s)) return { status: 'done', label: s.replace(/^\[x\]\s+/i, '').trim() }
-  if (/^\[~\]\s+/.test(s)) return { status: 'current', label: s.replace(/^\[~\]\s+/, '').trim() }
-  if (/^\[\s?\]\s+/.test(s)) return { status: 'todo', label: s.replace(/^\[\s?\]\s+/, '').trim() }
-  return null
-}
-
 function projectLedgerBoard(board, isEn) {
-  const assets = board && board.assets && typeof board.assets === 'object' ? board.assets : {}
-  let progressValue = 0
-  let progressLabel = isEn ? 'No active tasks' : '暂无进行中任务'
-  let progressRingCaption = '—'
-  let focusCaption = isEn ? 'Updates as you chat' : '随对话自动同步'
-  let visibleCount = 0
-  const steps = []
-  const keyValues = []
-  const notes = []
-
-  const primaryProg = findPrimaryProgress(assets)
-  if (primaryProg && primaryProg.value && typeof primaryProg.value === 'object') {
-    const cur = Number.isFinite(Number(primaryProg.value.current)) ? Math.max(0, Math.round(Number(primaryProg.value.current))) : 0
-    const tot = Number.isFinite(Number(primaryProg.value.total)) ? Math.max(0, Math.round(Number(primaryProg.value.total))) : 0
-    if (tot > 0) {
-      progressValue = Math.max(0, Math.min(100, Math.round((cur / tot) * 100)))
-      progressLabel = isEn ? `${cur} of ${tot} done` : `已完成 ${cur}/${tot}`
-      const ratioStr = `${cur}/${tot}`
-      progressRingCaption = ratioStr.length <= 6 ? ratioStr : `${progressValue}%`
-    }
-  }
-
-  const nowMs = Date.now()
-  for (const [key, asset] of Object.entries(assets)) {
-    if (key.startsWith('_') || !asset || typeof asset !== 'object') continue
-    visibleCount += 1
-    const label = truncateCodepoints(asset.label, 48) || truncateCodepoints(key, 48) || (isEn ? 'Item' : '记录')
-    switch (asset.type) {
-      case 'progress': {
-        if (asset !== primaryProg && asset.value && typeof asset.value === 'object') {
-          const cur = Number(asset.value.current) || 0
-          const tot = Number(asset.value.total) || 0
-          if (keyValues.length < 24) {
-            keyValues.push({ label, value: `${cur}/${tot}`, tone: tot > 0 && cur >= tot ? 'good' : 'info' })
-          }
-        }
-        break
-      }
-      case 'set': {
-        const items = Array.isArray(asset.value) ? asset.value : []
-        const isSavedNotes = key === 'saved_notes' || key === 'daybreak_saved_notes'
-        const isChecklist = key === 'dsh_live_tasks' || items.some((x) => parseChecklistItem(x) !== null)
-        if (isChecklist && !isSavedNotes) {
-          for (const raw of items) {
-            if (steps.length >= 12) break
-            const parsed = parseChecklistItem(raw)
-            if (parsed && parsed.label) {
-              const cleanLabel = truncateCodepoints(parsed.label, 100)
-              if (cleanLabel) steps.push({ label: cleanLabel, status: parsed.status })
-            } else {
-              const clean = truncateCodepoints(String(raw || ''), 100)
-              if (clean) steps.push({ label: clean, status: 'todo' })
-            }
-          }
-        } else {
-          const icon = isSavedNotes ? 'bookmark' : 'note'
-          const noteSubtitle = isSavedNotes ? (isEn ? 'Saved notes' : '已记笔记') : label
-          for (const raw of items) {
-            if (notes.length >= 24) break
-            const clean = truncateCodepoints(String(raw || ''), 100)
-            if (!clean) continue
-            notes.push({
-              title: clean,
-              subtitle: noteSubtitle,
-              icon,
-            })
-          }
-        }
-        break
-      }
-      case 'text': {
-        const val = truncateCodepoints(String(asset.value || ''), 140)
-        if (!val) break
-        if (/goal|focus|焦点|目标/i.test(key + ' ' + label)) {
-          focusCaption = truncateCodepoints(val, 48)
-        }
-        if (keyValues.length < 24) {
-          keyValues.push({ label, value: val })
-        }
-        break
-      }
-      case 'number': {
-        const num = Number(asset.value)
-        if (!Number.isFinite(num)) break
-        const valStr = asset.max !== undefined && Number.isFinite(Number(asset.max)) ? `${num}/${asset.max}` : String(num)
-        if (keyValues.length < 24) keyValues.push({ label, value: valStr })
-        break
-      }
-      case 'record': {
-        if (asset.value && typeof asset.value === 'object') {
-          for (const [rk, rv] of Object.entries(asset.value)) {
-            if (keyValues.length >= 24) break
-            const subKey = truncateCodepoints(rk, 48)
-            keyValues.push({
-              label: subKey ? truncateCodepoints(`${label} · ${subKey}`, 48) : label,
-              value: truncateCodepoints(String(rv ?? ''), 120),
-            })
-          }
-        }
-        break
-      }
-      case 'series': {
-        const arr = Array.isArray(asset.value) ? asset.value : []
-        if (arr.length > 0 && keyValues.length < 24) {
-          const last = arr[arr.length - 1]
-          keyValues.push({
-            label,
-            value: isEn ? `Latest ${last} (${arr.length} pts)` : `最新 ${last}（共 ${arr.length} 项）`,
-          })
-        }
-        break
-      }
-      case 'deadline': {
-        const at = parseTimestampMs(asset.value)
-        const overdue = Number.isFinite(at) && at <= nowMs
-        const formatted = formatShortTimestamp(asset.value)
-        if (formatted && keyValues.length < 24) {
-          keyValues.push({
-            label,
-            value: formatted,
-            tone: overdue ? 'warn' : 'info',
-          })
-        }
-        break
-      }
-      default:
-        break
-    }
-  }
-
-  return {
-    visibleCount,
-    isEmpty: visibleCount === 0,
-    progressValue,
-    progressLabel,
-    progressRingCaption,
-    focusCaption,
-    steps,
-    keyValues,
-    notes,
-  }
+  return projectCompanionBoard(board, isEn)
 }
 
 function hostOfHttpsUrl(rawUrl) {
@@ -521,11 +279,13 @@ export function buildCompanionPanelData(companionData, cardActions, locale, { ma
   const cardActionList = actions.slice(0, 8).map((act) => {
     const kind = act.kind
     const icon = kind === 'link' ? 'external' : kind === 'copy' ? 'copy' : 'send'
-    const subtitle = kind === 'link'
+    const baseSubtitle = kind === 'link'
       ? (hostOfHttpsUrl(act.url) || (isEn ? 'Open link' : '打开链接'))
       : kind === 'copy'
         ? (isEn ? 'Copy to clipboard' : '复制到剪贴板')
         : (isEn ? 'Fill into message box' : '填入消息输入框')
+    const cardTitle = truncateCodepoints(act.cardTitle, 28)
+    const subtitle = cardTitle ? `${cardTitle} · ${baseSubtitle}` : baseSubtitle
     return {
       title: truncateCodepoints(act.label, 60) || (isEn ? 'Card action' : '卡片操作'),
       subtitle,
@@ -1168,6 +928,11 @@ export function buildSettingsPanelData(formInfo, locale, { maxBytes = MAX_DATA_B
     : form.uiDensity === 'minimal'
       ? (isEn ? 'Minimal' : '精简')
       : (isEn ? 'Balanced' : '均衡')
+  const smartUiModeLabel = form.smartUiMode === 'coexist'
+    ? (isEn ? 'Coexist' : '与自带共存')
+    : form.smartUiMode === 'companion_only'
+      ? (isEn ? 'Board only' : '仅用伴生板')
+      : (isEn ? 'Full' : '完整呈现')
   const scopeLabel = form.defaultScope === 'project'
     ? (isEn ? 'Project' : '项目共用')
     : form.defaultScope === 'global'
@@ -1180,6 +945,7 @@ export function buildSettingsPanelData(formInfo, locale, { maxBytes = MAX_DATA_B
 
   const summaryItems = [
     { label: isEn ? 'Card display' : '卡片呈现密度', value: densityLabel },
+    { label: isEn ? 'Card coexistence' : '卡片与自带回复协作', value: smartUiModeLabel },
     { label: isEn ? 'Proactive cards' : '主动整理卡片', value: boolText(form.proactiveAssist) },
     { label: isEn ? 'Live task sync' : '同步任务进度', value: boolText(form.autoSyncNativeTasks) },
     { label: isEn ? 'Default board' : '默认伴生范围', value: scopeLabel },
@@ -1190,9 +956,24 @@ export function buildSettingsPanelData(formInfo, locale, { maxBytes = MAX_DATA_B
     { label: isEn ? 'Retention days' : '记忆保留天数', value: String(form.memoryRetentionDays ?? 30) },
   ]
 
+  const rawDiag = formInfo?.hostDiagnostics?.diagnosticItems
+  const diagnosticItems = Array.isArray(rawDiag) && rawDiag.length > 0
+    ? rawDiag.slice(0, 12).map((item) => ({
+        label: truncateCodepoints(item?.label, 48) || (isEn ? 'Status' : '状态'),
+        value: truncateCodepoints(item?.value, 80) || (isEn ? 'Not tested' : '暂未测试'),
+      }))
+    : [
+        {
+          label: isEn ? 'Host version' : '宿主版本',
+          value: isEn ? 'Not tested' : '暂未测试',
+        },
+      ]
+
   return fitDataBudget({
     ...form,
+    smartUiMode: form.smartUiMode === 'coexist' || form.smartUiMode === 'companion_only' ? form.smartUiMode : 'full',
     summaryItems,
+    diagnosticItems,
   }, maxBytes)
 }
 
@@ -1214,6 +995,7 @@ export function buildSettingsView(caps, formInfo) {
             : '当前版本以只读方式展示偏好设置，更新应用或在桌面端可修改全部选项',
         },
         { type: 'keyValue', items: { $: 'data.summaryItems' } },
+        { type: 'keyValue', items: { $: 'data.diagnosticItems' } },
       ],
     }
   }
@@ -1249,6 +1031,16 @@ export function buildSettingsView(caps, formInfo) {
           { value: 'minimal', label: isEn ? 'Minimal' : '精简' },
           { value: 'balanced', label: isEn ? 'Balanced' : '均衡' },
           { value: 'rich', label: isEn ? 'Rich' : '丰富' },
+        ],
+      },
+      {
+        type: 'segmented',
+        label: isEn ? 'Card coexistence mode' : '卡片与自带回复协作',
+        bind: 'data.smartUiMode',
+        options: [
+          { value: 'full', label: isEn ? 'Full' : '完整呈现' },
+          { value: 'coexist', label: isEn ? 'Coexist' : '与自带共存' },
+          { value: 'companion_only', label: isEn ? 'Board only' : '仅用伴生板' },
         ],
       },
       {
@@ -1341,6 +1133,17 @@ export function buildSettingsView(caps, formInfo) {
       },
     ],
   })
+
+  if (hasComponents(caps, ['collapsible'])) {
+    children.push({
+      type: 'collapsible',
+      label: isEn ? 'Host capability diagnostics' : '宿主能力诊断',
+      expanded: false,
+      children: [
+        { type: 'keyValue', items: { $: 'data.diagnosticItems' } },
+      ],
+    })
+  }
 
   return {
     v: 2,

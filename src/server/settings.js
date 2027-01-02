@@ -23,6 +23,7 @@ export const ALLOWED_SCOPES = ['session', 'project', 'global']
 export const ALLOWED_MEMORY_SOURCES = ['auto', 'external', 'builtin']
 export const ALLOWED_MEMORY_MODEL_MODES = ['dsh', 'custom']
 export const ALLOWED_UI_DENSITIES = ['rich', 'balanced', 'minimal']
+export const ALLOWED_SMART_UI_MODES = ['full', 'coexist', 'companion_only']
 export const ALLOWED_MEMORY_SCOPE_MODES = ['project', 'session']
 export const ALLOWED_MEMORY_CONSENT_STATES = ['confirmed', 'pending_upgrade_confirm']
 
@@ -36,6 +37,7 @@ export const DEFAULT_SETTINGS = {
   proactiveAssist: true,
   autoSyncNativeTasks: true,
   uiDensity: 'balanced',
+  smartUiMode: 'full',
   devDiagnostics: false,
   memoryBoardEnabled: true,
   memoryBoardSource: 'auto',
@@ -165,6 +167,7 @@ export function normalizeSettings(raw, { isExistingFile = false, forcePendingUpg
   const autoSyncNativeTasks =
     src.autoSyncNativeTasks === undefined ? true : Boolean(src.autoSyncNativeTasks)
   const uiDensity = ALLOWED_UI_DENSITIES.includes(src.uiDensity) ? src.uiDensity : 'balanced'
+  const smartUiMode = ALLOWED_SMART_UI_MODES.includes(src.smartUiMode) ? src.smartUiMode : 'full'
   const devDiagnostics = Boolean(src.devDiagnostics)
   const memoryBoardEnabled =
     src.memoryBoardEnabled === undefined ? true : Boolean(src.memoryBoardEnabled)
@@ -227,6 +230,7 @@ export function normalizeSettings(raw, { isExistingFile = false, forcePendingUpg
     proactiveAssist,
     autoSyncNativeTasks,
     uiDensity,
+    smartUiMode,
     devDiagnostics,
     memoryBoardEnabled,
     memoryBoardSource,

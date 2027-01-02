@@ -9,7 +9,6 @@
 import { Renderer } from '@openuidev/react-lang'
 import { useCallback, useMemo, useState } from 'react'
 import { useDevDiagnostics } from './client-settings'
-import { copyText, submitTurn } from './dsh-adapter'
 import { CardErrorBoundary } from './error-boundary'
 import { t, useLocale } from './i18n'
 import {
@@ -29,7 +28,7 @@ import {
   MotionGrow,
   UISkeleton,
 } from './motion'
-import { loadState, saveState } from './state-store'
+import { createDshDesktopBridge, toActionIntent } from './runtime/host-bridge'
 import { library } from './vendor/openui/library'
 
 export const OPENUI_KIND = 'openui'
@@ -66,7 +65,8 @@ function applyOpenuiEvent(state: any, event: any) {
       Boolean(msg?.isError) ||
       Boolean(event.data?.error) ||
       text.includes('render_ui 校验未通过') ||
-      text.includes('已达到自动修正次数上限')
+      text.includes('已达到自动修正次数上限') ||
+      text.includes('Daybreak 交互卡片已暂停')
     return {
       ...(state || {}),
       callId: String(msg?.source?.callId ?? state?.callId ?? ''),
@@ -200,10 +200,11 @@ function OpenUIChatNode(props: any) {
     () => (program.length > MAX_PROGRAM_CHARS ? program : streaming ? program : normalizeOpenuiProgram(program)),
     [program, streaming],
   )
-  const initialState = useMemo(() => loadState(sessionId, callId), [sessionId, callId])
+  const hostBridge = useMemo(() => createDshDesktopBridge(ctx, sessionId), [ctx, sessionId])
+  const initialState = useMemo(() => hostBridge.loadState(callId), [hostBridge, callId])
   const handleStateUpdate = useCallback(
-    (state: Record<string, unknown>) => saveState(sessionId, callId, state),
-    [sessionId, callId],
+    (state: Record<string, unknown>) => hostBridge.saveState(callId, state),
+    [hostBridge, callId],
   )
 
   const [status, setStatus] = useState('')
@@ -212,11 +213,11 @@ function OpenUIChatNode(props: any) {
   const handleAskFix = useCallback(() => {
     setStatus(t('tail.fixing', undefined, locale))
     const order = findings.length > 0 ? repairOrder(findings) : CARD_ERROR_REPAIR_PROMPT
-    void submitTurn(ctx, sessionId, order).then((r) => {
+    void hostBridge.submitTurn(order).then((r) => {
       setStatus(t(r.ok ? 'tail.fixSent' : 'tail.fixFailed', undefined, locale))
       setFindings([])
     })
-  }, [ctx, sessionId, findings, locale])
+  }, [hostBridge, findings, locale])
 
   const handleParseResult = useCallback(
     (result: any) => {
@@ -238,33 +239,27 @@ function OpenUIChatNode(props: any) {
     async (event: any) => {
       const type = String(event?.type ?? '?')
       console.log('[dsh-openui] action', type)
-      if (type === 'CopyToClipboard') {
-        const ok = await copyText(String(event.params?.text ?? ''))
+      const intent = toActionIntent(event)
+      if (!intent) return
+      if (intent.type === 'copy_text') {
+        const ok = await hostBridge.copyText(intent.text)
         setStatus(t(ok ? 'tail.copied' : 'tail.copyFailed', undefined, locale))
         return
       }
-      if (type === 'open_url') {
-        const url = String(event.params?.url ?? '')
-        if (/^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer')
+      if (intent.type === 'open_url') {
+        hostBridge.openUrl(intent.url)
         return
       }
-      if (type !== 'continue_conversation') return
-      const form = event.formState
-      const extra =
-        form && typeof form === 'object' && Object.keys(form).length > 0
-          ? '\n\n' + Object.entries(form).map(([k, v]) => `${k}: ${String(v)}`).join('\n')
-          : ''
-      const text = String(event.humanFriendlyMessage ?? '') + extra
+      if (intent.type !== 'submit_turn') return
       setStatus(t('tail.sending', undefined, locale))
-      const result = await submitTurn(ctx, sessionId, text)
+      const result = await hostBridge.dispatch(intent, { copyOnSubmitFailure: true })
       if (result.ok) {
         setStatus(t('tail.sent', undefined, locale))
         return
       }
-      const copied = await copyText(text)
-      setStatus(t(copied ? 'tail.sendCopiedFallback' : 'tail.sendFailed', undefined, locale))
+      setStatus(t(result.fallbackCopied ? 'tail.sendCopiedFallback' : 'tail.sendFailed', undefined, locale))
     },
-    [ctx, sessionId, locale],
+    [hostBridge, locale],
   )
 
   if (!data) return null

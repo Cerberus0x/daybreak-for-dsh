@@ -8,15 +8,15 @@
 import { Renderer } from '@openuidev/react-lang'
 import { useCallback, useMemo, useState } from 'react'
 import { useDevDiagnostics } from './client-settings'
-import { TOOL_NAME, copyText, isStreamingPhase, readBlockArgs, registerToolView, submitTurn } from './dsh-adapter'
+import { TOOL_NAME, isStreamingPhase, readBlockArgs, registerToolView } from './dsh-adapter'
 import { CardErrorBoundary, CardErrorFallback } from './error-boundary'
 import { attachLocaleContext, t, useLocale } from './i18n'
 import { MAX_PROGRAM_CHARS, normalizeOpenuiProgram } from './lint'
 import { hasRenderableProgram, MotionGrow, UISkeleton } from './motion'
 import { registerTail } from './openui-tail'
 import { applyPanel } from './panel'
+import { createDshDesktopBridge, toActionIntent } from './runtime/host-bridge'
 import { applySettings } from './settings-page'
-import { loadState, saveState } from './state-store'
 import { injectStyles } from './styles'
 import { library } from './vendor/openui/library'
 
@@ -27,19 +27,6 @@ const VIEW_ERROR_REPAIR_PROMPT = '上一张交互卡片在渲染时出现异常�
 
 // Runs once, when the shell materializes this bundle.
 injectStyles()
-
-function openExternal(url: string) {
-  // Only http(s); javascript:/data: do nothing, and never leak the opener.
-  if (!/^https?:\/\//i.test(url)) return
-  window.open(url, '_blank', 'noopener,noreferrer')
-}
-
-function composeTurn(text: string, formState: unknown): string {
-  if (!formState || typeof formState !== 'object') return text
-  const entries = Object.entries(formState as Record<string, unknown>)
-  if (entries.length === 0) return text
-  return `${text}\n\n${entries.map(([k, v]) => `${k}: ${String(v)}`).join('\n')}`
-}
 
 function OpenUIView(props: any) {
   const locale = useLocale()
@@ -59,10 +46,11 @@ function OpenUIView(props: any) {
   const callId = String(props.block?.id ?? 'view')
   const ctx = props.ctx
 
-  const initialState = useMemo(() => loadState(sessionId, callId), [sessionId, callId])
+  const hostBridge = useMemo(() => createDshDesktopBridge(ctx, sessionId), [ctx, sessionId])
+  const initialState = useMemo(() => hostBridge.loadState(callId), [hostBridge, callId])
   const onStateUpdate = useCallback(
-    (state: Record<string, unknown>) => saveState(sessionId, callId, state),
-    [sessionId, callId],
+    (state: Record<string, unknown>) => hostBridge.saveState(callId, state),
+    [hostBridge, callId],
   )
 
   const handleRetry = useCallback(() => {
@@ -71,29 +59,14 @@ function OpenUIView(props: any) {
   }, [])
 
   const handleAskFix = useCallback(() => {
-    void submitTurn(ctx, sessionId, VIEW_ERROR_REPAIR_PROMPT)
-  }, [ctx, sessionId])
+    void hostBridge.submitTurn(VIEW_ERROR_REPAIR_PROMPT)
+  }, [hostBridge])
 
   const onAction = useCallback((event: any) => {
-    switch (event?.type) {
-      case 'continue_conversation': {
-        const text = composeTurn(String(event.humanFriendlyMessage ?? ''), event.formState)
-        void submitTurn(ctx, sessionId, text).then(async (result) => {
-          if (!result.ok) await copyText(text)
-        })
-        break
-      }
-      case 'open_url':
-        openExternal(String(event.params?.url ?? ''))
-        break
-      case 'CopyToClipboard':
-        void copyText(String(event.params?.text ?? ''))
-        break
-      default:
-        // @Set / @Reset / @Run never reach here — the renderer applies them itself.
-        break
-    }
-  }, [ctx, sessionId])
+    const intent = toActionIntent(event)
+    if (!intent) return
+    void hostBridge.dispatch(intent, { copyOnSubmitFailure: true })
+  }, [hostBridge])
 
   if (program.length > MAX_PROGRAM_CHARS || displayProgram.length > MAX_PROGRAM_CHARS) {
     return (

@@ -24,10 +24,13 @@ import {
   validateCustomEndpointUrl,
   ALLOWED_SCOPES,
   ALLOWED_UI_DENSITIES,
+  ALLOWED_SMART_UI_MODES,
   ALLOWED_MEMORY_SCOPE_MODES,
 } from './settings.js'
 import { createMemoryBoardBridge } from './memory-provider.js'
 import { createMempipeRuntime, readSessionEvents } from './mempipe-runtime.js'
+import { createHostDiagnosticsTracker } from './host-diagnostics.js'
+import { createDshReverieAdapter } from './reverie-adapter.js'
 import { buildCrossProjectProfile } from './reverie-profile.js'
 import {
   buildNoticeMessage,
@@ -293,10 +296,12 @@ const MEMORY_PROMPT_ORDER = 10280
 const CONTEXT_ORDER = 250
 const MAX_PINS_PER_SESSION = 32
 
+function resolveDshHome() {
+  return process.env.DSH_HOME && process.env.DSH_HOME.length > 0 ? process.env.DSH_HOME : join(homedir(), '.dsh')
+}
+
 function storageDir() {
-  const home =
-    process.env.DSH_HOME && process.env.DSH_HOME.length > 0 ? process.env.DSH_HOME : join(homedir(), '.dsh')
-  return join(home, 'storages', 'immersive-companion')
+  return join(resolveDshHome(), 'storages', 'immersive-companion')
 }
 
 const ledgerPath = () => join(storageDir(), 'ledger.db')
@@ -378,6 +383,7 @@ function buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey
     proactiveAssist: Boolean(next.proactiveAssist),
     autoSyncNativeTasks: next.autoSyncNativeTasks !== false,
     uiDensity: next.uiDensity,
+    smartUiMode: next.smartUiMode,
     devDiagnostics: Boolean(next.devDiagnostics),
     lockGlobalUnderscoreKeys: Boolean(next.lockGlobalUnderscoreKeys),
     globalPresetWhitelistEnabled: Boolean(next.globalPresetWhitelistEnabled),
@@ -388,24 +394,56 @@ function buildSettingsAuditDetail(next, cleanPatch, { hasKeyInput, wantsClearKey
   }
 }
 
-function buildProactiveUiRule(uiDensity) {
-  if (uiDensity === 'rich') {
-    return 'Proactive UI rule: 当前为「丰富呈现」模式，积极调用 render_ui。凡涉及结构化清单、对比、表格、图表、计算推演、步骤流程、选项推荐或可交互工具，优先用 render_ui 渲染卡片或网格并附带简洁的 @ToAssistant 快捷按钮；正文留 1–2 句精炼说明，不重复卡片内容；仅 1–2 句简单闲聊、纯代码编辑或终端日志跳过。'
+function buildStandaloneSmartUiRule(smartUiMode = 'full') {
+  if (smartUiMode === 'companion_only') {
+    return 'Smart UI mode (companion_only): 当前为「仅用伴生板」模式，专注维护伴生进度与 REVERIE 记忆；Daybreak 交互卡片已暂停，不要调用 render_ui，直接用清爽 Markdown 或宿主自带可视化回复。'
   }
-  if (uiDensity === 'minimal') {
-    return 'Proactive UI rule: 当前为「精简克制」模式，以清爽 Markdown 为主。仅在用户明确要求交互卡片、图表或可视化，或确实需要交互控件、计算器、图表与复杂多维对比时调用 render_ui（按需附 @ToAssistant 按钮）；普通问答、扁平列表、叙事说明、代码与日志直接用文字回复。'
+  if (smartUiMode === 'coexist') {
+    return 'Smart UI coexistence: 当前为「与自带共存」模式，注意与宿主自带可视化回复（如 dsh-ui 围栏）分工协作，不要用两套卡片重复渲染同一份内容；简单静态指标、基础图表或普通对比优先交给宿主自带回复，复杂交互工具、有状态计算器或多步流程使用 render_ui。'
   }
-  return 'Proactive UI rule: 当前为「均衡」模式，按清晰度决定是否调用 render_ui。遇到对比、表格、图表、计算器、交互选择、仪表盘、步骤流程或架构图等确实能显著提升可读性或可操作性的内容时调用 render_ui（按需附 @ToAssistant 快捷按钮），正文只留 1–2 句总结且不重复卡片内容；日常简短问答、普通扁平列表、叙事说明、代码修改与终端日志保持清爽 Markdown。'
+  return ''
 }
 
-function buildLiveUiContextHint(uiDensity) {
+function buildStandaloneSmartUiLiveHint(smartUiMode = 'full') {
+  if (smartUiMode === 'companion_only') {
+    return '仅用伴生板模式：专注更新伴生进度与记忆；Daybreak 交互卡片已暂停，不要调用 render_ui，直接用清爽 Markdown 或宿主自带可视化回复。'
+  }
+  if (smartUiMode === 'coexist') {
+    return '与宿主自带可视化回复共存：勿重复画同一份内容，简单图表交给宿主自带回复，复杂交互交给 render_ui。'
+  }
+  return ''
+}
+
+function buildProactiveUiRule(uiDensity, smartUiMode = 'full') {
+  if (smartUiMode === 'companion_only') {
+    return buildStandaloneSmartUiRule('companion_only')
+  }
+  const coexistSuffix = smartUiMode === 'coexist'
+    ? ' 同时注意与宿主自带可视化回复（如 dsh-ui 围栏）分工协作：不要用两套卡片重复渲染同一份内容；简单静态指标、基础图表或普通对比优先交给宿主自带回复，交互工具、有状态计算器或多步流程使用 render_ui。'
+    : ''
   if (uiDensity === 'rich') {
-    return '默认 UI 优先（render_ui · 丰富）：含清单、对比、表格、图表、计算、步骤或选项时优先调用 render_ui 渲染交互卡片（可附 @ToAssistant 按钮），正文留 1–2 句总结；仅简短闲聊、纯代码或日志跳过。'
+    return 'Proactive UI rule: 当前为「丰富呈现」模式，积极调用 render_ui。凡涉及结构化清单、对比、表格、图表、计算推演、步骤流程、选项推荐或可交互工具，优先用 render_ui 渲染卡片或网格并附带简洁的 @ToAssistant 快捷按钮；正文留 1–2 句精炼说明，不重复卡片内容；仅 1–2 句简单闲聊、纯代码编辑或终端日志跳过。' + coexistSuffix
   }
   if (uiDensity === 'minimal') {
-    return '默认 UI 优先（render_ui · 精简）：默认使用清爽 Markdown；仅在明确需要交互工具、图表、计算器或复杂多维对比时调用 render_ui，普通列表与问答直接用文字回复。'
+    return 'Proactive UI rule: 当前为「精简克制」模式，以清爽 Markdown 为主。仅在用户明确要求交互卡片、图表或可视化，或确实需要交互控件、计算器、图表与复杂多维对比时调用 render_ui（按需附 @ToAssistant 按钮）；普通问答、扁平列表、叙事说明、代码与日志直接用文字回复。' + coexistSuffix
   }
-  return '默认 UI 优先（render_ui · 均衡）：对比、表格、图表、计算、选择与流程用 render_ui 卡片呈现（按需附 @ToAssistant 按钮），正文仅留 1–2 句总结；简短问答、普通扁平列表、叙事、代码与日志保持清爽 Markdown。'
+  return 'Proactive UI rule: 当前为「均衡」模式，按清晰度决定是否调用 render_ui。遇到对比、表格、图表、计算器、交互选择、仪表盘、步骤流程或架构图等确实能显著提升可读性或可操作性的内容时调用 render_ui（按需附 @ToAssistant 快捷按钮），正文只留 1–2 句总结且不重复卡片内容；日常简短问答、普通扁平列表、叙事说明、代码修改与终端日志保持清爽 Markdown。' + coexistSuffix
+}
+
+function buildLiveUiContextHint(uiDensity, smartUiMode = 'full') {
+  if (smartUiMode === 'companion_only') {
+    return buildStandaloneSmartUiLiveHint('companion_only')
+  }
+  const coexistSuffix = smartUiMode === 'coexist'
+    ? ' 与宿主自带可视化回复共存：勿重复画同一份内容，简单图表交给宿主自带回复，复杂交互交给 render_ui。'
+    : ''
+  if (uiDensity === 'rich') {
+    return '默认 UI 优先（render_ui · 丰富）：含清单、对比、表格、图表、计算、步骤或选项时优先调用 render_ui 渲染交互卡片（可附 @ToAssistant 按钮），正文留 1–2 句总结；仅简短闲聊、纯代码或日志跳过。' + coexistSuffix
+  }
+  if (uiDensity === 'minimal') {
+    return '默认 UI 优先（render_ui · 精简）：默认使用清爽 Markdown；仅在明确需要交互工具、图表、计算器或复杂多维对比时调用 render_ui，普通列表与问答直接用文字回复。' + coexistSuffix
+  }
+  return '默认 UI 优先（render_ui · 均衡）：对比、表格、图表、计算、选择与流程用 render_ui 卡片呈现（按需附 @ToAssistant 按钮），正文仅留 1–2 句总结；简短问答、普通扁平列表、叙事、代码与日志保持清爽 Markdown。' + coexistSuffix
 }
 
 function errorStatus(error) {
@@ -798,6 +836,8 @@ export function registerLedger(ctx, hooks = {}) {
       persist,
     })
   }
+
+  const hostDiagnostics = createHostDiagnosticsTracker({ dshHome: resolveDshHome() })
 
   const mempipe = createMempipeRuntime({
     homeDir: memoryHomePath(),
@@ -4113,14 +4153,20 @@ export function registerLedger(ctx, hooks = {}) {
                 'Top-bar switching is pure view navigation — viewing REVERIE or switching tabs mid-turn never blocks writes.',
                 'Answer from it when the reply depends on that history: call ' + TOOL_READ + ' (scope="both" reads chat + project).',
                 'When state changes, call ' + TOOL_STATE + ' — prefer op="batch" to update progress/todos/focus atomically in one call.',
-                'One-off visuals (cards, pickers, tables, charts) belong to render_ui, never the ledger.',
               ]
+              if (settings.smartUiMode !== 'companion_only') {
+                lines.push('One-off visuals (cards, pickers, tables, charts) belong to render_ui, never the ledger.')
+              }
               if (scopeLine) lines.push(scopeLine)
               if (digestLine) lines.push(digestLine)
               if (projectDigestLine) lines.push(projectDigestLine)
 
-              if (settings.proactiveAssist) {
-                lines.push(buildProactiveUiRule(settings.uiDensity))
+              if (settings.smartUiMode === 'companion_only') {
+                lines.push(buildStandaloneSmartUiRule('companion_only'))
+              } else if (settings.proactiveAssist) {
+                lines.push(buildProactiveUiRule(settings.uiDensity, settings.smartUiMode))
+              } else if (settings.smartUiMode === 'coexist') {
+                lines.push(buildStandaloneSmartUiRule('coexist'))
               }
 
               if (hasLiveNativeTasks) {
@@ -4274,8 +4320,14 @@ export function registerLedger(ctx, hooks = {}) {
                     )
                   }
                 }
+                if (settings.smartUiMode === 'companion_only') {
+                  out.push(buildStandaloneSmartUiLiveHint('companion_only'))
+                } else if (settings.proactiveAssist) {
+                  out.push(buildLiveUiContextHint(settings.uiDensity, settings.smartUiMode))
+                } else if (settings.smartUiMode === 'coexist') {
+                  out.push(buildStandaloneSmartUiLiveHint('coexist'))
+                }
                 if (settings.proactiveAssist) {
-                  out.push(buildLiveUiContextHint(settings.uiDensity))
                   if (hasLiveNativeTasks) {
                     out.push(
                       'DSH team_task 已自动实时同步（当前 ' +
@@ -4403,6 +4455,7 @@ export function registerLedger(ctx, hooks = {}) {
     }
 
     if (!checkEnum('uiDensity', ALLOWED_UI_DENSITIES)) return { ok: false, error: 'invalid-value', field: 'uiDensity' }
+    if (!checkEnum('smartUiMode', ALLOWED_SMART_UI_MODES)) return { ok: false, error: 'invalid-value', field: 'smartUiMode' }
     if (!checkEnum('defaultScope', ALLOWED_SCOPES)) return { ok: false, error: 'invalid-value', field: 'defaultScope' }
     if (!checkEnum('memoryScopeMode', ALLOWED_MEMORY_SCOPE_MODES)) return { ok: false, error: 'invalid-value', field: 'memoryScopeMode' }
 
@@ -4484,8 +4537,18 @@ export function registerLedger(ctx, hooks = {}) {
         pendingTargetScopes.add(p.scopeKey)
       }
     }
-    let requestedScope =
-      typeof scopeKey === 'string' && isValidScopeKey(scopeKey.trim()) ? scopeKey.trim() : ''
+    if (
+      scopeKey !== undefined &&
+      scopeKey !== null &&
+      scopeKey !== '' &&
+      (typeof scopeKey !== 'string' || !isValidScopeKey(scopeKey.trim()))
+    ) {
+      return {
+        statusCode: 400,
+        payload: { ok: false, error: 'invalid_scope_key', reason: 'invalid_scope_key' },
+      }
+    }
+    let requestedScope = typeof scopeKey === 'string' ? scopeKey.trim() : ''
     if (!requestedScope && typeof sessionId === 'string' && sessionId.trim()) {
       const liveSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(sessionId.trim()) : null
       const info = resolveSessionScopeInfo(sessionId.trim(), liveSession)
@@ -5038,7 +5101,7 @@ export function registerLedger(ctx, hooks = {}) {
     }
   }
 
-  async function getReverieData(sessionId, { query = '', selectedThreadId = '' } = {}) {
+  async function getReverieData(sessionId, { scopeKey: requestedScopeKey = '', query = '', selectedThreadId = '' } = {}) {
     const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
     const settings = loadPluginSettings()
     const actor = sid ? inspectActor(sid, null) : { role: 'unknown', agentPreset: null, header: null }
@@ -5046,8 +5109,12 @@ export function registerLedger(ctx, hooks = {}) {
     const scopeInfo = sid
       ? resolveSessionScopeInfo(sid, liveSession || (actor.header ? { header: actor.header } : null))
       : null
-    const scopeKey = scopeInfo ? scopeInfo.scopeKey : resolvePrimaryScopeKeyForSettings('')
-    const scopeName = scopeInfo && scopeInfo.kind === 'workspace' ? scopeInfo.displayName : ''
+    const cleanRequestedScope =
+      typeof requestedScopeKey === 'string' && isValidScopeKey(requestedScopeKey.trim())
+        ? requestedScopeKey.trim()
+        : ''
+    const scopeKey = cleanRequestedScope || (scopeInfo ? scopeInfo.scopeKey : resolvePrimaryScopeKeyForSettings(''))
+    const scopeName = scopeInfo && scopeInfo.scopeKey === scopeKey && scopeInfo.kind === 'workspace' ? scopeInfo.displayName : ''
     const memoryEnabled = settings.memoryBoardEnabled !== false
     const available = mempipe.available
     const unavailableReason = mempipe.unavailableReason || null
@@ -5141,6 +5208,67 @@ export function registerLedger(ctx, hooks = {}) {
     }
   }
 
+  function buildCurrentReverieHealth(settings, scopeKey = '') {
+    const cleanScope =
+      typeof scopeKey === 'string' && isValidScopeKey(scopeKey.trim())
+        ? scopeKey.trim()
+        : resolvePrimaryScopeKeyForSettings('')
+    const stats = mempipe.available ? mempipe.getStatsSync(cleanScope) : null
+    const itemCount = Number(stats?.itemCount) || 0
+    const lastConsolidatedAt = stats?.lastUpdatedAt || null
+    if (settings.memoryBoardEnabled === false) {
+      return {
+        status: 'disabled',
+        enabled: false,
+        available: mempipe.available,
+        errorCode: null,
+        itemCount,
+        lastConsolidatedAt,
+        stats,
+      }
+    }
+    if (!mempipe.available) {
+      return {
+        status: 'degraded',
+        enabled: true,
+        available: false,
+        errorCode: mempipe.unavailableReason || 'mempipe-unavailable',
+        itemCount,
+        lastConsolidatedAt,
+        stats,
+      }
+    }
+    if (stats && (stats.lastErrorCode || (!stats.hasRealContent && Number(stats.failedJobCount) > 0))) {
+      return {
+        status: 'degraded',
+        enabled: true,
+        available: true,
+        errorCode: stats.lastErrorCode || 'recent-failure',
+        itemCount,
+        lastConsolidatedAt,
+        stats,
+      }
+    }
+    return {
+      status: 'healthy',
+      enabled: true,
+      available: true,
+      errorCode: null,
+      itemCount,
+      lastConsolidatedAt,
+      stats,
+    }
+  }
+
+  function getHostDiagnostics(locale = 'zh-CN') {
+    const loaded = loadPluginSettings()
+    return hostDiagnostics.getSnapshot({
+      locale,
+      reverieHealth: buildCurrentReverieHealth(loaded),
+      smartUiMode: loaded.smartUiMode || 'full',
+    })
+  }
+
   async function getSettingsFormData(locale = 'zh-CN') {
     const isEn = typeof locale === 'string' && locale.toLowerCase().startsWith('en')
     const loaded = loadPluginSettings()
@@ -5152,6 +5280,7 @@ export function registerLedger(ctx, hooks = {}) {
       settings,
       form: {
         uiDensity: settings.uiDensity,
+        smartUiMode: settings.smartUiMode || 'full',
         proactiveAssist: Boolean(settings.proactiveAssist),
         autoSyncNativeTasks: settings.autoSyncNativeTasks !== false,
         defaultScope: settings.defaultScope,
@@ -5166,6 +5295,7 @@ export function registerLedger(ctx, hooks = {}) {
         memoryExtractChoice,
         memoryConsolidateChoice,
       },
+      hostDiagnostics: getHostDiagnostics(locale),
       extractModelOptions: buildModelSelectOptions(llmModels, memoryExtractChoice, isEn),
       consolidateModelOptions: buildModelSelectOptions(llmModels, memoryConsolidateChoice, isEn),
       customModelActive: settings.memoryModelMode === 'custom',
@@ -5386,11 +5516,13 @@ export function registerLedger(ctx, hooks = {}) {
               legacyUnassigned && Array.isArray(legacyUnassigned.items) ? legacyUnassigned.items : []
             cachedLegacyUnassignedCount = legacyUnassignedItems.length
             cachedLegacyUnassignedAt = Date.now()
+            const reqLocale = url.searchParams.get('locale') || 'zh-CN'
             send(res, 200, {
               ok: true,
               settings,
               memoryBoard,
               memoryStats,
+              hostDiagnostics: getHostDiagnostics(reqLocale),
               llmModels,
               hasCustomApiKey,
               legacyUnassignedCount: legacyUnassignedItems.length,
@@ -5429,6 +5561,14 @@ export function registerLedger(ctx, hooks = {}) {
               }
             }
 
+            if (
+              Object.prototype.hasOwnProperty.call(body, 'smartUiMode') &&
+              (typeof body.smartUiMode !== 'string' || !ALLOWED_SMART_UI_MODES.includes(body.smartUiMode))
+            ) {
+              send(res, 400, { ok: false, error: 'invalid-value', field: 'smartUiMode' })
+              return
+            }
+
             const cleanPatch = Object.assign({}, body)
             delete cleanPatch.memoryCustomApiKey
             delete cleanPatch.clearCustomApiKey
@@ -5437,7 +5577,8 @@ export function registerLedger(ctx, hooks = {}) {
               rawApiKey: typeof body.memoryCustomApiKey === 'string' ? body.memoryCustomApiKey : undefined,
               wantsClearKey: body.clearCustomApiKey === true,
             })
-            send(res, 200, saved)
+            const reqLocale = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('locale') || 'zh-CN'
+            send(res, 200, Object.assign({}, saved, { hostDiagnostics: getHostDiagnostics(reqLocale) }))
           } catch (error) {
             send(res, errorStatus(error), failure(error))
           }
@@ -5600,7 +5741,7 @@ export function registerLedger(ctx, hooks = {}) {
         try {
           const body = await readJson(req).catch(() => ({}))
           const out = await runConsolidateMemories({
-            scopeKey: typeof body.scopeKey === 'string' ? body.scopeKey : '',
+            scopeKey: body?.scopeKey,
           })
           send(res, out.statusCode, out.payload)
         } catch (error) {
@@ -5951,6 +6092,32 @@ export function registerLedger(ctx, hooks = {}) {
     )
   })
 
+  const reverieService = createDshReverieAdapter({
+    getReverieData,
+    consolidateReverie: (sessionId, opts = {}) =>
+      runConsolidateMemories({
+        sessionId: typeof sessionId === 'string' ? sessionId : '',
+        scopeKey: opts?.scopeKey,
+      }).then((out) => out.payload),
+    deleteReverieSession: (sessionId, { scopeKey = '', threadId = '' } = {}) =>
+      runDeleteMemorySession({
+        scopeKey,
+        threadId: threadId || sessionId || '',
+      }).then((out) => out.payload),
+    getHealth: async ({ scopeKey = '', sessionId = '' } = {}) => {
+      let effectiveScope =
+        typeof scopeKey === 'string' && isValidScopeKey(scopeKey.trim()) ? scopeKey.trim() : ''
+      if (!effectiveScope && typeof sessionId === 'string' && sessionId.trim()) {
+        const sid = sessionId.trim()
+        const actor = inspectActor(sid, null)
+        const liveSession = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(sid) : null
+        const info = resolveSessionScopeInfo(sid, liveSession || (actor.header ? { header: actor.header } : null))
+        if (info && isValidScopeKey(info.scopeKey)) effectiveScope = info.scopeKey
+      }
+      return buildCurrentReverieHealth(loadPluginSettings(), effectiveScope)
+    },
+  })
+
   return {
     subscribe(listener) {
       if (typeof listener !== 'function') return () => {}
@@ -5966,12 +6133,18 @@ export function registerLedger(ctx, hooks = {}) {
         llmAttachedListeners.delete(listener)
       }
     },
+    getSettings() {
+      return sanitizeSettingsForPublic(loadPluginSettings())
+    },
+    getHostDiagnostics,
+    hostDiagnostics,
+    reverieService,
     getCompanionData,
     getReverieData,
     consolidateReverie(sessionId, opts = {}) {
       return runConsolidateMemories({
         sessionId: typeof sessionId === 'string' ? sessionId : '',
-        scopeKey: opts && typeof opts.scopeKey === 'string' ? opts.scopeKey : '',
+        scopeKey: opts?.scopeKey,
       }).then((out) => out.payload)
     },
     deleteReverieSession(sessionId, { scopeKey = '', threadId = '' } = {}) {

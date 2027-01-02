@@ -43,6 +43,12 @@ const DENSITY_OPTIONS = [
   ['minimal', 'settings.density.minimalTitle', 'settings.density.minimalDesc'],
 ]
 
+const SMART_UI_MODE_OPTIONS = [
+  ['full', 'settings.smartUiMode.fullTitle', 'settings.smartUiMode.fullDesc'],
+  ['coexist', 'settings.smartUiMode.coexistTitle', 'settings.smartUiMode.coexistDesc'],
+  ['companion_only', 'settings.smartUiMode.companionOnlyTitle', 'settings.smartUiMode.companionOnlyDesc'],
+]
+
 function scopeBadge(scope, locale = getLocale()) {
   if (scope === 'global') return t('settings.scopeBadge.global', undefined, locale)
   if (scope === 'project') return t('settings.scopeBadge.project', undefined, locale)
@@ -198,6 +204,8 @@ export function SettingsPage(props) {
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState({ kind: '', text: '' })
   const [guideOpen, setGuideOpen] = useState(true)
+  const [hostDiagOpen, setHostDiagOpen] = useState(false)
+  const [hostDiagnostics, setHostDiagnostics] = useState(null)
 
   const [settings, setSettings] = useState({
     defaultScope: 'session',
@@ -207,6 +215,7 @@ export function SettingsPage(props) {
     proactiveAssist: true,
     autoSyncNativeTasks: true,
     uiDensity: 'balanced',
+    smartUiMode: 'full',
     devDiagnostics: false,
     memoryBoardEnabled: true,
     memoryBoardSource: 'auto',
@@ -328,7 +337,7 @@ export function SettingsPage(props) {
     const refreshAc = typeof AbortController === 'function' ? new AbortController() : null
     refreshAbortRef.current = refreshAc
     try {
-      const res = await fetch(SETTINGS_ROUTE, {
+      const res = await fetch(SETTINGS_ROUTE + '?locale=' + encodeURIComponent(localeRef.current || 'zh-CN'), {
         cache: 'no-store',
         signal: refreshAc ? refreshAc.signal : undefined,
       })
@@ -347,6 +356,7 @@ export function SettingsPage(props) {
       }
       if (data.memoryBoard) setMemoryBoard(data.memoryBoard)
       if (data.memoryStats) setMemoryStats(data.memoryStats)
+      if (data.hostDiagnostics) setHostDiagnostics(data.hostDiagnostics)
       setLlmModels(Array.isArray(data.llmModels) ? data.llmModels : [])
       setHasCustomApiKey(Boolean(data.hasCustomApiKey))
       setPendingUpgradeConfirm(Boolean(data.pendingUpgradeConfirm))
@@ -471,6 +481,8 @@ export function SettingsPage(props) {
     }
   }, [])
 
+  const prevLocaleRef = useRef(locale)
+
   useEffect(() => {
     mountedRef.current = true
     void refreshAll('global:default')
@@ -482,6 +494,32 @@ export function SettingsPage(props) {
       abortRefreshFetch()
     }
   }, [refreshAll])
+
+  useEffect(() => {
+    if (prevLocaleRef.current === locale) return
+    prevLocaleRef.current = locale
+    const ac = typeof AbortController === 'function' ? new AbortController() : null
+    ;(async () => {
+      try {
+        const res = await fetch(SETTINGS_ROUTE + '?locale=' + encodeURIComponent(locale || 'zh-CN'), {
+          cache: 'no-store',
+          signal: ac ? ac.signal : undefined,
+        })
+        if (!res.ok || !mountedRef.current || (ac && ac.signal.aborted)) return
+        const data = await res.json().catch(() => null)
+        if (mountedRef.current && data && data.hostDiagnostics && !(ac && ac.signal.aborted)) {
+          setHostDiagnostics(data.hostDiagnostics)
+        }
+      } catch {
+        /* ignore aborted or transient locale refresh */
+      }
+    })()
+    return () => {
+      if (ac) {
+        try { ac.abort() } catch { /* ignore */ }
+      }
+    }
+  }, [locale])
 
   const selectLedger = async (ledgerId) => {
     selectedLedgerIdRef.current = ledgerId
@@ -547,7 +585,7 @@ export function SettingsPage(props) {
   const patchSettings = async (patch, successText) => {
     setSaving(true)
     try {
-      const res = await fetch(SETTINGS_ROUTE, {
+      const res = await fetch(SETTINGS_ROUTE + '?locale=' + encodeURIComponent(localeRef.current || 'zh-CN'), {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(patch),
@@ -555,6 +593,7 @@ export function SettingsPage(props) {
       const body = await res.json()
       if (!res.ok || !body.ok) throw new Error(body.error || t('settings.err.saveFailed', undefined, localeRef.current))
       setSettings(body.settings)
+      if (body.hostDiagnostics) setHostDiagnostics(body.hostDiagnostics)
       try {
         window.dispatchEvent(new CustomEvent('daybreak:settings-changed', { detail: body.settings }))
       } catch {
@@ -1056,7 +1095,72 @@ export function SettingsPage(props) {
                 h('span', { className: 'ic-cfg-dot' + (isSelected ? ' is-on' : '') }),
                 h('strong', null, t(titleKey, undefined, locale))),
               h('div', { className: 'ic-cfg-radio-sub' }, t(descKey, undefined, locale)))
-          })))),
+          }))),
+
+      h('div', {
+        className: 'ic-cfg-density-group',
+        role: 'radiogroup',
+        'aria-label': t('settings.smartUiMode.title', undefined, locale),
+      },
+        h('div', { className: 'ic-cfg-density-head' },
+          h('div', { className: 'ic-cfg-toggle-title' }, t('settings.smartUiMode.title', undefined, locale)),
+          h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.smartUiMode.desc', undefined, locale))),
+        h('div', { className: 'ic-cfg-density-grid' },
+          SMART_UI_MODE_OPTIONS.map(([value, titleKey, descKey]) => {
+            const activeMode =
+              settings.smartUiMode === 'coexist' || settings.smartUiMode === 'companion_only'
+                ? settings.smartUiMode
+                : 'full'
+            const isSelected = activeMode === value
+            return h('button', {
+              key: value,
+              type: 'button',
+              role: 'radio',
+              'aria-checked': isSelected,
+              disabled: saving,
+              className: 'ic-cfg-radio' + (isSelected ? ' is-selected' : ''),
+              onClick: () =>
+                patchSettings(
+                  { smartUiMode: value },
+                  t('settings.smartUiMode.savedNotice', { label: t(titleKey, undefined, localeRef.current) }, localeRef.current),
+                ),
+            },
+              h('div', { className: 'ic-cfg-radio-head' },
+                h('span', { className: 'ic-cfg-dot' + (isSelected ? ' is-on' : '') }),
+                h('strong', null, t(titleKey, undefined, locale))),
+              h('div', { className: 'ic-cfg-radio-sub' }, t(descKey, undefined, locale)))
+          }))),
+
+      h('div', { className: 'ic-cfg-density-group' },
+        h('div', { className: 'ic-cfg-title-row' },
+          h('div', null,
+            h('div', { className: 'ic-cfg-toggle-title' }, t('settings.hostDiag.title', undefined, locale)),
+            h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.hostDiag.desc', undefined, locale))),
+          h('button', {
+            type: 'button',
+            className: 'ic-cfg-btn',
+            'aria-expanded': hostDiagOpen ? 'true' : 'false',
+            onClick: () => setHostDiagOpen((open) => !open),
+          }, t(hostDiagOpen ? 'settings.hostDiag.collapse' : 'settings.hostDiag.expand', undefined, locale))),
+        hostDiagOpen
+          ? h('div', { style: { marginTop: '10px', display: 'grid', gap: '6px' } },
+              Array.isArray(hostDiagnostics?.diagnosticItems) && hostDiagnostics.diagnosticItems.length > 0
+                ? hostDiagnostics.diagnosticItems.map((item, idx) =>
+                    h('div', {
+                      key: idx,
+                      style: {
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        fontSize: '12px',
+                        padding: '4px 0',
+                        borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.16))',
+                      },
+                    },
+                      h('span', { style: { opacity: 0.72 } }, String(item.label || '')),
+                      h('strong', { style: { fontWeight: 500, textAlign: 'right' } }, String(item.value || ''))))
+                : h('div', { className: 'ic-cfg-toggle-sub' }, t('settings.hostDiag.empty', undefined, locale)))
+          : null)),
 
     h('section', { className: 'ic-cfg-card' },
       h('div', { className: 'ic-cfg-title-row' },

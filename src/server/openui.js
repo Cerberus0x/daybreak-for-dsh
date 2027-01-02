@@ -19,6 +19,7 @@ import {
   CARD_MAX_BYTES,
   createCardActionHub,
   extractCardActions,
+  extractCardTitle,
   toolCard,
 } from './dsh-go-openui.js'
 
@@ -44,6 +45,23 @@ const PROMPT = readOpenuiAsset('prompt.txt')
 const PROMPT_ORDER = 900
 const RETRY_WINDOW_MS = 60_000
 const MAX_SERVER_REJECTIONS = 2
+
+const COEXIST_PROMPT_ADDENDUM = [
+  '',
+  '## Coexistence with Host Visual Replies',
+  '- The host may already provide native visual reply cards (such as dsh-ui fences). Never render the same answer twice in both native visual replies and render_ui.',
+  '- Let host visual replies handle simple static metrics, basic charts, or plain comparison cards; reserve render_ui for richer interactive tools, stateful calculators, multi-step flows, or desktop/web rich layouts.',
+].join('\n')
+
+/**
+ * Resolve the effective `openui:lang` system prompt for the active `smartUiMode`.
+ */
+export function buildOpenuiPromptText(settings) {
+  const mode = settings && typeof settings === 'object' ? settings.smartUiMode : 'full'
+  if (mode === 'companion_only') return ''
+  if (mode === 'coexist') return PROMPT + '\n' + COEXIST_PROMPT_ADDENDUM
+  return PROMPT
+}
 
 let cachedParser = null
 function getParser() {
@@ -109,14 +127,24 @@ const TOOL_DESCRIPTION = [
  * wire format. Wrapped in ctx.inject so a host without these services still
  * gets the ledger half.
  */
-export function registerOpenui(ctx) {
+export function registerOpenui(ctx, { getSettings } = {}) {
+  let settingsGetter = typeof getSettings === 'function' ? getSettings : null
+  const readSettings = () => {
+    if (typeof settingsGetter !== 'function') return null
+    try {
+      return settingsGetter() || null
+    } catch {
+      return null
+    }
+  }
+
   ctx.inject(['systemPrompt'], (sub) => {
     sub.effect(() => sub.systemPrompt.section({
-    name: 'openui:lang',
-    order: PROMPT_ORDER,
-    text: PROMPT,
-    // The grammar contains literal braces (object literals, `{days: 90}`),
-    // so never let assembly treat `{{…}}` as a variable reference.
+      name: 'openui:lang',
+      order: PROMPT_ORDER,
+      text: () => buildOpenuiPromptText(readSettings()),
+      // The grammar contains literal braces (object literals, `{days: 90}`),
+      // so never let assembly treat `{{…}}` as a variable reference.
       interpolate: false,
     }), 'immersive: openui grammar')
   })
@@ -124,7 +152,8 @@ export function registerOpenui(ctx) {
   const failuresBySession = new Map()
   const cardActionHub = createCardActionHub({
     maxSessions: 64,
-    maxActionsPerSession: 8,
+    maxCardsPerSession: 8,
+    maxActionsPerSession: 12,
     maxTextChars: 1500,
   })
 
@@ -171,6 +200,15 @@ export function registerOpenui(ctx) {
       presentationMeta: buildPresentationMeta,
     },
     async execute(args, exec) {
+      const activeSettings = readSettings()
+      if (activeSettings && activeSettings.smartUiMode === 'companion_only') {
+        return {
+          ok: false,
+          terminal: true,
+          errorCount: 0,
+          repair: '当前处于「仅用伴生板」模式，Daybreak 交互卡片已暂停。请直接用清爽 Markdown 或宿主自带可视化回复回答用户，不要调用 render_ui。',
+        }
+      }
       const sessionKey = String((exec && exec.agent && exec.agent.id) || '__default__')
       const now = Date.now()
       const validation = validateOpenuiProgram(args && args.program)
@@ -196,7 +234,10 @@ export function registerOpenui(ctx) {
       failuresBySession.delete(sessionKey)
       try {
         const actions = extractCardActions(validation.parsed, { schema: openuiSchema.schema })
-        cardActionHub.set(sessionKey, actions)
+        if (actions.length > 0) {
+          const title = extractCardTitle(validation.parsed, { schema: openuiSchema.schema })
+          cardActionHub.recordCard(sessionKey, { title, actions })
+        }
       } catch {
         // Never fail render_ui execution if action extraction encounters an edge case.
       }
@@ -209,8 +250,20 @@ export function registerOpenui(ctx) {
   })
 
   return {
+    setSettingsGetter(fn) {
+      settingsGetter = typeof fn === 'function' ? fn : null
+    },
     getCardActions(sessionId) {
       return cardActionHub.get(sessionId)
+    },
+    listCards(sessionId) {
+      return cardActionHub.listCards(sessionId)
+    },
+    getCard(sessionId, cardId) {
+      return cardActionHub.getCard(sessionId, cardId)
+    },
+    updateCardState(sessionId, cardId, statePatch) {
+      return cardActionHub.updateCardState(sessionId, cardId, statePatch)
     },
     clearSession(sessionId) {
       const key = String(sessionId || '__default__')

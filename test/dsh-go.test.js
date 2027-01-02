@@ -637,7 +637,7 @@ test('OpenUI -> dsh-go/view transpiler: 3-pass budget trimming on >20KB & deep p
   const trimJson = JSON.stringify(trimmed)
   assert.ok(trimJson.includes('Content summarized for compact view'), 'Pass 2 preserves truncation note')
   const trimHintNodes = collectViewNodes(trimmed).filter(
-    (n) => n.type === 'text' && typeof n.text === 'string' && n.text.includes('Open the Companion sheet'),
+    (n) => n.type === 'text' && typeof n.text === 'string' && n.text.includes('Open Companion → Card Actions'),
   )
   assert.equal(trimHintNodes.length, 1, 'Pass 2 must preserve exactly 1 action hint')
 
@@ -4355,7 +4355,7 @@ test('boost review P2-4: whitespace-only labels fall back cleanly across all 5 d
   }
 
   // Reference guard `c !== actionHintNode` in Pass 2 preserves user Text whose text equals ACTION_HINT_EN
-  const hintCopy = 'Open the Companion sheet to tap card actions'
+  const hintCopy = 'Open Companion → Card Actions to tap buttons'
   const manyBlocks = Array.from({ length: 20 }, (_, i) => `b${i} = Text("Block ${i}: ${'detail '.repeat(35)}")`)
   const bNames = Array.from({ length: 20 }, (_, i) => `b${i}`).join(', ')
   const hintClashProg = [
